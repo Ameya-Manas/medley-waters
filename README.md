@@ -11,7 +11,8 @@ when one is present. The rules are in [SPEC.md](SPEC.md).
 mw train data.csv --target price --task regression          # picks the best algorithm, saves the model
 mw train s3://bucket/events/ --target churned --task classification   # large data: distributed on Ray
 mw train news.csv --target tags --label-sep "|"              # multi-label
-mw predict mw-models/<model> test.csv -o submission.csv     # id column + target column, ready to submit
+mw predict mw-models/<model> test.csv -o predictions.csv    # all input columns + the target column
+mw predict mw-models/<model> test.csv --ids-only -o submission.csv   # id column + target only
 mw serve mw-models/<model> --port 8000
 mw info mw-models/<model>   |   mw algorithms   |   mw doctor
 ```

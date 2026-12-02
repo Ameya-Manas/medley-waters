@@ -85,7 +85,9 @@ def test_l1_train_classification_then_predict_and_info(files, tmp_path, capsys):
                      "--proba", "-o", tmp_path / "p.csv")
     assert code == 0
     preds = pd.read_csv(tmp_path / "p.csv")
-    assert list(preds.columns) == ["target", "proba_benign", "proba_malignant"]  # named after the target
+    inputs = [c for c in pd.read_parquet(files / "cancer.parquet").columns if c != "target"]
+    # every input column, then the prediction named after the target, then probabilities
+    assert list(preds.columns) == inputs + ["target", "proba_benign", "proba_malignant"]
     truth = pd.read_parquet(files / "cancer.parquet")["target"]
     assert (preds["target"] == truth).mean() > 0.95
     code, out, _ = run(capsys, "info", tmp_path / "m", "--json")
@@ -172,7 +174,7 @@ def test_l8_predict_writes_kaggle_ready_file(spaceship, tmp_path, capsys):
     run(capsys, "train", spaceship / "train.csv", "-t", "Transported", "-a", "lightgbm",
         "-o", tmp_path / "m")
     code, _, _ = run(capsys, "predict", tmp_path / "m", spaceship / "test.csv",
-                     "-o", tmp_path / "submission.csv")
+                     "--ids-only", "-o", tmp_path / "submission.csv")
     assert code == 0
     lines = (tmp_path / "submission.csv").read_text().splitlines()
     assert lines[0] == "PassengerId,Transported"
@@ -196,6 +198,17 @@ def test_d4_labels_keep_training_file_spelling(spaceship, tmp_path, capsys, spel
     df.to_csv(tmp_path / "train.csv", index=False)
     run(capsys, "train", tmp_path / "train.csv", "-t", "Transported", "--task", "classification",
         "-a", "lightgbm", "-o", tmp_path / "m")
-    run(capsys, "predict", tmp_path / "m", spaceship / "test.csv", "-o", tmp_path / "p.csv")
+    run(capsys, "predict", tmp_path / "m", spaceship / "test.csv", "--ids-only", "-o", tmp_path / "p.csv")
     values = {l.split(",")[1] for l in (tmp_path / "p.csv").read_text().splitlines()[1:]}
     assert values and values <= set(spelling)
+
+
+def test_l8_predict_keeps_all_input_columns_by_default(spaceship, tmp_path, capsys):
+    run(capsys, "train", spaceship / "train.csv", "-t", "Transported", "-a", "lightgbm",
+        "-o", tmp_path / "m")
+    code, _, _ = run(capsys, "predict", tmp_path / "m", spaceship / "test.csv", "-o", tmp_path / "p.csv")
+    assert code == 0
+    test = pd.read_csv(spaceship / "test.csv")
+    preds = pd.read_csv(tmp_path / "p.csv")
+    assert list(preds.columns) == list(test.columns) + ["Transported"]
+    pd.testing.assert_frame_equal(preds[test.columns], test)  # inputs unchanged, same order
