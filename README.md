@@ -5,6 +5,23 @@ with the same three calls whatever the algorithm. Data can be any size and any
 mix of numbers, categories, dates and free text, and a GPU is used automatically
 when one is present. The rules are in [SPEC.md](SPEC.md).
 
+## Command line
+
+```bash
+mw train data.csv --target price --task regression          # picks the best algorithm, saves the model
+mw train s3://bucket/events/ --target churned --task classification   # large data: distributed on Ray
+mw train news.csv --target tags --label-sep "|"              # multi-label
+mw predict mw-models/<model> new.csv -o predictions.csv --proba
+mw serve mw-models/<model> --port 8000
+mw info mw-models/<model>   |   mw algorithms   |   mw doctor
+```
+
+Only the dataset and the target are required. `mw train --help` lists the options:
+`--algorithm`, `--tune N`, `--metric`, `--device`, `--drop`, `--text-columns`,
+`--validation-data`, `--ray-address` and more. Every command also takes `--json`.
+
+## Python
+
 ```python
 import medley_waters as mw
 
@@ -40,8 +57,11 @@ src/medley_waters/
   data/
     schema.py         any input -> DataFrame; column type inference
     preprocess.py     type-aware pipeline (impute, encode, TF-IDF, dates)
+    io.py             load a dataset from a file, folder, glob or URI
   devices.py          GPU detection, device policy (auto/gpu/cpu), install hints
+  cli.py              the `mw` command (thin layer over the Python API)
   ray_backend/
+    auto.py           auto_train(): compare a shortlist, tune and refit the winner
     train.py          train() and compare(): every fit is a Ray Tune trial
     distributed.py    large data: Ray Data + Ray Train XGBoost
     metrics.py        per-paradigm metrics and default optimisation target

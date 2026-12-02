@@ -17,10 +17,10 @@ from . import algorithms as _builtin  # noqa: F401  (registers built-ins)
 from .core import (REGISTRY, AlgorithmSpec, Estimator, GpuSupport, Paradigm, SklearnStyleEstimator,
                    register)
 from .devices import hardware
-from .ray_backend import ModelDeployment, TrainedModel, TuneOptions, compare, shutdown, train
+from .ray_backend import ModelDeployment, auto_train, TrainedModel, TuneOptions, compare, shutdown, train
 from .ray_backend import serve_model as serve
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"
 
 
 def list_algorithms(
@@ -38,6 +38,6 @@ load = TrainedModel.load
 
 __all__ = [
     "AlgorithmSpec", "Estimator", "GpuSupport", "hardware", "ModelDeployment", "Paradigm", "REGISTRY",
-    "SklearnStyleEstimator", "TrainedModel", "TuneOptions", "compare", "get_algorithm",
+    "SklearnStyleEstimator", "TrainedModel", "auto_train", "TuneOptions", "compare", "get_algorithm",
     "list_algorithms", "load", "register", "serve", "shutdown", "train",
 ]

@@ -1,6 +1,6 @@
 # Medley-Waters Specification
 
-Status: v0.3 draft · Scope: Regression and Classification (Clustering and RAG must
+Status: v0.4 draft · Scope: Regression and Classification (Clustering and RAG must
 follow the same contracts when they arrive).
 
 Each rule is numbered so tests and pull requests can cite it ("implements D-3").
@@ -9,10 +9,18 @@ which a user can override.
 
 ---
 
+## 0. Product goal
+
+Medley-Waters is a **tool**: a user points it at a dataset, says what to predict, and
+gets a trained, servable model. The first interface is the command-line tool `mw`
+(section L). A UI may follow later. Both are thin layers over the Python API
+(section A), which stays the single engine, so every CLI feature is also available
+from Python.
+
 ## 1. Public API (A)
 
 - **A-1** The package exposes `list_algorithms`, `get_algorithm`, `train`,
-  `compare`, `serve`, `load`, `shutdown`, `hardware`. Nothing else is needed for the
+  `auto_train`, `compare`, `serve`, `load`, `shutdown`, `hardware`. Nothing else is needed for the
   common path.
 - **A-2** `train(paradigm, algorithm, X, y=None, **options) -> TrainedModel`.
   `y` may be omitted when `X` is a table and `target="col"` is given.
@@ -161,9 +169,44 @@ which a user can override.
   inference and the cluster has one. Otherwise it serves on the CPU.
 - **S-4** Bad input returns a JSON error with the reason, not a stack trace.
 
-## 9. Out of scope for v0.3
+## 9. Command-line interface (L)
 
-Neural tabular models (FT-Transformer, TabM, TabPFN v2), text embeddings from
+- **L-1 Minimum input.** `mw train DATA --target COL` MUST work with nothing else.
+  `--task regression|classification` states the problem type. Every other option has a
+  default.
+- **L-2 Dataset location.** `DATA` is a file, a folder, a glob, or a URI (`s3://`,
+  `gs://`, `abfs://`, `https://`). Formats: CSV, TSV, Parquet, JSON, JSON Lines, Excel,
+  Feather (compressed variants too). Local data under the memory limit is read into
+  memory. Larger local data and all remote URIs use the distributed tier (D-6).
+- **L-3 Task.** Without `--task`, the task is inferred from the target: non-numeric,
+  boolean, multi-label, or integer-valued with ≤ 20 distinct values means
+  classification, otherwise regression. The CLI prints what it inferred. Remote or
+  large data MUST give `--task`.
+- **L-4 Algorithm.** `--algorithm auto` (default) compares a shortlist with default
+  hyperparameters on the same validation split, keeps the best by `--metric`, and
+  refits it on all data. `--tune N` then runs an N-trial search on the winner.
+  `--algorithm NAME` trains one algorithm.
+- **L-5 Targets.** Several comma-separated target columns, or `--label-sep SEP` on one
+  column, mean multi-label classification (section C).
+- **L-6 Outputs.** `mw train` writes a model folder (default
+  `mw-models/<data>-<algorithm>-<time>`) holding the model, `report.json` and
+  `leaderboard.csv`, and prints a summary with the next commands. `--json` prints one
+  JSON object instead, for scripts and a future UI.
+- **L-7 Errors.** User errors (missing file, unknown column or algorithm, bad option)
+  print one `error:` line and exit with code 1. `--debug` shows the traceback.
+- **L-8 Other commands.**
+  `mw predict MODEL DATA [-o FILE] [--proba]` writes predictions next to the input
+  columns (CSV, Parquet, JSON, JSON Lines or stdout). Large or remote data is streamed
+  through Ray Data into a Parquet folder.
+  `mw serve MODEL [--port] [--replicas N|auto]` serves the model with Ray Serve (S).
+  `mw info MODEL`, `mw algorithms [--task]` and `mw doctor` describe models,
+  algorithms and hardware. Each accepts `--json`.
+- **L-9 Clusters.** `--ray-address` connects `train`, `predict` and `serve` to an
+  existing Ray cluster. Without it, a local Ray instance is started.
+
+## 10. Out of scope for v0.4
+
+A graphical UI (planned after the CLI), neural tabular models (FT-Transformer, TabM, TabPFN v2), text embeddings from
 transformer models (the planned upgrade to TF-IDF for D-3), Optuna search and ASHA,
 experiment tracking, multi-output regression, multi-label on the distributed tier.
 Each will be added as a numbered rule before it is built.
