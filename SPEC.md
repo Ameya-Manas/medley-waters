@@ -202,11 +202,12 @@ from Python.
 - **L-7 Errors.** User errors (missing file, unknown column or algorithm, bad option)
   print one `error:` line and exit with code 1. `--debug` shows the traceback.
 - **L-8 Other commands.**
-  `mw predict MODEL DATA [-o FILE] [--proba]` writes a file that is ready to use or
-  submit as is: the id columns (D-8), then one column named after the training target
-  holding labels in their original type and spelling (a `True`/`False` target comes
-  back as `True`/`False`, not `1`/`0` or `TRUE`). `--keep-columns all|none|COLS`
-  changes which input columns are copied. Formats: CSV, Parquet, JSON, JSON Lines or
+  `mw predict MODEL DATA [-o FILE] [--proba]` writes every input column unchanged and
+  in order, then one column named after the training target holding labels in their
+  original type and spelling (see D-4). An input column with the target's name is
+  replaced by the prediction. `--ids-only` writes only the id columns (D-8) and the
+  prediction, e.g. for a submission file. `--keep-columns all|ids|none|COLS` gives
+  finer control. Formats: CSV, Parquet, JSON, JSON Lines or
   stdout. Large or remote data is streamed
   through Ray Data into a Parquet folder.
   `mw serve MODEL [--port] [--replicas N|auto]` serves the model with Ray Serve (S).

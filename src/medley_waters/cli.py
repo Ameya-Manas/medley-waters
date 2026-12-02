@@ -230,7 +230,8 @@ def cmd_predict(args) -> int:
 
     model = mw.load(args.model)
     features = model.estimator.feature_names_ or []
-    keep: Any = args.keep_columns if args.keep_columns in ("ids", "all", "none") else _split_list(args.keep_columns)
+    keep: Any = "ids" if args.ids_only else (
+        args.keep_columns if args.keep_columns in ("ids", "all", "none") else _split_list(args.keep_columns))
     data = load_dataset(args.data, memory_limit_bytes=DEFAULT_MEMORY_LIMIT, distributed=None)
 
     def predict_frame(df: pd.DataFrame) -> pd.DataFrame:
@@ -381,9 +382,11 @@ def build_parser() -> argparse.ArgumentParser:
     pr.add_argument("-o", "--out", default="predictions.csv",
                     help="output file (.csv, .parquet, .json, .jsonl) or '-' for stdout")
     pr.add_argument("--proba", action="store_true", help="add class/label probabilities")
-    pr.add_argument("--keep-columns", default="ids",
-                    help="input columns to copy into the output: 'ids' (default: id columns such as "
-                         "PassengerId, so the file is ready to submit), 'all', 'none', or a comma list")
+    pr.add_argument("--keep-columns", default="all",
+                    help="input columns to copy into the output: 'all' (default), 'ids' (only id "
+                         "columns such as PassengerId), 'none', or a comma list")
+    pr.add_argument("--ids-only", action="store_true",
+                    help="write only the id column(s) and the prediction, e.g. for a submission file")
     pr.add_argument("--label-sep", default="|", help="separator for multi-label predictions")
     pr.set_defaults(func=cmd_predict)
 

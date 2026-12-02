@@ -49,12 +49,13 @@ class TrainedModel:
     def predict_proba(self, X) -> np.ndarray:
         return self.estimator.predict_proba(X)
 
-    def predict_frame(self, df, *, keep: str | list[str] = "ids", proba: bool = False,
+    def predict_frame(self, df, *, keep: str | list[str] = "all", proba: bool = False,
                       label_sep: str = "|"):
         """Predictions as a table ready to save or submit (SPEC L-8).
 
-        keep   "ids" (default): the id columns, then the prediction column(s)
-               "all": every input column; "none"; or a list of column names
+        keep   "all" (default): every input column, then the prediction column(s)
+               "ids": only the id columns; "none"; or a list of column names
+               An input column with the target's name is replaced by the prediction.
         The prediction column is named after the training target and holds labels in
         their original type, so e.g. bool targets come back as True/False.
         """
