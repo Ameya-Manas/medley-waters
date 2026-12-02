@@ -31,9 +31,7 @@ def _better(a: float, b: float, metric: str) -> bool:
 
 
 def _features(model: TrainedModel, X):
-    """X as the model was fitted on it (id columns removed, SPEC D-8)."""
-    if isinstance(X, pd.DataFrame) and model.id_columns:
-        return X.drop(columns=[c for c in model.id_columns if c in X.columns])
+    """X as the models receive it: id columns stay, the model handles them (SPEC F-3)."""
     return X
 
 
@@ -115,7 +113,9 @@ def auto_train(
             models[winner] = tuned
 
     build_opts = {"device": train_kwargs.get("device", "auto"),
-                  "column_types": train_kwargs.get("column_types")}
+                  "column_types": train_kwargs.get("column_types"),
+                  "id_columns": models[winner].id_columns,
+                  "feature_engineering": train_kwargs.get("feature_engineering", True)}
     best_single = models[winner]
     final: Optional[TrainedModel] = None
 

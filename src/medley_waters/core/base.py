@@ -20,6 +20,7 @@ from typing import TYPE_CHECKING, Any, Callable, Optional
 
 import cloudpickle
 import numpy as np
+import pandas as pd
 import scipy.sparse as sp
 
 if TYPE_CHECKING:
@@ -100,6 +101,8 @@ class SklearnStyleEstimator(Estimator):
         device: str = "auto",
         column_types: Optional[dict[str, str]] = None,
         preprocess: bool = True,
+        id_columns: Optional[list[str]] = None,
+        feature_engineering: bool = True,
         **params: Any,
     ) -> None:
         super().__init__(**params)
@@ -112,6 +115,9 @@ class SklearnStyleEstimator(Estimator):
         self.device = device
         self.column_types = column_types
         self.preprocess = preprocess
+        self.id_columns = list(id_columns or [])
+        self.feature_engineering = feature_engineering
+        self.builder_ = None
         self.model_ = None
         self.prep_ = None
         self.labels_ = None
@@ -120,14 +126,29 @@ class SklearnStyleEstimator(Estimator):
     # ---- data ---------------------------------------------------------------
     def _transform(self, X, fitting: bool = False):
         from ..data import build_preprocessor, infer_schema, to_frame
+        from ..data.features import FeatureBuilder
 
-        X = to_frame(X, None if fitting else self.feature_names_)
+        ids = getattr(self, "id_columns", [])
+        if fitting:
+            X = to_frame(X)
+        else:
+            if isinstance(X, pd.DataFrame) or (isinstance(X, list) and X and isinstance(X[0], dict)):
+                X = to_frame(X)
+                for c in ids:  # id columns are optional when predicting (SPEC F-3)
+                    if c not in X.columns:
+                        X[c] = np.nan
+            X = to_frame(X, self.feature_names_)
         if sp.issparse(X):
             if not self.accepts_sparse:
                 X = X.toarray()
             return X
         if fitting:
             self.feature_names_ = list(X.columns)
+            fe = getattr(self, "feature_engineering", True)
+            self.builder_ = FeatureBuilder(ids, split_columns=fe, id_features=fe).fit(X)
+        if getattr(self, "builder_", None) is not None:
+            X = self.builder_.transform(X)
+        if fitting:
             self.schema_ = infer_schema(X, self.column_types)
             if not self.preprocess:
                 return X

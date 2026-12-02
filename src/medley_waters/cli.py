@@ -156,6 +156,7 @@ def cmd_train(args) -> int:
         raise CLIError(f"--group-col {args.group_col!r} is not a column of the dataset")
     common = dict(
         cv="auto" if args.cv is None else args.cv,
+        feature_engineering=not args.no_feature_engineering,
         groups=X[args.group_col].to_numpy() if args.group_col and in_memory else None,
         device=args.device, column_types=_column_types(args) or None, id_columns=id_columns,
         validation_size=args.validation_size, validation_data=validation,
@@ -216,6 +217,11 @@ def cmd_train(args) -> int:
         _print(args, f"  ensemble: {e['method']} of {', '.join(e['members'])}{weights}")
     if info.get("id_columns"):
         _print(args, f"  id columns (not used as features, kept in predictions): {info['id_columns']}")
+    eng = info.get("engineered_features") or {}
+    for col, rule in (eng.get("split_columns") or {}).items():
+        _print(args, f"  split {col!r} on {rule['delimiter']!r} into {rule['parts']} parts")
+    for col, feats in (eng.get("id_group_features") or {}).items():
+        _print(args, f"  from {col!r}: {', '.join(feats)}")
     for k, v in model.metrics.items():
         if k.endswith("_std"):
             continue
@@ -261,7 +267,7 @@ def cmd_predict(args) -> int:
     data = load_dataset(args.data, memory_limit_bytes=DEFAULT_MEMORY_LIMIT, distributed=None)
 
     def predict_frame(df: pd.DataFrame) -> pd.DataFrame:
-        missing = [c for c in features if c not in df.columns]
+        missing = [c for c in features if c not in df.columns and c not in model.id_columns]
         if missing:
             raise CLIError(f"Dataset is missing feature columns the model needs: {missing}")
         if args.proba and not model.estimator.supports_proba:
@@ -397,6 +403,8 @@ def build_parser() -> argparse.ArgumentParser:
     t.add_argument("--group-col", metavar="COL",
                    help="keep rows with the same value in COL in the same fold (e.g. a family "
                         "or customer column)")
+    t.add_argument("--no-feature-engineering", action="store_true",
+                   help="don't split combined columns (e.g. 'B/0/P') or derive id-group features")
     t.add_argument("--no-ensemble", action="store_true",
                    help="don't try ensembling the top models (with --algorithm auto)")
     t.add_argument("--ensemble-size", type=int, default=3, metavar="K",
