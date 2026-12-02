@@ -93,7 +93,7 @@ def cmd_train(args) -> int:
 
     import medley_waters as mw
     from medley_waters.core.targets import infer_task
-    from medley_waters.data.io import load_dataset
+    from medley_waters.data.io import load_dataset, read_raw_text_columns
     from medley_waters.ray_backend.train import DEFAULT_MEMORY_LIMIT
 
     targets = _split_list(args.target)
@@ -106,6 +106,7 @@ def cmd_train(args) -> int:
     _print(args, f"Loading {args.data} ...")
     data = load_dataset(args.data, memory_limit_bytes=limit, distributed=distributed)
     in_memory = isinstance(data, pd.DataFrame)
+    raw_index_source = data if in_memory else None
 
     if in_memory:
         missing = [t for t in targets if t not in data.columns]
@@ -136,6 +137,11 @@ def cmd_train(args) -> int:
             raise CLIError("Give --task regression|classification for large or remote datasets")
         task = infer_task(y)
         _print(args, f"  task not given; inferred {task} from the target")
+    if task == "classification" and in_memory and len(targets) == 1 and args.label_sep is None:
+        # SPEC D-4: predict labels spelled exactly as in the training file (TRUE stays TRUE).
+        raw = read_raw_text_columns(args.data, targets)
+        if raw is not None and len(raw) == len(raw_index_source):
+            y = raw[targets[0]].reindex(y.index).rename(targets[0])
     if task == "regression" and len(targets) > 1:
         raise CLIError("Several target columns means multi-label classification; use --task classification")
 

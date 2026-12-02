@@ -54,7 +54,9 @@ from Python.
   | datetime | year, month, day, day-of-week, hour, plus epoch seconds |
 - **D-4 Labels.** Classification labels MAY be any hashable type (strings, ints,
   bools). They are encoded internally and decoded on output, so `predict` returns the
-  original labels. Multi-label targets follow section C.
+  original labels. Multi-label targets follow section C. When training data comes from a
+  text file (CSV/TSV), classification labels keep their exact spelling from the file
+  (`TRUE`, `true`, `Yes`, `1` stay as written); the tool imposes no convention of its own.
 - **D-5 Serving input.** Serving MUST accept the same raw format the model was
   trained on (records with the original column names, or rows in the original column
   order). Preprocessing runs inside the deployment. Clients never preprocess.

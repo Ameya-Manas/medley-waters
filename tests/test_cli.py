@@ -187,3 +187,15 @@ def test_d8_id_columns_none_keeps_them_as_features(spaceship, tmp_path, capsys):
                        "-a", "logistic_regression", "--id-columns", "none",
                        "-o", tmp_path / "m", "--json")
     assert code == 0 and "PassengerId" in json.loads(out)["features"]
+
+
+@pytest.mark.parametrize("spelling", [("TRUE", "FALSE"), ("true", "false"), ("Yes", "No"), ("1", "0")])
+def test_d4_labels_keep_training_file_spelling(spaceship, tmp_path, capsys, spelling):
+    df = pd.read_csv(spaceship / "train.csv")
+    df["Transported"] = np.where(df["Transported"], spelling[0], spelling[1])
+    df.to_csv(tmp_path / "train.csv", index=False)
+    run(capsys, "train", tmp_path / "train.csv", "-t", "Transported", "--task", "classification",
+        "-a", "lightgbm", "-o", tmp_path / "m")
+    run(capsys, "predict", tmp_path / "m", spaceship / "test.csv", "-o", tmp_path / "p.csv")
+    values = {l.split(",")[1] for l in (tmp_path / "p.csv").read_text().splitlines()[1:]}
+    assert values and values <= set(spelling)
