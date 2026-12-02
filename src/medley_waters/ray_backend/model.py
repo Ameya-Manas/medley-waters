@@ -37,6 +37,9 @@ class TrainedModel:
     tier: str = "in-memory"
     target: Optional[list[str]] = None  # label column name(s), for prediction output
     id_columns: list[str] = field(default_factory=list)  # SPEC D-8
+    validation: Optional[dict[str, Any]] = None  # how metrics were measured (SPEC V-1)
+    # Out-of-fold predictions from CV (SPEC V-4): kept in memory for ensembling, saved as oof.npy
+    oof: Optional[np.ndarray] = field(default=None, repr=False)
     versions: dict[str, str] = field(default_factory=_versions)
 
     @property
@@ -100,6 +103,8 @@ class TrainedModel:
             "task": getattr(self.estimator, "task", None),
             "target": self.target,
             "id_columns": self.id_columns,
+            "validation": self.validation,
+            "ensemble": getattr(self.estimator, "summary", None),
             "params": self.params,
             "metrics": self.metrics,
             "features": self.estimator.feature_names_,
@@ -117,6 +122,8 @@ class TrainedModel:
         meta = {**self.info(), "paradigm": self.paradigm.value, "name": self.algorithm,
                 "trials": _jsonable(self.trials)}
         (directory / META_FILE).write_text(json.dumps(meta, indent=2))
+        if self.oof is not None:
+            np.save(directory / "oof.npy", self.oof)
         return directory
 
     @classmethod
@@ -129,6 +136,8 @@ class TrainedModel:
             metrics=meta["metrics"], trials=meta.get("trials", []),
             checkpoint_path=str(directory), tier=meta.get("tier", "in-memory"),
             target=meta.get("target"), id_columns=meta.get("id_columns") or [],
+            validation=meta.get("validation"),
+            oof=np.load(directory / "oof.npy") if (directory / "oof.npy").exists() else None,
             versions=meta.get("versions", {}),
         )
 

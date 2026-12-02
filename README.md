@@ -17,7 +17,10 @@ mw serve mw-models/<model> --port 8000
 mw info mw-models/<model>   |   mw algorithms   |   mw doctor
 ```
 
-Only the dataset and the target are required. `mw train --help` lists the options:
+Only the dataset and the target are required. By default `mw train` uses 5-fold
+cross-validation (holdout above 50k rows), shows each score as mean ± spread, and
+tries an ensemble of the top three models, keeping it only if it scores better
+out-of-fold. `--cv N`, `--group-col COL` and `--no-ensemble` change that. `mw train --help` lists the options:
 `--algorithm`, `--tune N`, `--metric`, `--device`, `--drop`, `--text-columns`,
 `--validation-data`, `--ray-address` and more. Every command also takes `--json`.
 

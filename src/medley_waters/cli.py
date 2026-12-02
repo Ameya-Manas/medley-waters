@@ -72,9 +72,9 @@ def _print(args, text: str = "") -> None:
 
 def _table(rows: list[dict[str, Any]], cols: list[str]) -> str:
     def fmt(v):
-        if isinstance(v, float):
-            return f"{v:.4f}"
-        return "" if v is None or (isinstance(v, float) and v != v) else str(v)
+        if v is None or (isinstance(v, float) and v != v):
+            return ""
+        return f"{v:.4f}" if isinstance(v, float) else str(v)
 
     widths = {c: max(len(c), *(len(fmt(r.get(c))) for r in rows)) for c in cols}
     lines = ["  ".join(c.ljust(widths[c]) for c in cols)]
@@ -152,7 +152,11 @@ def cmd_train(args) -> int:
 
     id_columns = None if not args.id_columns else (
         [] if args.id_columns == "none" else _split_list(args.id_columns))
+    if args.group_col and in_memory and args.group_col not in X.columns:
+        raise CLIError(f"--group-col {args.group_col!r} is not a column of the dataset")
     common = dict(
+        cv="auto" if args.cv is None else args.cv,
+        groups=X[args.group_col].to_numpy() if args.group_col and in_memory else None,
         device=args.device, column_types=_column_types(args) or None, id_columns=id_columns,
         validation_size=args.validation_size, validation_data=validation,
         distributed=distributed if in_memory else True, num_workers=args.workers,
@@ -164,7 +168,9 @@ def cmd_train(args) -> int:
     if args.algorithm == "auto":
         _print(args, f"Comparing algorithms for {task} ...")
         model, board = mw.auto_train(task, X, y, candidates=_split_list(args.candidates) or None,
-                                     tune_samples=args.tune, metric=args.metric, **common)
+                                     tune_samples=args.tune, metric=args.metric,
+                                     ensemble=not args.no_ensemble, ensemble_size=args.ensemble_size,
+                                     **common)
     else:
         tune = mw.TuneOptions(num_samples=args.tune, metric=args.metric) if args.tune > 1 else None
         _print(args, f"Training {task}/{args.algorithm} ...")
@@ -184,17 +190,37 @@ def cmd_train(args) -> int:
     if args.json:
         print(json.dumps(report, default=str))
         return 0
+    from medley_waters.ray_backend.metrics import DEFAULT_METRIC, METRIC_MODES
+
+    primary = args.metric or DEFAULT_METRIC[mw.Paradigm.parse(task)]
+    validation = info.get("validation") or {}
+    scheme = (f"{validation['folds']}-fold cross-validation" + (", grouped" if validation.get("grouped") else "")
+              if validation.get("scheme") == "cv" else "holdout split")
     if len(board) > 1:
-        cols = ["algorithm"] + [c for c in board.columns if c not in ("algorithm", "error")]
-        _print(args, "\nLeaderboard (validation split)\n" + _table(board.to_dict(orient="records"), cols))
+        records = board.to_dict(orient="records")
+        for r in records:  # show the primary metric as "mean ± spread"
+            std = r.get(f"{primary}_std")
+            if isinstance(r.get(primary), float) and isinstance(std, float) and std == std:
+                r[primary] = f"{r[primary]:.4f} ± {std:.4f}"
+        others = [c for c in board.columns if c in METRIC_MODES and c != primary]
+        cols = ["algorithm", primary] + others + (["device"] if "device" in board else [])
+        _print(args, f"\nLeaderboard ({scheme}; ensembles scored on out-of-fold predictions)\n"
+               + _table(records, cols))
         if "error" in board and board["error"].notna().any():
             for r in board[board["error"].notna()].itertuples():
                 _print(args, f"  skipped {r.algorithm}: {r.error}")
-    _print(args, f"\nBest: {model.key}  ({info['task']}, {info['tier']}, {info['device_used']})")
+    _print(args, f"\nBest: {model.key}  ({info['task']}, {info['tier']}, {info['device_used']}, {scheme})")
+    if info.get("ensemble"):
+        e = info["ensemble"]
+        weights = f", weights {e['weights']}" if e.get("weights") else ""
+        _print(args, f"  ensemble: {e['method']} of {', '.join(e['members'])}{weights}")
     if info.get("id_columns"):
         _print(args, f"  id columns (not used as features, kept in predictions): {info['id_columns']}")
     for k, v in model.metrics.items():
-        _print(args, f"  {k:<18} {v:.4f}")
+        if k.endswith("_std"):
+            continue
+        std = model.metrics.get(f"{k}_std")
+        _print(args, f"  {k:<18} {v:.4f}" + (f" ± {std:.4f}" if std is not None else ""))
     if info.get("device_note"):
         _print(args, f"  note: {info['device_note']}")
     _print(args, f"\nSaved to {out}  ({report['seconds']}s)")
@@ -363,7 +389,18 @@ def build_parser() -> argparse.ArgumentParser:
     t.add_argument("--column-type", action="append", metavar="COL=TYPE",
                    help="override a column type (numeric, boolean, categorical, text, datetime)")
     t.add_argument("--validation-data", help="separate validation dataset (default: hold out a split)")
-    t.add_argument("--validation-size", type=float, default=0.2)
+    t.add_argument("--validation-size", type=float, default=0.2,
+                   help="holdout fraction when cross-validation is off")
+    t.add_argument("--cv", type=int, metavar="N",
+                   help="N-fold cross-validation; 0 = single holdout (default: 5 folds up to "
+                        "50k rows, holdout above)")
+    t.add_argument("--group-col", metavar="COL",
+                   help="keep rows with the same value in COL in the same fold (e.g. a family "
+                        "or customer column)")
+    t.add_argument("--no-ensemble", action="store_true",
+                   help="don't try ensembling the top models (with --algorithm auto)")
+    t.add_argument("--ensemble-size", type=int, default=3, metavar="K",
+                   help="how many top models an ensemble may combine (default 3)")
     t.add_argument("--device", choices=("auto", "gpu", "cpu"), default="auto",
                    help="auto uses a GPU when present (default)")
     g = t.add_mutually_exclusive_group()

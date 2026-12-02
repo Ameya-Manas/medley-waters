@@ -1,6 +1,6 @@
 # Medley-Waters Specification
 
-Status: v0.4 draft · Scope: Regression and Classification (Clustering and RAG must
+Status: v0.5 draft · Scope: Regression and Classification (Clustering and RAG must
 follow the same contracts when they arrive).
 
 Each rule is numbered so tests and pull requests can cite it ("implements D-3").
@@ -157,8 +157,8 @@ from Python.
 ## 7. Training (T)
 
 - **T-1** Every in-memory fit is a Ray Tune trial. A plain fit is one trial.
-- **T-2** Without `validation_data`, a holdout split is made (stratified for
-  classification). Metrics are always computed on data the trial did not train on.
+- **T-2** Metrics are always computed on data the model did not train on. How that
+  data is chosen is section V.
 - **T-3** `tune_options` turns on hyperparameter search. Fixed `params` always win
   over the search space.
 - **T-4** `refit=True` (default) refits the best configuration on all data as a Ray
@@ -166,6 +166,41 @@ from Python.
   validation split drives early stopping and metrics.
 - **T-5** The model records: algorithm, params, metrics, all trial results, schema,
   device used, library versions.
+
+## 7a. Validation (V)
+
+- **V-1 Scheme.** `cv="auto"` (default) uses 5-fold cross-validation up to 50,000 rows
+  and a single 20% holdout above that. `cv=N` forces N folds, `cv=0` forces the holdout.
+  The distributed tier always uses a holdout. `validation_data` replaces both.
+- **V-2 Folds.** Folds are stratified for binary and multi-class labels (when every
+  class has at least N rows). `groups` (`--group-col`) keeps all rows sharing a value
+  in the same fold, stratified where possible. One Ray Tune trial runs all folds of
+  one configuration, so searches compare configurations on identical folds.
+- **V-3 Reported metrics.** With CV, each metric is the mean over folds and
+  `<metric>_std` is its spread (sample standard deviation). The CLI prints the primary
+  metric as `mean ± spread`. The model records the scheme in `info()["validation"]`.
+- **V-4 Out-of-fold predictions.** Each CV trial keeps the predictions every row got
+  from the fold that did not train on it (probabilities for classification). The best
+  trial's are stored on the model (`oof.npy`) and drive ensembling (E).
+- **V-5 Final model.** After validation, the chosen configuration is refit on all rows.
+
+## 7b. Ensembling (E)
+
+- **E-1 When.** `auto_train(..., ensemble=True)` (default, CLI `--algorithm auto`)
+  considers the top `ensemble_size` (default 3) models of the comparison. It needs
+  out-of-fold predictions, so it runs only with cross-validation. `--no-ensemble` turns it off.
+- **E-2 Combiners.** `average` (equal weights), `weighted` (greedy forward selection
+  with replacement on out-of-fold predictions), and `stack` (a logistic regression, or
+  non-negative linear regression, trained on the members' out-of-fold outputs and
+  scored with an inner 5-fold cross-validation). Multi-label uses average and weighted only.
+- **E-3 Selection.** The combiner with the best out-of-fold score is compared with the
+  best single model's out-of-fold score. The ensemble is kept only if it is strictly
+  better. Otherwise the single model is returned. Both outcomes appear in the leaderboard.
+- **E-4 Final ensemble.** Members are refit on all rows in parallel Ray tasks. The
+  ensemble is a regular model: it saves, loads, predicts, serves and reports
+  `info()["ensemble"]` (method, members, weights).
+- **E-5 Honesty.** Ensemble metrics are computed from out-of-fold predictions, never
+  from data a member trained on.
 
 ## 8. Serving (S)
 
@@ -190,8 +225,9 @@ from Python.
   classification, otherwise regression. The CLI prints what it inferred. Remote or
   large data MUST give `--task`.
 - **L-4 Algorithm.** `--algorithm auto` (default) compares a shortlist with default
-  hyperparameters on the same validation split, keeps the best by `--metric`, and
-  refits it on all data. `--tune N` then runs an N-trial search on the winner.
+  hyperparameters on the same folds (V), optionally tunes the winner (`--tune N`),
+  tries an ensemble of the top models (E), and refits the final model on all data.
+  `--cv N`, `--group-col COL`, `--no-ensemble` and `--ensemble-size K` adjust this.
   `--algorithm NAME` trains one algorithm.
 - **L-5 Targets.** Several comma-separated target columns, or `--label-sep SEP` on one
   column, mean multi-label classification (section C).
@@ -216,7 +252,7 @@ from Python.
 - **L-9 Clusters.** `--ray-address` connects `train`, `predict` and `serve` to an
   existing Ray cluster. Without it, a local Ray instance is started.
 
-## 10. Out of scope for v0.4
+## 10. Out of scope for v0.5
 
 A graphical UI (planned after the CLI), neural tabular models (FT-Transformer, TabM, TabPFN v2), text embeddings from
 transformer models (the planned upgrade to TF-IDF for D-3), Optuna search and ASHA,
