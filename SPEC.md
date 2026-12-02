@@ -54,10 +54,17 @@ from Python.
   | datetime | year, month, day, day-of-week, hour, plus epoch seconds |
 - **D-4 Labels.** Classification labels MAY be any hashable type (strings, ints,
   bools). They are encoded internally and decoded on output, so `predict` returns the
-  original labels. Multi-label targets follow section C.
+  original labels. Multi-label targets follow section C. When training data comes from a
+  text file (CSV/TSV), classification labels keep their exact spelling from the file
+  (`TRUE`, `true`, `Yes`, `1` stay as written); the tool imposes no convention of its own.
 - **D-5 Serving input.** Serving MUST accept the same raw format the model was
   trained on (records with the original column names, or rows in the original column
   order). Preprocessing runs inside the deployment. Clients never preprocess.
+- **D-8 Row identifiers.** A column named like an id (`id`, `*_id`, `*Id`, `*ID`,
+  `uuid`, `key`, ...) whose values are ≥ 95% unique is a row identifier. It is not used
+  as a feature (it carries no signal and invites overfitting), it is recorded on the
+  model, and predictions copy it into the output. `id_columns=[...]` (`--id-columns`)
+  overrides the detection, and `[]` (`none`) disables it.
 - **D-6 Scale tiers.** The training path is picked from the data size:
   | Tier | When | Path |
   |---|---|---|
@@ -195,8 +202,12 @@ from Python.
 - **L-7 Errors.** User errors (missing file, unknown column or algorithm, bad option)
   print one `error:` line and exit with code 1. `--debug` shows the traceback.
 - **L-8 Other commands.**
-  `mw predict MODEL DATA [-o FILE] [--proba]` writes predictions next to the input
-  columns (CSV, Parquet, JSON, JSON Lines or stdout). Large or remote data is streamed
+  `mw predict MODEL DATA [-o FILE] [--proba]` writes a file that is ready to use or
+  submit as is: the id columns (D-8), then one column named after the training target
+  holding labels in their original type and spelling (a `True`/`False` target comes
+  back as `True`/`False`, not `1`/`0` or `TRUE`). `--keep-columns all|none|COLS`
+  changes which input columns are copied. Formats: CSV, Parquet, JSON, JSON Lines or
+  stdout. Large or remote data is streamed
   through Ray Data into a Parquet folder.
   `mw serve MODEL [--port] [--replicas N|auto]` serves the model with Ray Serve (S).
   `mw info MODEL`, `mw algorithms [--task]` and `mw doctor` describe models,

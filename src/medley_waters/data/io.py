@@ -48,6 +48,41 @@ def is_remote(location: str) -> bool:
     return "://" in location and not location.startswith("file://")
 
 
+def _local_files(location: str) -> list[str]:
+    local = location[len("file://"):] if location.startswith("file://") else location
+    if any(c in local for c in "*?["):
+        return sorted(glob.glob(local))
+    if Path(local).is_dir():
+        return sorted(str(p) for p in Path(local).rglob("*") if p.is_file()
+                      and _suffix(str(p)) in READERS and not p.name.startswith((".", "_")))
+    if not Path(local).exists():
+        raise FileNotFoundError(f"No dataset at {location}")
+    return [local]
+
+
+TEXT_FORMATS = {".csv": ",", ".tsv": "\t", ".txt": None}
+
+
+def read_raw_text_columns(location: str, columns: list[str]) -> Optional[pd.DataFrame]:
+    """Re-read columns as the exact text in the file (SPEC D-4).
+
+    pandas turns TRUE/true/True into one bool and 1 into 1.0 when a column has gaps;
+    labels must come back spelled exactly as in the training file. Returns None when
+    the dataset is not plain text (Parquet etc. already store types exactly).
+    """
+    if is_remote(str(location)):
+        return None
+    files = _local_files(str(location))
+    if not files or any(_suffix(f) not in TEXT_FORMATS for f in files):
+        return None
+    frames = []
+    for f in files:
+        sep = TEXT_FORMATS[_suffix(f)]
+        frames.append(pd.read_csv(f, sep=sep, engine="python" if sep is None else "c",
+                                  usecols=lambda c: c in columns, dtype=str))
+    return frames[0] if len(frames) == 1 else pd.concat(frames, ignore_index=True)
+
+
 def load_dataset(location: str, *, memory_limit_bytes: int, distributed: Optional[bool] = None) -> Any:
     """Return a DataFrame (in-memory tier) or the location string (distributed tier)."""
     location = str(location)
@@ -58,16 +93,7 @@ def load_dataset(location: str, *, memory_limit_bytes: int, distributed: Optiona
             raise ValueError("Remote datasets are read with Ray Data (distributed tier); "
                              "download the file to read it in memory")
         return location
-    local = location[len("file://"):] if location.startswith("file://") else location
-    if any(c in local for c in "*?["):
-        files = sorted(glob.glob(local))
-    elif Path(local).is_dir():
-        files = sorted(str(p) for p in Path(local).rglob("*") if p.is_file()
-                       and _suffix(str(p)) in READERS and not p.name.startswith((".", "_")))
-    else:
-        if not Path(local).exists():
-            raise FileNotFoundError(f"No dataset at {location}")
-        files = [local]
+    files = _local_files(location)
     if not files:
         raise FileNotFoundError(f"No supported files ({', '.join(SUPPORTED)}) at {location}")
     suffixes = {_suffix(f) for f in files}

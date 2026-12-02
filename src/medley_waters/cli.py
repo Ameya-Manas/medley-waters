@@ -93,7 +93,7 @@ def cmd_train(args) -> int:
 
     import medley_waters as mw
     from medley_waters.core.targets import infer_task
-    from medley_waters.data.io import load_dataset
+    from medley_waters.data.io import load_dataset, read_raw_text_columns
     from medley_waters.ray_backend.train import DEFAULT_MEMORY_LIMIT
 
     targets = _split_list(args.target)
@@ -106,6 +106,7 @@ def cmd_train(args) -> int:
     _print(args, f"Loading {args.data} ...")
     data = load_dataset(args.data, memory_limit_bytes=limit, distributed=distributed)
     in_memory = isinstance(data, pd.DataFrame)
+    raw_index_source = data if in_memory else None
 
     if in_memory:
         missing = [t for t in targets if t not in data.columns]
@@ -136,6 +137,11 @@ def cmd_train(args) -> int:
             raise CLIError("Give --task regression|classification for large or remote datasets")
         task = infer_task(y)
         _print(args, f"  task not given; inferred {task} from the target")
+    if task == "classification" and in_memory and len(targets) == 1 and args.label_sep is None:
+        # SPEC D-4: predict labels spelled exactly as in the training file (TRUE stays TRUE).
+        raw = read_raw_text_columns(args.data, targets)
+        if raw is not None and len(raw) == len(raw_index_source):
+            y = raw[targets[0]].reindex(y.index).rename(targets[0])
     if task == "regression" and len(targets) > 1:
         raise CLIError("Several target columns means multi-label classification; use --task classification")
 
@@ -144,8 +150,10 @@ def cmd_train(args) -> int:
         vdf = load_dataset(args.validation_data, memory_limit_bytes=limit, distributed=False)
         validation = (vdf.drop(columns=targets), vdf[targets[0]] if len(targets) == 1 else vdf[targets])
 
+    id_columns = None if not args.id_columns else (
+        [] if args.id_columns == "none" else _split_list(args.id_columns))
     common = dict(
-        device=args.device, column_types=_column_types(args) or None,
+        device=args.device, column_types=_column_types(args) or None, id_columns=id_columns,
         validation_size=args.validation_size, validation_data=validation,
         distributed=distributed if in_memory else True, num_workers=args.workers,
         memory_limit_bytes=limit, random_state=args.seed,
@@ -183,6 +191,8 @@ def cmd_train(args) -> int:
             for r in board[board["error"].notna()].itertuples():
                 _print(args, f"  skipped {r.algorithm}: {r.error}")
     _print(args, f"\nBest: {model.key}  ({info['task']}, {info['tier']}, {info['device_used']})")
+    if info.get("id_columns"):
+        _print(args, f"  id columns (not used as features, kept in predictions): {info['id_columns']}")
     for k, v in model.metrics.items():
         _print(args, f"  {k:<18} {v:.4f}")
     if info.get("device_note"):
@@ -194,28 +204,6 @@ def cmd_train(args) -> int:
 
 
 # ---- predict -------------------------------------------------------------------
-def _prediction_frame(model, X, *, proba: bool, label_sep: str):
-    import numpy as np
-    import pandas as pd
-
-    pred = model.predict(X)
-    out = pd.DataFrame(index=range(len(pred)))
-    if pred.ndim == 2:  # multi-label indicators
-        for j, c in enumerate(model.classes):
-            out[f"pred_{c}"] = pred[:, j]
-    elif pred.dtype == object and len(pred) and isinstance(pred[0], list):
-        out["prediction"] = [label_sep.join(map(str, p)) for p in pred]
-    else:
-        out["prediction"] = pred
-    if proba:
-        if not model.estimator.supports_proba:
-            raise CLIError("This model does not produce probabilities")
-        P = np.asarray(model.predict_proba(X))
-        for j, c in enumerate(model.classes):
-            out[f"proba_{c}"] = P[:, j]
-    return out
-
-
 def _write(df, path: str) -> None:
     if path == "-":
         df.to_csv(sys.stdout, index=False)
@@ -242,20 +230,16 @@ def cmd_predict(args) -> int:
 
     model = mw.load(args.model)
     features = model.estimator.feature_names_ or []
-    keep = None if args.keep_columns == "all" else _split_list(args.keep_columns)
+    keep: Any = args.keep_columns if args.keep_columns in ("ids", "all", "none") else _split_list(args.keep_columns)
     data = load_dataset(args.data, memory_limit_bytes=DEFAULT_MEMORY_LIMIT, distributed=None)
 
     def predict_frame(df: pd.DataFrame) -> pd.DataFrame:
         missing = [c for c in features if c not in df.columns]
         if missing:
             raise CLIError(f"Dataset is missing feature columns the model needs: {missing}")
-        preds = _prediction_frame(model, df[features] if features else df, proba=args.proba,
-                                  label_sep=args.label_sep)
-        if keep is None:
-            base = df.reset_index(drop=True)
-        else:
-            base = df[[c for c in keep if c in df.columns]].reset_index(drop=True)
-        return pd.concat([base, preds], axis=1)
+        if args.proba and not model.estimator.supports_proba:
+            raise CLIError("This model does not produce probabilities")
+        return model.predict_frame(df, keep=keep, proba=args.proba, label_sep=args.label_sep)
 
     if isinstance(data, pd.DataFrame):
         result = predict_frame(data)
@@ -369,7 +353,10 @@ def build_parser() -> argparse.ArgumentParser:
     t.add_argument("--metric", help="metric to optimise (default: rmse for regression, f1_macro for classification)")
     t.add_argument("--label-sep", metavar="SEP",
                    help="target cells hold several labels separated by SEP (multi-label), e.g. '|'")
-    t.add_argument("--drop", help="comma-separated columns to ignore (ids, leaks)")
+    t.add_argument("--drop", help="comma-separated columns to ignore (leaks, irrelevant columns)")
+    t.add_argument("--id-columns",
+                   help="row-id columns: not used as features, copied into predictions "
+                        "(default: detected, e.g. PassengerId; 'none' to disable)")
     t.add_argument("--text-columns", help="force these columns to be treated as free text")
     t.add_argument("--categorical-columns", help="force these columns to be treated as categories")
     t.add_argument("--column-type", action="append", metavar="COL=TYPE",
@@ -394,8 +381,9 @@ def build_parser() -> argparse.ArgumentParser:
     pr.add_argument("-o", "--out", default="predictions.csv",
                     help="output file (.csv, .parquet, .json, .jsonl) or '-' for stdout")
     pr.add_argument("--proba", action="store_true", help="add class/label probabilities")
-    pr.add_argument("--keep-columns", default="all",
-                    help="input columns to copy into the output: 'all' (default) or a comma list")
+    pr.add_argument("--keep-columns", default="ids",
+                    help="input columns to copy into the output: 'ids' (default: id columns such as "
+                         "PassengerId, so the file is ready to submit), 'all', 'none', or a comma list")
     pr.add_argument("--label-sep", default="|", help="separator for multi-label predictions")
     pr.set_defaults(func=cmd_predict)
 
@@ -437,6 +425,12 @@ def main(argv: Optional[list[str]] = None) -> int:
         return args.func(args)
     except KeyboardInterrupt:
         return 130
+    except BrokenPipeError:  # output piped into e.g. `head`
+        try:
+            sys.stdout = open(os.devnull, "w")
+        except OSError:
+            pass
+        return 0
     except Exception as exc:
         if args.debug:
             raise

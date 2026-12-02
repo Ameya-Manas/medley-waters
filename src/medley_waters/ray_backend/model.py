@@ -35,6 +35,8 @@ class TrainedModel:
     trials: list[dict[str, Any]] = field(default_factory=list)
     checkpoint_path: Optional[str] = None
     tier: str = "in-memory"
+    target: Optional[list[str]] = None  # label column name(s), for prediction output
+    id_columns: list[str] = field(default_factory=list)  # SPEC D-8
     versions: dict[str, str] = field(default_factory=_versions)
 
     @property
@@ -47,6 +49,44 @@ class TrainedModel:
     def predict_proba(self, X) -> np.ndarray:
         return self.estimator.predict_proba(X)
 
+    def predict_frame(self, df, *, keep: str | list[str] = "ids", proba: bool = False,
+                      label_sep: str = "|"):
+        """Predictions as a table ready to save or submit (SPEC L-8).
+
+        keep   "ids" (default): the id columns, then the prediction column(s)
+               "all": every input column; "none"; or a list of column names
+        The prediction column is named after the training target and holds labels in
+        their original type, so e.g. bool targets come back as True/False.
+        """
+        import pandas as pd
+
+        df = df.reset_index(drop=True)
+        pred = self.predict(df)
+        out = pd.DataFrame(index=df.index)
+        target = self.target or []
+        if np.ndim(pred) == 2:  # multi-label indicators: one column per label
+            for j, c in enumerate(self.classes):
+                out[str(c)] = pred[:, j]
+        elif pred.dtype == object and len(pred) and isinstance(pred[0], list):
+            out[target[0] if len(target) == 1 else "prediction"] = [
+                label_sep.join(map(str, p)) for p in pred]
+        else:
+            out[target[0] if len(target) == 1 else "prediction"] = pred
+        if proba:
+            P = np.asarray(self.predict_proba(df))
+            if P.ndim == 2:
+                for j, c in enumerate(self.classes):
+                    out[f"proba_{c}"] = P[:, j]
+        if keep == "all":
+            cols = [c for c in df.columns if c not in out.columns]
+        elif keep == "ids":
+            cols = [c for c in self.id_columns if c in df.columns]
+        elif keep == "none":
+            cols = []
+        else:
+            cols = [c for c in keep if c in df.columns]
+        return pd.concat([df[cols], out], axis=1)
+
     @property
     def classes(self) -> Optional[list]:
         c = self.estimator.classes_
@@ -57,6 +97,8 @@ class TrainedModel:
             "algorithm": self.key,
             "tier": self.tier,
             "task": getattr(self.estimator, "task", None),
+            "target": self.target,
+            "id_columns": self.id_columns,
             "params": self.params,
             "metrics": self.metrics,
             "features": self.estimator.feature_names_,
@@ -85,6 +127,7 @@ class TrainedModel:
             estimator=Estimator.load(directory), params=meta["params"],
             metrics=meta["metrics"], trials=meta.get("trials", []),
             checkpoint_path=str(directory), tier=meta.get("tier", "in-memory"),
+            target=meta.get("target"), id_columns=meta.get("id_columns") or [],
             versions=meta.get("versions", {}),
         )
 
