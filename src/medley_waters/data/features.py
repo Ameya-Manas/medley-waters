@@ -136,6 +136,16 @@ class FeatureBuilder:
                                      else member.astype(object))
         return out
 
+    def source(self, feature: str) -> str:
+        """The input column an engineered feature came from (SPEC X-3)."""
+        for col, rule in self.splits_.items():
+            if feature == col or any(feature == f"{col}__{i}" for i in range(rule["splits"] + 1)):
+                return col
+        for col in self.id_groups_:
+            if feature in (f"{col}__group_size", f"{col}__member"):
+                return col
+        return feature
+
     def describe(self) -> dict[str, Any]:
         return {
             "split_columns": {c: {"delimiter": r["delimiter"], "parts": r["splits"] + 1,

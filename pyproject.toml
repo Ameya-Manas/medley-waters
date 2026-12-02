@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "medley-waters"
-version = "0.3.0"
+version = "0.4.0"
 description = "ML Algo Junction: pick the algorithm that fits your application; train and serve it on Ray."
 requires-python = ">=3.10"
 dependencies = [
@@ -27,10 +27,11 @@ gpu = [
   "medley-waters[boosting,neural]",
   "cuml-cu12>=25.0; platform_system == 'Linux'",  # GPU scikit-learn equivalents (RAPIDS)
 ]
-all = ["medley-waters[gpu]"]
+explain = ["shap>=0.46", "matplotlib"]  # SHAP explanations (mw train/predict --explain)
+all = ["medley-waters[gpu,explain]"]
 excel = ["openpyxl"]
 cloud = ["s3fs", "gcsfs", "adlfs"]
-dev = ["pytest", "requests"]
+dev = ["pytest", "requests", "shap>=0.46", "matplotlib"]
 
 # Third-party algorithm packs register here, e.g. a clustering plugin:
 #   [project.entry-points."medley_waters.algorithms"]

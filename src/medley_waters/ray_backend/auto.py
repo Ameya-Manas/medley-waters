@@ -17,7 +17,7 @@ from ..core import REGISTRY, Paradigm
 from .metrics import DEFAULT_METRIC, METRIC_MODES
 from .model import TrainedModel
 from .ensemble import build_ensemble
-from .train import TuneOptions, _is_distributed_input, train
+from .train import TuneOptions, _is_distributed_input, add_importance, train
 from .validation import scores_from_oof
 
 SHORTLIST = {
@@ -64,6 +64,7 @@ def auto_train(
     if METRIC_MODES.get(metric) is None:
         raise ValueError(f"Unknown metric {metric!r}; options: {sorted(METRIC_MODES)}")
     train_kwargs.pop("refit", None)
+    explain = bool(train_kwargs.pop("explain", False))
 
     distributed = train_kwargs.get("distributed") or (
         train_kwargs.get("distributed") is None and _is_distributed_input(X))
@@ -72,7 +73,7 @@ def auto_train(
         if not names:
             raise ValueError("No installed algorithm supports the distributed tier; "
                              'pip install "medley-waters[boosting]"')
-        model = train(paradigm, names[0], X, y, **train_kwargs)
+        model = train(paradigm, names[0], X, y, explain=explain, **train_kwargs)
         board = pd.DataFrame([{"algorithm": names[0], **model.metrics}])
         return model, board
 
@@ -143,6 +144,9 @@ def auto_train(
         est = cloudpickle.loads(ray.get(_refit_one.remote(
             spec, best_single.params, build_opts, _features(best_single, X), y)))
         final = replace(best_single, estimator=est)
+
+    if explain:  # SPEC X-5, on the final model only
+        add_importance(final, X)
 
     board = pd.DataFrame(rows)
     if metric in board:

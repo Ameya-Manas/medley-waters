@@ -140,6 +140,7 @@ def train(
     storage_path: Optional[str] = None,
     random_state: int = 0,
     verbose: int = 0,
+    explain: bool = False,
 ) -> TrainedModel:
     """Train one algorithm on Ray and return the best model.
 
@@ -156,6 +157,7 @@ def train(
     groups        column name or array: rows of one group stay in the same fold
     feature_engineering  split combined columns and derive id-group features (SPEC F)
     distributed   force (True) or forbid (False) the Ray Train tier; None = by size
+    explain       also compute SHAP feature importance (SPEC X); off by default
     """
     paradigm = Paradigm.parse(paradigm)
     spec = REGISTRY.get(paradigm, algorithm)
@@ -179,11 +181,12 @@ def train(
 
         if tune_options is not None and tune_options.num_samples > 1:
             raise NotImplementedError("Hyperparameter search on the distributed tier is not built yet")
-        return train_distributed(
+        model = train_distributed(
             spec, X, y, target=target, params=params, use_gpu=use_gpu, policy=policy,
             column_types=column_types, validation_size=validation_size, num_workers=num_workers,
             storage_path=storage_path, random_state=random_state, id_columns=id_columns,
         )
+        return add_importance(model, X, target) if explain else model
 
     if target is not None:
         if not isinstance(X, pd.DataFrame):
@@ -282,13 +285,31 @@ def train(
     else:
         estimator = Estimator.load(best.checkpoint.to_directory())
 
-    return TrainedModel(
+    model = TrainedModel(
         paradigm=paradigm, algorithm=algorithm, estimator=estimator,
         params={**spec.default_params, **best.config}, metrics=metrics, trials=trials,
         checkpoint_path=best.checkpoint.path if best.checkpoint else None, tier="in-memory",
         target=target_names, id_columns=ids if isinstance(X, pd.DataFrame) else [],
         validation=validation, oof=oof,
     )
+    if explain and refit:
+        add_importance(model, X, None)
+    return model
+
+
+def add_importance(model: TrainedModel, X, target=None) -> TrainedModel:
+    """SPEC X-5: global SHAP importance on the training features (a sample for big data)."""
+    from ..explain import IMPORTANCE_ROWS, require_shap
+
+    require_shap()
+    if _is_distributed_input(X):
+        from .distributed import read_any
+
+        X = read_any(X).limit(IMPORTANCE_ROWS * 5).to_pandas()
+    if target is not None and isinstance(X, pd.DataFrame):
+        X = X.drop(columns=[target] if isinstance(target, str) else list(target), errors="ignore")
+    model.compute_importance(X)
+    return model
 
 
 def compare(

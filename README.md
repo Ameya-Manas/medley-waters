@@ -13,6 +13,8 @@ mw train s3://bucket/events/ --target churned --task classification   # large da
 mw train news.csv --target tags --label-sep "|"              # multi-label
 mw predict mw-models/<model> test.csv -o predictions.csv    # all input columns + the target column
 mw predict mw-models/<model> test.csv --ids-only -o submission.csv   # id column + target only
+mw train data.csv --target price --explain                    # + SHAP feature importance and charts
+mw predict mw-models/<model> test.csv --explain -o explained.csv   # + each column's SHAP contribution
 mw serve mw-models/<model> --port 8000
 mw info mw-models/<model>   |   mw algorithms   |   mw doctor
 ```
@@ -27,6 +29,12 @@ Combined columns such as `Cabin = "B/0/P"` are split into typed parts, and ids l
 `--algorithm`, `--tune N`, `--metric`, `--device`, `--drop`, `--text-columns`,
 `--validation-data`, `--ray-address` and more. Every command also takes `--json`.
 
+SHAP explanations are off by default (`pip install "medley-waters[explain]"`).
+`--explain` on `mw train` saves which columns drive the predictions to
+`explanations/` in the model folder. On `mw predict` it adds `shap_<column>` values
+that add up to each row's prediction or probability. Tree and linear models are
+explained exactly and fast. Other models use permutation SHAP, which is slower.
+
 ## Python
 
 ```python
@@ -37,6 +45,8 @@ board = mw.compare("classification", X, y)            # leaderboard across algor
 model = mw.train("classification", "lightgbm", df, target="label",
                  tune_options=mw.TuneOptions(num_samples=20))   # Ray Tune search
 mw.train("classification", "xgboost", "s3://bucket/*.parquet", target="label")  # distributed
+model.compute_importance(X)                           # SHAP importance (needs [explain])
+model.explain(X_new)                                  # per-row SHAP contributions
 model.save("artifacts/churn")
 mw.serve("artifacts/churn", name="churn")            # Ray Serve: POST /churn
 ```
