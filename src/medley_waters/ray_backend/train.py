@@ -134,7 +134,7 @@ def train(
     if go_distributed:
         from .distributed import train_distributed
 
-        if tune_options is not None:
+        if tune_options is not None and tune_options.num_samples > 1:
             raise NotImplementedError("Hyperparameter search on the distributed tier is not built yet")
         return train_distributed(
             spec, X, y, target=target, params=params, use_gpu=use_gpu, policy=policy,
@@ -219,7 +219,8 @@ def train(
 
 
 def compare(
-    paradigm: str | Paradigm, X, y=None, algorithms: Optional[list[str]] = None, **train_kwargs: Any
+    paradigm: str | Paradigm, X, y=None, algorithms: Optional[list[str]] = None, *,
+    metric: Optional[str] = None, **train_kwargs: Any,
 ) -> pd.DataFrame:
     """Train several algorithms and return a leaderboard (one row per algorithm)."""
     paradigm = Paradigm.parse(paradigm)
@@ -233,7 +234,7 @@ def compare(
         except Exception as exc:  # keep the leaderboard going
             rows.append({"algorithm": name, "error": str(exc)[:200]})
     df = pd.DataFrame(rows)
-    metric = (train_kwargs.get("tune_options") or TuneOptions()).metric or DEFAULT_METRIC[paradigm]
+    metric = metric or (train_kwargs.get("tune_options") or TuneOptions()).metric or DEFAULT_METRIC[paradigm]
     if metric in df:
         df = df.sort_values(metric, ascending=METRIC_MODES[metric] == "min")
     return df.reset_index(drop=True)

@@ -1,0 +1,448 @@
+"""Command-line interface (SPEC L).
+
+    mw train  DATA --target COL [--task regression|classification]   -> a saved model
+    mw predict MODEL DATA [-o predictions.csv]
+    mw serve  MODEL [--port 8000]
+    mw info   MODEL
+    mw algorithms [--task classification]
+    mw doctor
+
+Everything except DATA and --target has a default. The CLI only parses
+arguments and prints; all work is done by the Python API, so a future UI can
+call the same functions.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import sys
+import time
+from pathlib import Path
+from typing import Any, Optional
+
+TASKS = ("auto", "regression", "classification")
+
+
+# ---- helpers ------------------------------------------------------------------
+class CLIError(Exception):
+    pass
+
+
+def _quiet_ray() -> None:
+    # Must run before Ray is imported: keeps Tune's progress tables out of the CLI output.
+    os.environ.setdefault("RAY_AIR_NEW_OUTPUT", "0")
+    os.environ.setdefault("RAY_DEDUP_LOGS", "1")
+    os.environ.setdefault("RAY_ENABLE_UV_RUN_RUNTIME_ENV", "0")
+
+
+def _init_ray(address: Optional[str], verbose: bool) -> None:
+    import logging
+
+    import ray
+
+    if not ray.is_initialized():
+        ray.init(address=address, ignore_reinit_error=True, log_to_driver=verbose,
+                 logging_level=logging.INFO if verbose else logging.ERROR, include_dashboard=False)
+
+
+def _split_list(value: Optional[str]) -> list[str]:
+    return [v.strip() for v in value.split(",") if v.strip()] if value else []
+
+
+def _column_types(args) -> dict[str, str]:
+    types: dict[str, str] = {}
+    for item in args.column_type or []:
+        if "=" not in item:
+            raise CLIError(f"--column-type expects COLUMN=TYPE, got {item!r}")
+        col, typ = item.split("=", 1)
+        types[col.strip()] = typ.strip()
+    for col in _split_list(args.text_columns):
+        types[col] = "text"
+    for col in _split_list(args.categorical_columns):
+        types[col] = "categorical"
+    return types
+
+
+def _print(args, text: str = "") -> None:
+    if not getattr(args, "json", False) and not getattr(args, "quiet", False):
+        print(text)
+
+
+def _table(rows: list[dict[str, Any]], cols: list[str]) -> str:
+    def fmt(v):
+        if isinstance(v, float):
+            return f"{v:.4f}"
+        return "" if v is None or (isinstance(v, float) and v != v) else str(v)
+
+    widths = {c: max(len(c), *(len(fmt(r.get(c))) for r in rows)) for c in cols}
+    lines = ["  ".join(c.ljust(widths[c]) for c in cols)]
+    lines += ["  ".join(fmt(r.get(c)).ljust(widths[c]) for c in cols) for r in rows]
+    return "\n".join(lines)
+
+
+def _slug(text: str) -> str:
+    return re.sub(r"[^A-Za-z0-9_.-]+", "-", text).strip("-") or "dataset"
+
+
+# ---- train ---------------------------------------------------------------------
+def cmd_train(args) -> int:
+    import numpy as np
+    import pandas as pd
+
+    import medley_waters as mw
+    from medley_waters.core.targets import infer_task
+    from medley_waters.data.io import load_dataset
+    from medley_waters.ray_backend.train import DEFAULT_MEMORY_LIMIT
+
+    targets = _split_list(args.target)
+    if not targets:
+        raise CLIError("--target is required: the column(s) to predict")
+    limit = int(args.memory_limit_gb * 1024**3) if args.memory_limit_gb else DEFAULT_MEMORY_LIMIT
+    distributed = True if args.distributed else (False if args.in_memory else None)
+
+    started = time.time()
+    _print(args, f"Loading {args.data} ...")
+    data = load_dataset(args.data, memory_limit_bytes=limit, distributed=distributed)
+    in_memory = isinstance(data, pd.DataFrame)
+
+    if in_memory:
+        missing = [t for t in targets if t not in data.columns]
+        if missing:
+            raise CLIError(f"Target column(s) {missing} not in the dataset. Columns: {list(data.columns)}")
+        if args.drop:
+            data = data.drop(columns=[c for c in _split_list(args.drop) if c in data.columns])
+        if args.label_sep is not None:
+            if len(targets) != 1:
+                raise CLIError("--label-sep works with a single target column")
+            col = targets[0]
+            data[col] = [[] if (v is None or (isinstance(v, float) and np.isnan(v)) or str(v) == "")
+                         else [p.strip() for p in str(v).split(args.label_sep) if p.strip()]
+                         for v in data[col]]
+        data = data.dropna(subset=[t for t in targets if args.label_sep is None or t != targets[0]])
+        y = data[targets[0]] if len(targets) == 1 else data[targets]
+        X = data.drop(columns=targets)
+        _print(args, f"  {len(data):,} rows, {X.shape[1]} feature columns, in memory")
+    else:
+        if len(targets) != 1 or args.label_sep is not None:
+            raise CLIError("Large or remote datasets support one single-label target column for now")
+        X, y = data, None
+        _print(args, "  large or remote dataset: using the distributed tier (Ray Data + Ray Train)")
+
+    task = args.task
+    if task == "auto":
+        if not in_memory:
+            raise CLIError("Give --task regression|classification for large or remote datasets")
+        task = infer_task(y)
+        _print(args, f"  task not given; inferred {task} from the target")
+    if task == "regression" and len(targets) > 1:
+        raise CLIError("Several target columns means multi-label classification; use --task classification")
+
+    validation = None
+    if args.validation_data:
+        vdf = load_dataset(args.validation_data, memory_limit_bytes=limit, distributed=False)
+        validation = (vdf.drop(columns=targets), vdf[targets[0]] if len(targets) == 1 else vdf[targets])
+
+    common = dict(
+        device=args.device, column_types=_column_types(args) or None,
+        validation_size=args.validation_size, validation_data=validation,
+        distributed=distributed if in_memory else True, num_workers=args.workers,
+        memory_limit_bytes=limit, random_state=args.seed,
+    )
+    if not in_memory:
+        common["target"] = targets[0]
+
+    if args.algorithm == "auto":
+        _print(args, f"Comparing algorithms for {task} ...")
+        model, board = mw.auto_train(task, X, y, candidates=_split_list(args.candidates) or None,
+                                     tune_samples=args.tune, metric=args.metric, **common)
+    else:
+        tune = mw.TuneOptions(num_samples=args.tune, metric=args.metric) if args.tune > 1 else None
+        _print(args, f"Training {task}/{args.algorithm} ...")
+        model = mw.train(task, args.algorithm, X, y, tune_options=tune, **common)
+        board = pd.DataFrame([{"algorithm": args.algorithm, **model.metrics}])
+
+    out = Path(args.out) if args.out else Path("mw-models") / (
+        f"{_slug(Path(str(args.data).rstrip('/')).stem)}-{model.algorithm}-{time.strftime('%Y%m%d-%H%M%S')}")
+    model.save(out)
+    board.to_csv(out / "leaderboard.csv", index=False)
+    info = model.info()
+    report = {"model_path": str(out.resolve()), "data": str(args.data), "target": targets,
+              "seconds": round(time.time() - started, 1), "leaderboard": board.to_dict(orient="records"),
+              **info}
+    (out / "report.json").write_text(json.dumps(report, indent=2, default=str))
+
+    if args.json:
+        print(json.dumps(report, default=str))
+        return 0
+    if len(board) > 1:
+        cols = ["algorithm"] + [c for c in board.columns if c not in ("algorithm", "error")]
+        _print(args, "\nLeaderboard (validation split)\n" + _table(board.to_dict(orient="records"), cols))
+        if "error" in board and board["error"].notna().any():
+            for r in board[board["error"].notna()].itertuples():
+                _print(args, f"  skipped {r.algorithm}: {r.error}")
+    _print(args, f"\nBest: {model.key}  ({info['task']}, {info['tier']}, {info['device_used']})")
+    for k, v in model.metrics.items():
+        _print(args, f"  {k:<18} {v:.4f}")
+    if info.get("device_note"):
+        _print(args, f"  note: {info['device_note']}")
+    _print(args, f"\nSaved to {out}  ({report['seconds']}s)")
+    _print(args, f"  predict:  mw predict {out} NEW_DATA -o predictions.csv")
+    _print(args, f"  serve:    mw serve {out}")
+    return 0
+
+
+# ---- predict -------------------------------------------------------------------
+def _prediction_frame(model, X, *, proba: bool, label_sep: str):
+    import numpy as np
+    import pandas as pd
+
+    pred = model.predict(X)
+    out = pd.DataFrame(index=range(len(pred)))
+    if pred.ndim == 2:  # multi-label indicators
+        for j, c in enumerate(model.classes):
+            out[f"pred_{c}"] = pred[:, j]
+    elif pred.dtype == object and len(pred) and isinstance(pred[0], list):
+        out["prediction"] = [label_sep.join(map(str, p)) for p in pred]
+    else:
+        out["prediction"] = pred
+    if proba:
+        if not model.estimator.supports_proba:
+            raise CLIError("This model does not produce probabilities")
+        P = np.asarray(model.predict_proba(X))
+        for j, c in enumerate(model.classes):
+            out[f"proba_{c}"] = P[:, j]
+    return out
+
+
+def _write(df, path: str) -> None:
+    if path == "-":
+        df.to_csv(sys.stdout, index=False)
+        return
+    ext = Path(path).suffix.lower()
+    Path(path).parent.mkdir(parents=True, exist_ok=True)
+    if ext in (".parquet", ".pq"):
+        df.to_parquet(path, index=False)
+    elif ext == ".jsonl":
+        df.to_json(path, orient="records", lines=True)
+    elif ext == ".json":
+        df.to_json(path, orient="records")
+    else:
+        df.to_csv(path, index=False)
+
+
+def cmd_predict(args) -> int:
+    import pandas as pd
+
+    import medley_waters as mw
+    from medley_waters.data.io import load_dataset
+    from medley_waters.ray_backend.distributed import read_any
+    from medley_waters.ray_backend.train import DEFAULT_MEMORY_LIMIT
+
+    model = mw.load(args.model)
+    features = model.estimator.feature_names_ or []
+    keep = None if args.keep_columns == "all" else _split_list(args.keep_columns)
+    data = load_dataset(args.data, memory_limit_bytes=DEFAULT_MEMORY_LIMIT, distributed=None)
+
+    def predict_frame(df: pd.DataFrame) -> pd.DataFrame:
+        missing = [c for c in features if c not in df.columns]
+        if missing:
+            raise CLIError(f"Dataset is missing feature columns the model needs: {missing}")
+        preds = _prediction_frame(model, df[features] if features else df, proba=args.proba,
+                                  label_sep=args.label_sep)
+        if keep is None:
+            base = df.reset_index(drop=True)
+        else:
+            base = df[[c for c in keep if c in df.columns]].reset_index(drop=True)
+        return pd.concat([base, preds], axis=1)
+
+    if isinstance(data, pd.DataFrame):
+        result = predict_frame(data)
+        _write(result, args.out)
+        if args.out != "-":
+            print(f"Wrote {len(result):,} predictions to {args.out}", file=sys.stderr)
+        return 0
+
+    # Large or remote: stream through Ray Data and write a Parquet folder.
+    _init_ray(args.ray_address, args.verbose)
+    out = args.out if args.out not in ("-", "predictions.csv") else "predictions_parquet"
+    read_any(data).map_batches(predict_frame, batch_format="pandas").write_parquet(out)
+    print(f"Wrote predictions to {out}/ (Parquet, one file per block)", file=sys.stderr)
+    return 0
+
+
+# ---- serve / info / algorithms / doctor -------------------------------------------
+def cmd_serve(args) -> int:
+    import ray
+    from ray import serve
+
+    import medley_waters as mw
+
+    model = mw.load(args.model)
+    name = args.name or _slug(model.key.replace("/", "-"))
+    serve.start(http_options={"host": args.host, "port": args.port})
+    replicas: Any = "auto" if args.replicas == "auto" else int(args.replicas)
+    mw.serve(model, name=name, num_replicas=replicas)
+    print(f"Serving {model.key} at http://{args.host}:{args.port}/{name}")
+    print(f"  GET  info:     curl http://localhost:{args.port}/{name}")
+    print(f"  POST predict:  curl -X POST http://localhost:{args.port}/{name} "
+          "-H 'Content-Type: application/json' -d '{\"instances\": [{...}]}'")
+    print("Press Ctrl+C to stop.")
+    try:
+        while True:
+            time.sleep(3600)
+    except KeyboardInterrupt:
+        mw.shutdown()
+        ray.shutdown()
+    return 0
+
+
+def cmd_info(args) -> int:
+    import medley_waters as mw
+
+    info = mw.load(args.model).info()
+    if args.json:
+        print(json.dumps(info, default=str))
+        return 0
+    print(f"{info['algorithm']}  ({info['task']}, {info['tier']}, trained on {info['device_used']})")
+    print("metrics:  " + ", ".join(f"{k}={v:.4f}" for k, v in info["metrics"].items()))
+    if info.get("classes"):
+        print(f"classes:  {info['classes']}")
+    print("features:")
+    for col, typ in (info.get("schema") or {}).items():
+        print(f"  {col:<30} {typ}")
+    return 0
+
+
+def cmd_algorithms(args) -> int:
+    import medley_waters as mw
+
+    rows = mw.list_algorithms(None if args.task == "auto" else args.task)
+    if args.json:
+        print(json.dumps(rows))
+        return 0
+    view = [{"algorithm": r["key"], "family": r["family"], "installed": r["available"],
+             "gpu": r["gpu"], "large data": r["distributed"],
+             "multi-label": r.get("multilabel") or "", "description": r["description"]} for r in rows]
+    print(_table(view, list(view[0])))
+    return 0
+
+
+def cmd_doctor(args) -> int:
+    import medley_waters as mw
+
+    hw = mw.hardware()
+    if args.json:
+        print(json.dumps(hw))
+        return 0
+    gpus = hw["local_gpus"]
+    print("GPUs:", ", ".join(f"{g['name']} ({g['memory_mb']} MB)" for g in gpus) if gpus else "none found")
+    print("Device policy:", hw["device_policy"], "(set MW_DEVICE=cpu|gpu|auto to change)")
+    print("Backends:")
+    for name, b in hw["backends"].items():
+        state = "missing" if not b.get("installed") else f"{b.get('version', '')} cuda_build={b.get('cuda_build')}"
+        print(f"  {name:<10} {state}")
+    print("Suggested install:", hw["install_hint"])
+    return 0
+
+
+# ---- parser --------------------------------------------------------------------
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="mw", description="Medley-Waters: pick an ML algorithm, train and serve it on Ray.")
+    p.add_argument("--debug", action="store_true", help="show full tracebacks")
+    sub = p.add_subparsers(dest="command", required=True)
+
+    t = sub.add_parser("train", help="train a model from a dataset location",
+                       description="Train a model. Only DATA and --target are required.")
+    t.add_argument("data", help="file, folder, glob or URI (csv, tsv, parquet, json, jsonl, xlsx; s3://, gs://)")
+    t.add_argument("-t", "--target", required=True,
+                   help="column to predict; several comma-separated columns = multi-label")
+    t.add_argument("--task", choices=TASKS, default="auto",
+                   help="regression or classification (default: inferred from the target)")
+    t.add_argument("-a", "--algorithm", default="auto",
+                   help="algorithm name, or 'auto' to compare a shortlist and keep the best (default)")
+    t.add_argument("--candidates", help="comma-separated algorithms for --algorithm auto")
+    t.add_argument("--tune", type=int, default=0, metavar="N",
+                   help="hyperparameter search with N trials on the chosen algorithm")
+    t.add_argument("--metric", help="metric to optimise (default: rmse for regression, f1_macro for classification)")
+    t.add_argument("--label-sep", metavar="SEP",
+                   help="target cells hold several labels separated by SEP (multi-label), e.g. '|'")
+    t.add_argument("--drop", help="comma-separated columns to ignore (ids, leaks)")
+    t.add_argument("--text-columns", help="force these columns to be treated as free text")
+    t.add_argument("--categorical-columns", help="force these columns to be treated as categories")
+    t.add_argument("--column-type", action="append", metavar="COL=TYPE",
+                   help="override a column type (numeric, boolean, categorical, text, datetime)")
+    t.add_argument("--validation-data", help="separate validation dataset (default: hold out a split)")
+    t.add_argument("--validation-size", type=float, default=0.2)
+    t.add_argument("--device", choices=("auto", "gpu", "cpu"), default="auto",
+                   help="auto uses a GPU when present (default)")
+    g = t.add_mutually_exclusive_group()
+    g.add_argument("--distributed", action="store_true", help="force the distributed tier")
+    g.add_argument("--in-memory", action="store_true", help="force the in-memory tier")
+    t.add_argument("--workers", type=int, help="Ray Train workers for the distributed tier")
+    t.add_argument("--memory-limit-gb", type=float, help="above this, use the distributed tier (default 2)")
+    t.add_argument("-o", "--out", help="model folder (default: mw-models/<data>-<algorithm>-<time>)")
+    t.add_argument("--seed", type=int, default=0)
+    t.add_argument("--json", action="store_true", help="print the result as one JSON object")
+    t.set_defaults(func=cmd_train)
+
+    pr = sub.add_parser("predict", help="predict with a saved model")
+    pr.add_argument("model", help="model folder from 'mw train'")
+    pr.add_argument("data", help="dataset location with the same feature columns")
+    pr.add_argument("-o", "--out", default="predictions.csv",
+                    help="output file (.csv, .parquet, .json, .jsonl) or '-' for stdout")
+    pr.add_argument("--proba", action="store_true", help="add class/label probabilities")
+    pr.add_argument("--keep-columns", default="all",
+                    help="input columns to copy into the output: 'all' (default) or a comma list")
+    pr.add_argument("--label-sep", default="|", help="separator for multi-label predictions")
+    pr.set_defaults(func=cmd_predict)
+
+    s = sub.add_parser("serve", help="serve a saved model over HTTP with Ray Serve")
+    s.add_argument("model")
+    s.add_argument("--name", help="URL path (default: from the algorithm)")
+    s.add_argument("--host", default="0.0.0.0")
+    s.add_argument("--port", type=int, default=8000)
+    s.add_argument("--replicas", default="1", help="number of replicas, or 'auto' to autoscale")
+    s.set_defaults(func=cmd_serve)
+
+    i = sub.add_parser("info", help="describe a saved model")
+    i.add_argument("model")
+    i.add_argument("--json", action="store_true")
+    i.set_defaults(func=cmd_info)
+
+    a = sub.add_parser("algorithms", help="list available algorithms")
+    a.add_argument("--task", choices=TASKS, default="auto")
+    a.add_argument("--json", action="store_true")
+    a.set_defaults(func=cmd_algorithms)
+
+    d = sub.add_parser("doctor", help="show GPUs and installed backends")
+    d.add_argument("--json", action="store_true")
+    d.set_defaults(func=cmd_doctor)
+
+    for sp in (t, pr, s):
+        sp.add_argument("--ray-address", help="connect to an existing Ray cluster (default: start locally)")
+        sp.add_argument("-v", "--verbose", action="store_true", help="show Ray logs")
+    t.add_argument("-q", "--quiet", action="store_true")
+    return p
+
+
+def main(argv: Optional[list[str]] = None) -> int:
+    args = build_parser().parse_args(argv)
+    _quiet_ray()
+    try:
+        if args.command in ("train", "predict", "serve") and (args.command != "predict" or args.ray_address):
+            _init_ray(args.ray_address, args.verbose)
+        return args.func(args)
+    except KeyboardInterrupt:
+        return 130
+    except Exception as exc:
+        if args.debug:
+            raise
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

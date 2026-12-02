@@ -113,3 +113,19 @@ class TargetEncoder:
         if codes.dtype.kind == "f":
             codes = codes.astype(int)
         return self.classes_[codes]
+
+
+def infer_task(y: Any) -> str:
+    """'regression' or 'classification', guessed from the labels (SPEC L-3)."""
+    if is_multilabel(y):
+        return "classification"
+    s = pd.Series(np.asarray(y).ravel() if not isinstance(y, pd.Series) else y).dropna()
+    if s.empty:
+        raise ValueError("The target column is empty")
+    if not pd.api.types.is_numeric_dtype(s) or pd.api.types.is_bool_dtype(s):
+        return "classification"
+    values = s.astype("float64")
+    integer_valued = bool(np.all(np.mod(values, 1) == 0))
+    if integer_valued and values.nunique() <= 20:
+        return "classification"
+    return "regression"
