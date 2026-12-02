@@ -143,7 +143,7 @@ def _xgb_loop(config: dict[str, Any]) -> None:
 def train_distributed(
     spec: AlgorithmSpec, X, y=None, *, target: Optional[str], params: dict, use_gpu: bool,
     policy: str, column_types, validation_size: float, num_workers: Optional[int],
-    storage_path: Optional[str], random_state: int,
+    storage_path: Optional[str], random_state: int, id_columns: Optional[list[str]] = None,
 ) -> TrainedModel:
     if not spec.distributed:
         options = [s.name for s in REGISTRY.list(spec.paradigm) if s.distributed]
@@ -173,7 +173,12 @@ def train_distributed(
 
     est = XGBoostRayEstimator(spec, "xgboost.XGBModel", device=policy, column_types=column_types, **{
         **spec.default_params, **params})
-    est.prepare(sample.drop(columns=[target]), labels)
+    from ..data import detect_id_columns
+
+    features = sample.drop(columns=[target])
+    ids = list(id_columns) if id_columns is not None else detect_id_columns(features)
+    # Batches are reduced to the fitted feature names, so id columns are ignored later too.
+    est.prepare(features.drop(columns=[c for c in ids if c in features.columns]), labels)
 
     train_raw, valid_raw = ds.train_test_split(validation_size, shuffle=True, seed=random_state)
     tf = lambda b: est.transform_batch(b, target)  # noqa: E731
@@ -203,4 +208,5 @@ def train_distributed(
         params={**spec.default_params, **params}, metrics=metrics,
         trials=[{"config": params, "metrics": metrics, "num_workers": num_workers}],
         checkpoint_path=result.checkpoint.path if result.checkpoint else None, tier="distributed",
+        target=[target] if target != "__target__" else None, id_columns=ids,
     )

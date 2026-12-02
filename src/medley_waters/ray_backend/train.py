@@ -92,6 +92,7 @@ def train(
     tune_options: Optional[TuneOptions] = None,
     device: str = "auto",
     column_types: Optional[dict[str, str]] = None,
+    id_columns: Optional[list[str]] = None,
     validation_size: float = 0.2,
     validation_data: Optional[tuple[Any, Any]] = None,
     refit: bool = True,
@@ -112,6 +113,7 @@ def train(
     tune_options  set to run a hyperparameter search; omit for a single fit
     device        "auto" (GPU if present), "gpu" (require), "cpu" (SPEC H-2)
     column_types  override inferred column types, e.g. {"review": "text"}
+    id_columns    row-id columns to leave out of the features; None = detect (SPEC D-8)
     distributed   force (True) or forbid (False) the Ray Train tier; None = by size
     """
     paradigm = Paradigm.parse(paradigm)
@@ -139,7 +141,7 @@ def train(
         return train_distributed(
             spec, X, y, target=target, params=params, use_gpu=use_gpu, policy=policy,
             column_types=column_types, validation_size=validation_size, num_workers=num_workers,
-            storage_path=storage_path, random_state=random_state,
+            storage_path=storage_path, random_state=random_state, id_columns=id_columns,
         )
 
     if target is not None:
@@ -149,6 +151,18 @@ def train(
         X, y = X.drop(columns=cols), (X[cols[0]] if len(cols) == 1 else X[cols])
     if y is None:
         raise ValueError(f"{paradigm.value} needs labels: pass y=... or target='column'")
+    target_names = ([target] if isinstance(target, str) else list(target)) if target is not None else (
+        [str(y.name)] if isinstance(y, pd.Series) and y.name is not None else
+        [str(c) for c in y.columns] if isinstance(y, pd.DataFrame) else None)
+
+    from ..data import detect_id_columns
+
+    ids = list(id_columns) if id_columns is not None else detect_id_columns(X)
+    if ids and isinstance(X, pd.DataFrame):
+        X = X.drop(columns=[c for c in ids if c in X.columns])
+        if validation_data is not None and isinstance(validation_data[0], pd.DataFrame):
+            vX = validation_data[0]
+            validation_data = (vX.drop(columns=[c for c in ids if c in vX.columns]), validation_data[1])
 
     if validation_data is not None:
         X_tr, y_tr = X, y
@@ -215,6 +229,7 @@ def train(
         paradigm=paradigm, algorithm=algorithm, estimator=estimator,
         params={**spec.default_params, **best.config}, metrics=metrics, trials=trials,
         checkpoint_path=best.checkpoint.path if best.checkpoint else None, tier="in-memory",
+        target=target_names, id_columns=ids if isinstance(X, pd.DataFrame) else [],
     )
 
 

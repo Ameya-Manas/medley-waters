@@ -85,8 +85,9 @@ def test_l1_train_classification_then_predict_and_info(files, tmp_path, capsys):
                      "--proba", "-o", tmp_path / "p.csv")
     assert code == 0
     preds = pd.read_csv(tmp_path / "p.csv")
-    assert {"prediction", "proba_benign", "proba_malignant"} <= set(preds.columns)
-    assert (preds["prediction"] == preds["target"]).mean() > 0.95
+    assert list(preds.columns) == ["target", "proba_benign", "proba_malignant"]  # named after the target
+    truth = pd.read_parquet(files / "cancer.parquet")["target"]
+    assert (preds["target"] == truth).mean() > 0.95
     code, out, _ = run(capsys, "info", tmp_path / "m", "--json")
     assert json.loads(out)["task"] == "binary"
 
@@ -98,7 +99,7 @@ def test_l5_multilabel_with_label_separator(files, tmp_path, capsys):
     code, out, _ = run(capsys, "predict", tmp_path / "m", files / "news.csv", "-o", "-",
                        "--keep-columns", "id")
     rows = out.strip().splitlines()
-    assert rows[0] == "id,prediction"
+    assert rows[0] == "id,tags"
     assert rows[3].endswith("money|sports")
 
 
@@ -132,3 +133,57 @@ def test_algorithms_and_doctor_json(capsys):
     assert code == 0 and any(a["key"] == "regression/xgboost" for a in json.loads(out))
     code, out, _ = run(capsys, "doctor", "--json")
     assert code == 0 and "backends" in json.loads(out)
+
+
+# ---- D-8 / L-8 submission-ready predictions (Kaggle Spaceship Titanic shape) -----
+@pytest.fixture(scope="module")
+def spaceship(tmp_path_factory):
+    d = tmp_path_factory.mktemp("spaceship")
+    rng = np.random.default_rng(0)
+
+    def make(n, start, with_target):
+        idx = np.arange(start, start + n)
+        df = pd.DataFrame({
+            "PassengerId": [f"{i // 2 + 1:04d}_{i % 2 + 1:02d}" for i in idx],
+            "HomePlanet": rng.choice(["Earth", "Europa", "Mars"], n),
+            "CryoSleep": rng.choice([True, False], n),
+            "Age": rng.integers(0, 80, n).astype(float),
+            "Spa": rng.exponential(200, n).round(),
+        })
+        if with_target:
+            df["Transported"] = df["CryoSleep"] | (rng.random(n) < 0.2)
+        return df
+
+    make(600, 0, True).to_csv(d / "train.csv", index=False)
+    make(200, 600, False).to_csv(d / "test.csv", index=False)
+    return d
+
+
+def test_d8_id_column_detected_and_not_a_feature(spaceship, tmp_path, capsys):
+    code, out, _ = run(capsys, "train", spaceship / "train.csv", "-t", "Transported",
+                       "-a", "lightgbm", "-o", tmp_path / "m", "--json")
+    info = json.loads(out)
+    assert code == 0 and info["id_columns"] == ["PassengerId"]
+    assert "PassengerId" not in info["features"]
+    assert info["target"] == ["Transported"]
+
+
+def test_l8_predict_writes_kaggle_ready_file(spaceship, tmp_path, capsys):
+    run(capsys, "train", spaceship / "train.csv", "-t", "Transported", "-a", "lightgbm",
+        "-o", tmp_path / "m")
+    code, _, _ = run(capsys, "predict", tmp_path / "m", spaceship / "test.csv",
+                     "-o", tmp_path / "submission.csv")
+    assert code == 0
+    lines = (tmp_path / "submission.csv").read_text().splitlines()
+    assert lines[0] == "PassengerId,Transported"
+    assert len(lines) == 201
+    ids = pd.read_csv(spaceship / "test.csv")["PassengerId"].tolist()
+    assert [l.split(",")[0] for l in lines[1:]] == ids  # same ids, same order
+    assert {l.split(",")[1] for l in lines[1:]} <= {"True", "False"}  # exact spelling
+
+
+def test_d8_id_columns_none_keeps_them_as_features(spaceship, tmp_path, capsys):
+    code, out, _ = run(capsys, "train", spaceship / "train.csv", "-t", "Transported",
+                       "-a", "logistic_regression", "--id-columns", "none",
+                       "-o", tmp_path / "m", "--json")
+    assert code == 0 and "PassengerId" in json.loads(out)["features"]

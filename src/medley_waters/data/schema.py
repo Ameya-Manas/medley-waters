@@ -1,6 +1,7 @@
 """Turn any supported input into a DataFrame and infer column types (SPEC D-1, D-2)."""
 from __future__ import annotations
 
+import re
 import warnings
 from typing import Any, Optional
 
@@ -99,3 +100,27 @@ def infer_schema(df: pd.DataFrame, overrides: Optional[dict[str, str]] = None) -
     if bad:
         raise ValueError(f"Unknown column types {bad}; valid: {COLUMN_TYPES}")
     return {c: overrides.get(c) or infer_column_type(df[c]) for c in df.columns}
+
+
+_ID_NAME = re.compile(r"(^id$|^id[_\W]|[_\W]id$|[a-z]Id$|ID$|^uuid$|^guid$|^key$|^index$)")
+
+
+def detect_id_columns(df: pd.DataFrame, min_unique_ratio: float = 0.95) -> list[str]:
+    """Row identifiers (SPEC D-8): named like an id and (nearly) unique per row.
+
+    They carry no signal, so they are not used as features, but predictions keep
+    them so the output can be joined back or submitted as is.
+    """
+    if not isinstance(df, pd.DataFrame) or len(df) < 2:
+        return []
+    ids = []
+    for col in df.columns:
+        name = str(col)
+        if not (_ID_NAME.search(name) or _ID_NAME.search(name.lower())):
+            continue
+        s = df[col]
+        if pd.api.types.is_float_dtype(s) or pd.api.types.is_bool_dtype(s):
+            continue
+        if s.nunique(dropna=True) >= min_unique_ratio * len(s):
+            ids.append(name)
+    return ids
