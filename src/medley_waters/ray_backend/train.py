@@ -129,6 +129,7 @@ def train(
     column_types: Optional[dict[str, str]] = None,
     id_columns: Optional[list[str]] = None,
     cv: int | str | None = "auto",
+    feature_engineering: bool = True,
     groups: Any = None,
     validation_size: float = 0.2,
     validation_data: Optional[tuple[Any, Any]] = None,
@@ -153,6 +154,7 @@ def train(
     id_columns    row-id columns to leave out of the features; None = detect (SPEC D-8)
     cv            "auto" (5 folds up to 50k rows, else holdout), N folds, or 0 = holdout
     groups        column name or array: rows of one group stay in the same fold
+    feature_engineering  split combined columns and derive id-group features (SPEC F)
     distributed   force (True) or forbid (False) the Ray Train tier; None = by size
     """
     paradigm = Paradigm.parse(paradigm)
@@ -198,11 +200,10 @@ def train(
 
     group_values = groups_from(X, groups)
     ids = list(id_columns) if id_columns is not None else detect_id_columns(X)
-    if ids and isinstance(X, pd.DataFrame):
-        X = X.drop(columns=[c for c in ids if c in X.columns])
-        if validation_data is not None and isinstance(validation_data[0], pd.DataFrame):
-            vX = validation_data[0]
-            validation_data = (vX.drop(columns=[c for c in ids if c in vX.columns]), validation_data[1])
+    if not isinstance(X, pd.DataFrame):
+        ids = []
+    # Id columns stay in X: the model drops them as features and derives group
+    # features from them (SPEC D-8, F-3).
 
     n_folds = 0 if validation_data is not None else resolve_cv(cv, _rows(X))
     if n_folds:
@@ -230,7 +231,8 @@ def train(
     metric = opts.metric or DEFAULT_METRIC[paradigm]
     mode = METRIC_MODES[metric]
     gpus_per_trial = opts.gpus_per_trial if opts.gpus_per_trial is not None else (1 if use_gpu else 0)
-    build_opts = {"device": policy if gpus_per_trial else "cpu", "column_types": column_types}
+    build_opts = {"device": policy if gpus_per_trial else "cpu", "column_types": column_types,
+                  "id_columns": ids, "feature_engineering": feature_engineering}
 
     space = dict(params)
     if tune_options is not None:

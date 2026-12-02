@@ -109,6 +109,7 @@ class TrainedModel:
             "metrics": self.metrics,
             "features": self.estimator.feature_names_,
             "schema": self.estimator.schema_,
+            "engineered_features": _engineered(self.estimator),
             "classes": self.classes,
             "supports_proba": self.estimator.supports_proba,
             "device_used": self.estimator.device_used_,
@@ -140,6 +141,12 @@ class TrainedModel:
             oof=np.load(directory / "oof.npy") if (directory / "oof.npy").exists() else None,
             versions=meta.get("versions", {}),
         )
+
+
+def _engineered(est) -> Optional[dict[str, Any]]:
+    members = getattr(est, "members", None)
+    builder = getattr(members[0] if members else est, "builder_", None)
+    return builder.describe() if builder is not None else None
 
 
 def _jsonable(obj: Any) -> Any:

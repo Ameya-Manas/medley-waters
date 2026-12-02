@@ -166,7 +166,7 @@ def test_d8_id_column_detected_and_not_a_feature(spaceship, tmp_path, capsys):
                        "-a", "lightgbm", "-o", tmp_path / "m", "--json")
     info = json.loads(out)
     assert code == 0 and info["id_columns"] == ["PassengerId"]
-    assert "PassengerId" not in info["features"]
+    assert "PassengerId" not in info["schema"]  # not used as a feature
     assert info["target"] == ["Transported"]
 
 

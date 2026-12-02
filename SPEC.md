@@ -1,6 +1,6 @@
 # Medley-Waters Specification
 
-Status: v0.5 draft · Scope: Regression and Classification (Clustering and RAG must
+Status: v0.6 draft · Scope: Regression and Classification (Clustering and RAG must
 follow the same contracts when they arrive).
 
 Each rule is numbered so tests and pull requests can cite it ("implements D-3").
@@ -73,6 +73,32 @@ from Python.
   An algorithm declares `distributed=True` to support the distributed tier. Asking
   for the distributed tier with an algorithm that does not support it MUST raise an
   error that names the algorithms that do.
+
+## 2a. Automatic feature engineering (F)
+
+Runs inside every model before column typing (D-2) and preprocessing (D-3), so
+training, prediction, ensembles and serving share it. `feature_engineering=False`
+(`--no-feature-engineering`) turns it off.
+
+- **F-1 Combined columns.** A text column whose values are built from parts joined by a
+  delimiter (`/ | : ; _ -` or a single space) is split when ≥ 95% of values have the same
+  number of parts (2 to 6), every part is non-empty, and the column has ≥ 10 distinct
+  values. Dates, free text (more than 3 words), numbers and small vocabularies are
+  left alone. Example: `Cabin = "B/0/P"` gives `Cabin__0 = "B"`, `Cabin__1 = 0`,
+  `Cabin__2 = "P"`.
+- **F-2 Parts.** A part that parses as a number in ≥ 95% of rows becomes numeric.
+  Other parts are categories. The original column is kept as well only when its values
+  repeat (≤ 50% distinct). Otherwise the parts replace it.
+- **F-3 Id groups.** For an id column (D-8) whose values have the form
+  `<group><delimiter><member>` and where some ids share a group, two features are
+  added: `<id>__group_size` (rows sharing the group within the data being scored) and
+  `<id>__member`. The id itself is still not a feature. At prediction time id columns
+  are optional: without them the derived features are missing and imputed. Group size
+  counts rows in the data passed to `predict`, so batch scoring of a whole file gives
+  the true size and a single served record counts as a group of one.
+- **F-4 Visibility.** What was split and derived is recorded in
+  `info()["engineered_features"]` and printed by `mw train`.
+- **F-5 Distributed tier.** Splitting applies. Id-group features do not, for now.
 
 ## 3. Hardware (H): GPU when present, CPU otherwise
 
@@ -252,7 +278,7 @@ from Python.
 - **L-9 Clusters.** `--ray-address` connects `train`, `predict` and `serve` to an
   existing Ray cluster. Without it, a local Ray instance is started.
 
-## 10. Out of scope for v0.5
+## 10. Out of scope for v0.6
 
 A graphical UI (planned after the CLI), neural tabular models (FT-Transformer, TabM, TabPFN v2), text embeddings from
 transformer models (the planned upgrade to TF-IDF for D-3), Optuna search and ASHA,
