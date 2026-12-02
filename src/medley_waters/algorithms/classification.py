@@ -37,6 +37,7 @@ register(AlgorithmSpec(
     requires=("sklearn",),
     accepts_sparse=True,
     gpu=GpuSupport(factory="cuml.ensemble.RandomForestClassifier", requires=("cuml",)),
+    native_multilabel=True,
 ))
 
 register(AlgorithmSpec(
@@ -67,6 +68,7 @@ register(AlgorithmSpec(
     requires=("xgboost",), tags=("missing-values", "gpu"),
     accepts_sparse=True, distributed=True,
     gpu=GpuSupport(params={"device": "cuda"}),
+    native_multilabel=True,
 ))
 
 register(AlgorithmSpec(
@@ -121,4 +123,5 @@ register(AlgorithmSpec(
     },
     requires=("sklearn",),
     needs_scaling=True, accepts_sparse=True,
+    native_multilabel=True,
 ))

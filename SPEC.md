@@ -1,6 +1,6 @@
 # Medley-Waters Specification
 
-Status: v0.2 draft · Scope: Regression and Classification (Clustering and RAG must
+Status: v0.3 draft · Scope: Regression and Classification (Clustering and RAG must
 follow the same contracts when they arrive).
 
 Each rule is numbered so tests and pull requests can cite it ("implements D-3").
@@ -46,7 +46,7 @@ which a user can override.
   | datetime | year, month, day, day-of-week, hour, plus epoch seconds |
 - **D-4 Labels.** Classification labels MAY be any hashable type (strings, ints,
   bools). They are encoded internally and decoded on output, so `predict` returns the
-  original labels.
+  original labels. Multi-label targets follow section C.
 - **D-5 Serving input.** Serving MUST accept the same raw format the model was
   trained on (records with the original column names, or rows in the original column
   order). Preprocessing runs inside the deployment. Clients never preprocess.
@@ -104,7 +104,7 @@ which a user can override.
 - **R-1** An algorithm is one `AlgorithmSpec`: `name`, `paradigm`, `family`,
   `description`, `builder`, `default_params`, `search_space`, `requires`, `tags`,
   plus the capability flags `needs_scaling`, `accepts_sparse`, `distributed`,
-  `gpu`.
+  `native_multilabel`, `gpu`.
 - **R-2** `(paradigm, name)` is unique.
 - **R-3** External packs register through the entry-point group
   `medley_waters.algorithms`, whose hook receives the registry. Clustering and RAG
@@ -112,7 +112,34 @@ which a user can override.
 - **R-4** A new paradigm adds its metrics, its default metric, and (if needed) its
   serving payload. No other module changes.
 
-## 6. Training (T)
+## 6. Classification tasks (C)
+
+- **C-1 Detection.** The task is inferred from the labels, never declared:
+  | Labels | Task |
+  |---|---|
+  | one label per row, 2 distinct values | `binary` |
+  | one label per row, 3+ distinct values | `multiclass` |
+  | a list of labels per row (`[["news", "tech"], [], ...]`) | `multilabel`, *label sets* |
+  | a 0/1 matrix, a DataFrame with several columns, or `target=[col, ...]` | `multilabel`, *indicators* |
+  The task is recorded on the model and shown as `info()["task"]`.
+- **C-2 Every classifier supports every task.** Algorithms that handle multi-label
+  natively (random forest, XGBoost, MLP) declare `native_multilabel=True`. All others
+  are wrapped automatically with one model per label. `list_algorithms()` shows which.
+- **C-3 Outputs.** `predict` returns labels in the format used for training: label
+  lists for label sets, a 0/1 matrix for indicators. `predict_proba` returns one column
+  per class (binary and multi-class) or one probability per label (multi-label), in
+  `classes` order. Serving returns the same shapes as JSON.
+- **C-4 Metrics.** Binary and multi-class: accuracy, balanced accuracy, F1 macro, log
+  loss, ROC AUC. Multi-label: subset accuracy (reported as `accuracy`), Hamming loss,
+  F1 micro, F1 macro, F1 samples, ROC AUC macro. The default tuning metric is F1 macro
+  for all three.
+- **C-5 Distributed tier.** Binary and multi-class only for now. Multi-label on the
+  distributed tier MUST raise an error that says so.
+- Labels unseen in training: at prediction time they cannot occur. In multi-label
+  *evaluation* data they are ignored, and in single-label evaluation data they raise
+  an error naming them.
+
+## 7. Training (T)
 
 - **T-1** Every in-memory fit is a Ray Tune trial. A plain fit is one trial.
 - **T-2** Without `validation_data`, a holdout split is made (stratified for
@@ -125,7 +152,7 @@ which a user can override.
 - **T-5** The model records: algorithm, params, metrics, all trial results, schema,
   device used, library versions.
 
-## 7. Serving (S)
+## 8. Serving (S)
 
 - **S-1** One Ray Serve deployment serves any `TrainedModel`.
 - **S-2** `GET /<name>` returns `info()`. `POST /<name>` takes
@@ -134,8 +161,9 @@ which a user can override.
   inference and the cluster has one. Otherwise it serves on the CPU.
 - **S-4** Bad input returns a JSON error with the reason, not a stack trace.
 
-## 8. Out of scope for v0.2
+## 9. Out of scope for v0.3
 
 Neural tabular models (FT-Transformer, TabM, TabPFN v2), text embeddings from
 transformer models (the planned upgrade to TF-IDF for D-3), Optuna search and ASHA,
-experiment tracking. Each will be added as a numbered rule before it is built.
+experiment tracking, multi-output regression, multi-label on the distributed tier.
+Each will be added as a numbered rule before it is built.

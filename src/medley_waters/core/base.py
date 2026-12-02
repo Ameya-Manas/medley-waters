@@ -107,6 +107,7 @@ class SklearnStyleEstimator(Estimator):
         self.needs_scaling = spec.needs_scaling
         self.accepts_sparse = spec.accepts_sparse
         self.gpu = spec.gpu
+        self.native_multilabel = spec.native_multilabel
         self.factory = factory
         self.device = device
         self.column_types = column_types
@@ -114,6 +115,7 @@ class SklearnStyleEstimator(Estimator):
         self.model_ = None
         self.prep_ = None
         self.labels_ = None
+        self.target_ = None
 
     # ---- data ---------------------------------------------------------------
     def _transform(self, X, fitting: bool = False):
@@ -136,11 +138,15 @@ class SklearnStyleEstimator(Estimator):
         return self.prep_.transform(X) if self.prep_ is not None else X
 
     def _encode_y(self, y):
-        y = np.asarray(y).ravel()
-        if self.paradigm != "classification":
-            return y.astype("float64")
-        self.labels_, codes = np.unique(y, return_inverse=True)
-        return codes
+        from .targets import TargetEncoder
+
+        self.target_ = TargetEncoder().fit(y, self.paradigm)
+        self.labels_ = self.target_.classes_
+        return self.target_.transform(y)
+
+    @property
+    def task(self) -> Optional[str]:
+        return self.target_.task_ if self.target_ is not None else None
 
     # ---- device -------------------------------------------------------------
     def _resolve_device(self) -> str:
@@ -165,10 +171,18 @@ class SklearnStyleEstimator(Estimator):
     def _make(self, device: str):
         if device == "gpu" and self.gpu.factory:
             cls = import_path(self.gpu.factory)
-            return cls(**_accepted(cls, {**self.params, **self.gpu.params}))
+            return self._wrap(cls(**_accepted(cls, {**self.params, **self.gpu.params})))
         cls = import_path(self.factory) if isinstance(self.factory, str) else self.factory
         params = {**self.params, **(self.gpu.params if device == "gpu" else {})}
-        return cls(**params)
+        return self._wrap(cls(**params))
+
+    def _wrap(self, model):
+        """SPEC C-2: one model per label for algorithms without native multi-label."""
+        if self.task == "multilabel" and not self.native_multilabel:
+            from sklearn.multioutput import MultiOutputClassifier
+
+            return MultiOutputClassifier(model)
+        return model
 
     # ---- estimator API ------------------------------------------------------
     def fit(self, X, y=None) -> "SklearnStyleEstimator":
@@ -191,14 +205,16 @@ class SklearnStyleEstimator(Estimator):
         self.device_used_ = "cpu"
         return self
 
-    def predict(self, X) -> np.ndarray:
+    def predict_encoded(self, X) -> np.ndarray:
+        """Class codes, or a 0/1 indicator matrix for multi-label."""
         pred = np.asarray(self.model_.predict(self._transform(X)))
-        if self.paradigm == "classification":
-            pred = pred.ravel()
-            if pred.dtype.kind == "f":
-                pred = pred.astype(int)
-            return self.labels_[pred]
-        return pred.ravel()
+        if self.task == "multilabel":
+            return pred.reshape(len(pred), -1).astype(int)
+        pred = pred.ravel()
+        return pred.astype(int) if pred.dtype.kind == "f" and self.paradigm == "classification" else pred
+
+    def predict(self, X) -> np.ndarray:
+        return self.target_.inverse(self.predict_encoded(X))
 
     @property
     def supports_proba(self) -> bool:
@@ -207,7 +223,13 @@ class SklearnStyleEstimator(Estimator):
     def predict_proba(self, X) -> np.ndarray:
         if not self.supports_proba:
             return super().predict_proba(X)
-        return np.asarray(self.model_.predict_proba(self._transform(X)))
+        proba = self.model_.predict_proba(self._transform(X))
+        if self.task == "multilabel":
+            # SPEC C-3: one probability per label, shape (n_rows, n_labels)
+            if isinstance(proba, list):
+                proba = np.column_stack([p[:, -1] if p.ndim == 2 else p for p in proba])
+            return np.asarray(proba)
+        return np.asarray(proba)
 
     @property
     def classes_(self):

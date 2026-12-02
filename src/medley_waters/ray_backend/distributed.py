@@ -51,6 +51,12 @@ class XGBoostRayEstimator(SklearnStyleEstimator):
 
     booster_ = None
 
+    @property
+    def task(self):
+        if self.paradigm != "classification":
+            return "regression"
+        return "binary" if len(self.labels_) <= 2 else "multiclass"
+
     def prepare(self, sample: pd.DataFrame, labels: Optional[np.ndarray]) -> None:
         self.accepts_sparse = False  # map_batches emits dense columns
         self._transform(sample, fitting=True)
@@ -142,6 +148,11 @@ def train_distributed(
     if not spec.distributed:
         options = [s.name for s in REGISTRY.list(spec.paradigm) if s.distributed]
         raise ValueError(f"{spec.key} has no distributed tier yet. Distributed options: {options}")
+    from ..core.targets import is_multilabel
+
+    if not isinstance(target, (str, type(None))) or (y is not None and is_multilabel(y)):
+        raise ValueError("The distributed tier supports binary and multi-class labels; "
+                         "multi-label needs the in-memory tier for now (SPEC C-5)")
     if target is None:
         if y is None:
             raise ValueError("The distributed tier needs target='label_column'")

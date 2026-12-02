@@ -94,13 +94,17 @@ share one code path. Pointing `ray.init(address=...)` at a cluster scales it out
 
 \* optional install (`.[boosting]`); shows `available: false` until installed.
 
-## Data and GPUs (v0.2)
+## Data, tasks and GPUs
 - **Any input:** NumPy, sparse, DataFrame, rows, records, a list of strings, a Ray
   Dataset, or Parquet/CSV/JSON paths. Column types are inferred and can be overridden.
 - **Automatic preprocessing** per algorithm: imputation, scaling only where it helps,
   one-hot or ordinal categories, TF-IDF for text, date parts. Saved inside the model,
   so serving takes raw records.
 - **Any labels:** strings, ints or bools come back exactly as given.
+- **Binary, multi-class and multi-label** classification, detected from the labels.
+  Multi-label takes a list of labels per row (`[["news", "tech"], []]`), a 0/1 matrix,
+  or several target columns (`target=["red", "blue"]`), and works with every
+  classifier (natively for random forest, XGBoost and MLP; one model per label otherwise).
 - **Large data:** Ray Datasets, file paths, or data over 2 GB go to Ray Train
   (distributed XGBoost now, LightGBM next).
 - **GPU:** `device="auto"` (default) uses a GPU when Ray has one and the algorithm has a
