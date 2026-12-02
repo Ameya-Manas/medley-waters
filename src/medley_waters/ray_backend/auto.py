@@ -1,22 +1,45 @@
 """Pick the best algorithm automatically (SPEC L-4).
 
-compare a shortlist on a holdout -> optionally tune the winner -> refit on all data.
+compare a shortlist (cross-validated) -> optionally tune the winner -> optionally
+ensemble the top models -> refit the final model on all data.
 """
 from __future__ import annotations
 
 from typing import Any, Optional
 
+from dataclasses import replace
+
+import cloudpickle
 import pandas as pd
+import ray
 
 from ..core import REGISTRY, Paradigm
 from .metrics import DEFAULT_METRIC, METRIC_MODES
 from .model import TrainedModel
-from .train import TuneOptions, _is_distributed_input, compare, train
+from .ensemble import build_ensemble
+from .train import TuneOptions, _is_distributed_input, train
+from .validation import scores_from_oof
 
 SHORTLIST = {
     Paradigm.CLASSIFICATION: ["logistic_regression", "random_forest", "lightgbm", "xgboost"],
     Paradigm.REGRESSION: ["ridge", "random_forest", "lightgbm", "xgboost"],
 }
+
+
+def _better(a: float, b: float, metric: str) -> bool:
+    return a > b if METRIC_MODES[metric] == "max" else a < b
+
+
+def _features(model: TrainedModel, X):
+    """X as the model was fitted on it (id columns removed, SPEC D-8)."""
+    if isinstance(X, pd.DataFrame) and model.id_columns:
+        return X.drop(columns=[c for c in model.id_columns if c in X.columns])
+    return X
+
+
+@ray.remote
+def _refit_one(spec, params: dict, build_opts: dict, X, y) -> bytes:
+    return cloudpickle.dumps(spec.build(params, **build_opts).fit(X, y))
 
 
 def auto_train(
@@ -27,13 +50,22 @@ def auto_train(
     candidates: Optional[list[str]] = None,
     tune_samples: int = 0,
     metric: Optional[str] = None,
+    ensemble: bool = True,
+    ensemble_size: int = 3,
     **train_kwargs: Any,
 ) -> tuple[TrainedModel, pd.DataFrame]:
-    """Return (best model refit on all data, leaderboard)."""
+    """Compare a shortlist, optionally tune the winner, optionally ensemble the top
+    models, and return (final model refit on all data, leaderboard).
+
+    With cross-validation (the default up to 50k rows) every candidate shares the same
+    folds, so their out-of-fold predictions can be ensembled (SPEC E). The ensemble is
+    kept only if its out-of-fold score beats the best single model's.
+    """
     paradigm = Paradigm.parse(paradigm)
     metric = metric or DEFAULT_METRIC[paradigm]
     if METRIC_MODES.get(metric) is None:
         raise ValueError(f"Unknown metric {metric!r}; options: {sorted(METRIC_MODES)}")
+    train_kwargs.pop("refit", None)
 
     distributed = train_kwargs.get("distributed") or (
         train_kwargs.get("distributed") is None and _is_distributed_input(X))
@@ -46,16 +78,73 @@ def auto_train(
         board = pd.DataFrame([{"algorithm": names[0], **model.metrics}])
         return model, board
 
+    target = train_kwargs.pop("target", None)
+    if target is not None:
+        cols = [target] if isinstance(target, str) else list(target)
+        X, y = X.drop(columns=cols), (X[cols[0]] if len(cols) == 1 else X[cols])
+
     available = {s.name for s in REGISTRY.list(paradigm, available_only=True)}
     names = [n for n in (candidates or SHORTLIST[paradigm]) if candidates or n in available]
-    # Default hyperparameters for the comparison, so algorithms are compared fairly.
-    board = compare(paradigm, X, y, algorithms=names, metric=metric, **train_kwargs)
-    ok = board[board[metric].notna()] if metric in board else board.iloc[0:0]
-    if ok.empty:
-        errors = "; ".join(f"{r.algorithm}: {r.error}" for r in board.itertuples() if hasattr(r, "error"))
+
+    # 1. Compare with default hyperparameters on the same validation scheme.
+    models: dict[str, TrainedModel] = {}
+    rows = []
+    for name in names:
+        try:
+            m = train(paradigm, name, X, y, refit=False, **train_kwargs)
+            models[name] = m
+            rows.append({"algorithm": name, **m.metrics, "device": m.estimator.device_used_})
+        except Exception as exc:  # keep the leaderboard going
+            rows.append({"algorithm": name, "error": str(exc)[:200]})
+    if not models:
+        errors = "; ".join(f"{r['algorithm']}: {r.get('error')}" for r in rows)
         raise RuntimeError(f"Every candidate failed. {errors}")
-    winner = ok.iloc[0]["algorithm"]
-    tune = TuneOptions(num_samples=tune_samples, metric=metric) if tune_samples > 1 else None
-    train_kwargs.pop("refit", None)
-    model = train(paradigm, winner, X, y, tune_options=tune, refit=True, **train_kwargs)
-    return model, board
+
+    def rank(name: str) -> float:
+        v = models[name].metrics.get(metric)
+        return -v if METRIC_MODES[metric] == "max" else v
+
+    winner = min(models, key=rank)
+
+    # 2. Optional search on the winner.
+    if tune_samples > 1:
+        tuned = train(paradigm, winner, X, y, refit=False,
+                      tune_options=TuneOptions(num_samples=tune_samples, metric=metric), **train_kwargs)
+        rows.append({"algorithm": f"{winner} (tuned)", **tuned.metrics, "device": tuned.estimator.device_used_})
+        if _better(tuned.metrics[metric], models[winner].metrics[metric], metric):
+            models[winner] = tuned
+
+    build_opts = {"device": train_kwargs.get("device", "auto"),
+                  "column_types": train_kwargs.get("column_types")}
+    best_single = models[winner]
+    final: Optional[TrainedModel] = None
+
+    # 3. Optional ensemble of the top models, judged on out-of-fold predictions.
+    if ensemble and ensemble_size > 1 and best_single.oof is not None:
+        from ..core.targets import TargetEncoder
+
+        top = sorted(models, key=rank)[:ensemble_size]
+        encoder = TargetEncoder().fit(y, paradigm.value)
+        single_oof = scores_from_oof(encoder, y, best_single.oof)[metric]
+        result = build_ensemble(paradigm, [models[n] for n in top], _features(best_single, X), y,
+                                metric=metric, build_opts=build_opts)
+        if result is None:
+            rows.append({"algorithm": "ensemble (no gain: the best mix was a single model)"})
+        else:
+            ens, choice = result
+            rows.append({"algorithm": f"ensemble ({choice['method']}: {', '.join(ens.estimator.names)})",
+                         **ens.metrics, "device": ens.estimator.device_used_})
+            if _better(ens.metrics[metric], single_oof, metric):
+                final = ens
+
+    # 4. Refit the chosen single model on all data.
+    if final is None:
+        spec = REGISTRY.get(paradigm, winner)
+        est = cloudpickle.loads(ray.get(_refit_one.remote(
+            spec, best_single.params, build_opts, _features(best_single, X), y)))
+        final = replace(best_single, estimator=est)
+
+    board = pd.DataFrame(rows)
+    if metric in board:
+        board = board.sort_values(metric, ascending=METRIC_MODES[metric] == "min", na_position="last")
+    return final, board.reset_index(drop=True)

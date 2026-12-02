@@ -29,6 +29,10 @@ from ..core import REGISTRY, AlgorithmSpec, Estimator, Paradigm
 from ..devices import cluster_gpus, device_policy
 from .metrics import DEFAULT_METRIC, METRIC_MODES, evaluate
 from .model import TrainedModel
+from .validation import (fold_predictions, groups_from, make_splits, oof_columns, resolve_cv,
+                         summarize_folds, take)
+
+OOF_FILE = "oof.npy"
 
 DEFAULT_MEMORY_LIMIT = 2 * 1024**3  # 2 GB (SPEC D-6)
 
@@ -49,6 +53,8 @@ class TuneOptions:
 
 def _trial(config: dict[str, Any], spec: AlgorithmSpec, build_opts: dict, data: dict) -> None:
     """One Ray Tune trial: build, fit, evaluate, checkpoint."""
+    if "splits" in data:
+        return _cv_trial(config, spec, build_opts, data)
     est = spec.build(config, **build_opts)
     est.fit(data["X_train"], data["y_train"])
     scores = evaluate(spec.paradigm, est, data["X_val"], data["y_val"])
@@ -56,6 +62,35 @@ def _trial(config: dict[str, Any], spec: AlgorithmSpec, build_opts: dict, data: 
         est.save(tmp)
         tune.report({**scores, "gpu": float(est.device_used_ == "gpu")},
                     checkpoint=tune.Checkpoint.from_directory(tmp))
+
+
+def _cv_trial(config: dict[str, Any], spec: AlgorithmSpec, build_opts: dict, data: dict) -> None:
+    """K-fold trial (SPEC V-1/V-2): fit on each fold, score its held-out part, and keep
+    the out-of-fold predictions for ensembling (V-4)."""
+    X, y, encoder = data["X"], data["y"], data["encoder"]
+    oof = np.zeros((_rows(X), oof_columns(spec.paradigm, encoder)))
+    fold_scores, est = [], None
+    for tr, va in data["splits"]:
+        est = spec.build(config, **build_opts)
+        est.fit(take(X, tr), take(y, tr))
+        X_va, y_va = take(X, va), take(y, va)
+        fold_scores.append(evaluate(spec.paradigm, est, X_va, y_va))
+        oof[va] = fold_predictions(est, X_va, encoder)
+    scores = summarize_folds(fold_scores)
+    with tempfile.TemporaryDirectory() as tmp:
+        est.save(tmp)  # last fold's model, used only when refit=False
+        np.save(Path(tmp) / OOF_FILE, oof)
+        tune.report({**scores, "gpu": float(est.device_used_ == "gpu")},
+                    checkpoint=tune.Checkpoint.from_directory(tmp))
+
+
+def _rows(X) -> int:
+    return X.shape[0] if hasattr(X, "shape") else len(X)
+
+
+def _metric_keys(metrics: dict) -> dict:
+    return {k: v for k, v in metrics.items()
+            if k in METRIC_MODES or (k.endswith("_std") and k[:-4] in METRIC_MODES)}
 
 
 @ray.remote
@@ -93,6 +128,8 @@ def train(
     device: str = "auto",
     column_types: Optional[dict[str, str]] = None,
     id_columns: Optional[list[str]] = None,
+    cv: int | str | None = "auto",
+    groups: Any = None,
     validation_size: float = 0.2,
     validation_data: Optional[tuple[Any, Any]] = None,
     refit: bool = True,
@@ -114,6 +151,8 @@ def train(
     device        "auto" (GPU if present), "gpu" (require), "cpu" (SPEC H-2)
     column_types  override inferred column types, e.g. {"review": "text"}
     id_columns    row-id columns to leave out of the features; None = detect (SPEC D-8)
+    cv            "auto" (5 folds up to 50k rows, else holdout), N folds, or 0 = holdout
+    groups        column name or array: rows of one group stay in the same fold
     distributed   force (True) or forbid (False) the Ray Train tier; None = by size
     """
     paradigm = Paradigm.parse(paradigm)
@@ -157,6 +196,7 @@ def train(
 
     from ..data import detect_id_columns
 
+    group_values = groups_from(X, groups)
     ids = list(id_columns) if id_columns is not None else detect_id_columns(X)
     if ids and isinstance(X, pd.DataFrame):
         X = X.drop(columns=[c for c in ids if c in X.columns])
@@ -164,7 +204,15 @@ def train(
             vX = validation_data[0]
             validation_data = (vX.drop(columns=[c for c in ids if c in vX.columns]), validation_data[1])
 
-    if validation_data is not None:
+    n_folds = 0 if validation_data is not None else resolve_cv(cv, _rows(X))
+    if n_folds:
+        from ..core.targets import TargetEncoder
+
+        splits = make_splits(paradigm, y, n_folds, group_values, random_state)
+        data = {"X": X, "y": y, "splits": splits,
+                "encoder": TargetEncoder().fit(y, paradigm.value)}
+        validation = {"scheme": "cv", "folds": n_folds, "grouped": group_values is not None}
+    elif validation_data is not None:
         X_tr, y_tr = X, y
         X_val, y_val = validation_data
     else:
@@ -172,6 +220,11 @@ def train(
         X_tr, X_val, y_tr, y_val = train_test_split(
             X, y, test_size=validation_size, random_state=random_state, stratify=stratify
         )
+
+    if not n_folds:
+        data = {"X_train": X_tr, "y_train": y_tr, "X_val": X_val, "y_val": y_val}
+        validation = {"scheme": "validation_data" if validation_data is not None else "holdout",
+                      "size": None if validation_data is not None else validation_size}
 
     opts = tune_options or TuneOptions(num_samples=1)
     metric = opts.metric or DEFAULT_METRIC[paradigm]
@@ -188,8 +241,7 @@ def train(
 
     trainable = tune.with_resources(
         tune.with_parameters(
-            _trial, spec=spec, build_opts=build_opts,
-            data={"X_train": X_tr, "y_train": y_tr, "X_val": X_val, "y_val": y_val},
+            _trial, spec=spec, build_opts=build_opts, data=data,
         ),
         {"cpu": opts.cpus_per_trial, "gpu": gpus_per_trial},
     )
@@ -211,15 +263,18 @@ def train(
         raise RuntimeError(f"All {len(results)} trials failed; first error: {errors[0]}")
 
     best = results.get_best_result(metric=metric, mode=mode)
-    trials = [
-        {"config": r.config, "metrics": {k: r.metrics[k] for k in METRIC_MODES if k in r.metrics}}
-        for r in results if not r.error and r.metrics
-    ]
-    metrics = {k: best.metrics[k] for k in METRIC_MODES if k in best.metrics}
+    trials = [{"config": r.config, "metrics": _metric_keys(r.metrics)}
+              for r in results if not r.error and r.metrics]
+    metrics = _metric_keys(best.metrics)
+    oof = None
+    if n_folds and best.checkpoint:
+        with best.checkpoint.as_directory() as ckpt:
+            oof = np.load(Path(ckpt) / OOF_FILE)
     if refit:
+        X_all, y_all = (X, y) if n_folds else (_concat(X_tr, X_val), _concat(y_tr, y_val))
         estimator = cloudpickle.loads(ray.get(
             _refit.options(num_gpus=gpus_per_trial, num_cpus=opts.cpus_per_trial).remote(
-                spec, best.config, build_opts, _concat(X_tr, X_val), _concat(y_tr, y_val)
+                spec, best.config, build_opts, X_all, y_all
             )
         ))
     else:
@@ -230,6 +285,7 @@ def train(
         params={**spec.default_params, **best.config}, metrics=metrics, trials=trials,
         checkpoint_path=best.checkpoint.path if best.checkpoint else None, tier="in-memory",
         target=target_names, id_columns=ids if isinstance(X, pd.DataFrame) else [],
+        validation=validation, oof=oof,
     )
 
 

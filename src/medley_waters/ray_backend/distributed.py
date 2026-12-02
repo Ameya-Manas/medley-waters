@@ -209,4 +209,5 @@ def train_distributed(
         trials=[{"config": params, "metrics": metrics, "num_workers": num_workers}],
         checkpoint_path=result.checkpoint.path if result.checkpoint else None, tier="distributed",
         target=[target] if target != "__target__" else None, id_columns=ids,
+        validation={"scheme": "holdout", "size": validation_size},
     )
