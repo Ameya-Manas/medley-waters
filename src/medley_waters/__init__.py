@@ -20,7 +20,7 @@ from .devices import hardware
 from .ray_backend import ModelDeployment, auto_train, TrainedModel, TuneOptions, compare, shutdown, train
 from .ray_backend import serve_model as serve
 
-__version__ = "0.3.0"
+__version__ = "0.4.0"
 
 
 def list_algorithms(

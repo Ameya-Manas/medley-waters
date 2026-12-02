@@ -1,6 +1,6 @@
 # Medley-Waters Specification
 
-Status: v0.6 draft · Scope: Regression and Classification (Clustering and RAG must
+Status: v0.7 draft · Scope: Regression and Classification (Clustering and RAG must
 follow the same contracts when they arrive).
 
 Each rule is numbered so tests and pull requests can cite it ("implements D-3").
@@ -228,11 +228,50 @@ training, prediction, ensembles and serving share it. `feature_engineering=False
 - **E-5 Honesty.** Ensemble metrics are computed from out-of-fold predictions, never
   from data a member trained on.
 
+## 7c. Explanations (X)
+
+- **X-1 Opt-in.** SHAP explanations are off by default. `train(..., explain=True)` /
+  `mw train --explain` compute global importance; `TrainedModel.explain(X)` /
+  `mw predict --explain` add per-row values. They need the optional `explain` extra
+  (`shap`, `matplotlib`); without it the error names the install command. Nothing else
+  changes when explanations are off: no extra files, columns or time.
+- **X-2 Units and additivity.** Values are in the units of the model's output, the same
+  for every algorithm: target units for regression, probability for classification (per
+  class, or per label for multi-label). For every row, base value + the sum of the
+  contributions MUST equal the model's prediction or probability (tolerance 1e-6).
+- **X-3 The user's columns.** Values are computed on the model's internal features
+  (one-hot columns, TF-IDF terms, missing-value flags, split parts, id-group features)
+  and summed back to the input columns, in the input order. A text column gets one value.
+  Global importance also lists the engineered features (e.g. `Cabin__2`).
+- **X-4 Which output.** Regression explains the prediction. Binary classification
+  explains the probability of the second class (e.g. True). Multi-class explains each
+  row's predicted class. Multi-label explains every label. `explain_class` /
+  `--explain-class LABEL` picks a class instead; an unknown class is an error.
+  `mw predict --explain` appends `shap_class` (classifiers), `shap_base_value` and one
+  `shap_<column>` per input column after the prediction (and probability) columns.
+  Multi-label uses `shap_<label>__base_value` and `shap_<label>__<column>`.
+- **X-5 Global importance.** Mean |SHAP| per input column and per engineered feature,
+  on up to 2,000 training rows (200 for permutation SHAP). Saved in the model folder
+  under `explanations/` (`importance.json`, CSVs and bar charts), in `report.json`, and
+  summarised in `info()["explanation"]`. A sample of 100 training rows is kept as the
+  reference (background) data for later explanations; a model trained without
+  `--explain` uses a sample of the data being explained instead.
+- **X-6 Methods.** Tree models use exact TreeSHAP and linear models exact LinearSHAP.
+  Their log-odds values are moved to probability units with a per-row scaling that keeps
+  X-2. Other models (SVM, MLP, native multi-label models) use permutation SHAP over the
+  input features against 25 reference rows: slower and sampled, but still exactly
+  additive. Ensembles are explained as the weighted sum of their members' values;
+  stacked ensembles pass the members' values through the linear meta-model.
+- **X-7 Serving.** `POST /<name>` with `"explain": true` (and optional `"explain_class"`)
+  adds `"explanations"`: one record of X-4 columns per row.
+- **X-8 Distributed tier.** Models from the distributed tier are explained with
+  XGBoost's own TreeSHAP; importance uses a sample of the training data.
+
 ## 8. Serving (S)
 
 - **S-1** One Ray Serve deployment serves any `TrainedModel`.
 - **S-2** `GET /<name>` returns `info()`. `POST /<name>` takes
-  `{"instances": [...], "return_proba": bool}`.
+  `{"instances": [...], "return_proba": bool, "explain": bool}` (X-7).
 - **S-3** A replica requests a GPU only when the model was trained for GPU
   inference and the cluster has one. Otherwise it serves on the CPU.
 - **S-4** Bad input returns a JSON error with the reason, not a stack trace.
@@ -264,7 +303,7 @@ training, prediction, ensembles and serving share it. `feature_engineering=False
 - **L-7 Errors.** User errors (missing file, unknown column or algorithm, bad option)
   print one `error:` line and exit with code 1. `--debug` shows the traceback.
 - **L-8 Other commands.**
-  `mw predict MODEL DATA [-o FILE] [--proba]` writes every input column unchanged and
+  `mw predict MODEL DATA [-o FILE] [--proba] [--explain]` writes every input column unchanged and
   in order, then one column named after the training target holding labels in their
   original type and spelling (see D-4). An input column with the target's name is
   replaced by the prediction. `--ids-only` writes only the id columns (D-8) and the
@@ -278,7 +317,7 @@ training, prediction, ensembles and serving share it. `feature_engineering=False
 - **L-9 Clusters.** `--ray-address` connects `train`, `predict` and `serve` to an
   existing Ray cluster. Without it, a local Ray instance is started.
 
-## 10. Out of scope for v0.6
+## 10. Out of scope for v0.7
 
 A graphical UI (planned after the CLI), neural tabular models (FT-Transformer, TabM, TabPFN v2), text embeddings from
 transformer models (the planned upgrade to TF-IDF for D-3), Optuna search and ASHA,

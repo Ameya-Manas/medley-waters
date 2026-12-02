@@ -7,9 +7,12 @@ HTTP:
     POST /<route>          {"instances": [[...], ...]}            (rows of numbers)
                        or  {"instances": [{"feat": 1.2, ...}, ...]} (records)
                        optional "return_proba": true for classifiers
+                       optional "explain": true adds SHAP contributions per row (SPEC X-7)
+                       and "explain_class": "LABEL" picks the class to explain
 """
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from typing import Any, Optional
 
@@ -24,11 +27,15 @@ class ModelDeployment:
     def __init__(self, model: TrainedModel | str) -> None:
         self.model = TrainedModel.load(model) if isinstance(model, (str, Path)) else model
 
-    def predict(self, instances: list, return_proba: bool = False) -> dict[str, Any]:
+    def predict(self, instances: list, return_proba: bool = False, explain: bool = False,
+                explain_class: Any = None) -> dict[str, Any]:
         out: dict[str, Any] = {"predictions": np.asarray(self.model.predict(instances)).tolist()}
         if return_proba and self.model.estimator.supports_proba:
             out["probabilities"] = np.asarray(self.model.predict_proba(instances)).tolist()
             out["classes"] = self.model.classes
+        if explain:
+            table = self.model.explain(instances, explain_class=explain_class)
+            out["explanations"] = json.loads(table.to_json(orient="records"))
         return out
 
     def info(self) -> dict[str, Any]:
@@ -41,7 +48,8 @@ class ModelDeployment:
         if "instances" not in body:
             return {"error": "Body must contain 'instances': a list of rows or records"}
         try:
-            return self.predict(body["instances"], bool(body.get("return_proba", False)))
+            return self.predict(body["instances"], bool(body.get("return_proba", False)),
+                                bool(body.get("explain", False)), body.get("explain_class"))
         except Exception as exc:  # surface bad input as a JSON error, not a 500
             return {"error": str(exc)}
 

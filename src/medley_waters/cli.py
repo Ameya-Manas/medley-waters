@@ -161,8 +161,12 @@ def cmd_train(args) -> int:
         device=args.device, column_types=_column_types(args) or None, id_columns=id_columns,
         validation_size=args.validation_size, validation_data=validation,
         distributed=distributed if in_memory else True, num_workers=args.workers,
-        memory_limit_bytes=limit, random_state=args.seed,
+        memory_limit_bytes=limit, random_state=args.seed, explain=args.explain,
     )
+    if args.explain:
+        from medley_waters.explain import require_shap
+
+        require_shap()  # fail before training, not after
     if not in_memory:
         common["target"] = targets[0]
 
@@ -186,6 +190,8 @@ def cmd_train(args) -> int:
     report = {"model_path": str(out.resolve()), "data": str(args.data), "target": targets,
               "seconds": round(time.time() - started, 1), "leaderboard": board.to_dict(orient="records"),
               **info}
+    if model.explanation is not None:
+        report["importance"] = model.explanation
     (out / "report.json").write_text(json.dumps(report, indent=2, default=str))
 
     if args.json:
@@ -229,10 +235,27 @@ def cmd_train(args) -> int:
         _print(args, f"  {k:<18} {v:.4f}" + (f" ± {std:.4f}" if std is not None else ""))
     if info.get("device_note"):
         _print(args, f"  note: {info['device_note']}")
+    if model.explanation is not None:
+        _print_importance(args, model.explanation)
     _print(args, f"\nSaved to {out}  ({report['seconds']}s)")
     _print(args, f"  predict:  mw predict {out} NEW_DATA -o predictions.csv")
     _print(args, f"  serve:    mw serve {out}")
     return 0
+
+
+def _print_importance(args, exp: dict, top: int = 10) -> None:
+    units = "target units" if exp["units"] == "target" else "probability"
+    about = f", explaining P({exp['explained_class']})" if "explained_class" in exp else ""
+    _print(args, f"\nWhat drives the predictions (mean |SHAP|, {units}{about}; {exp['method']}, "
+                 f"{exp['rows']:,} rows)")
+    rows = [{"column": r["feature"], "mean |SHAP|": r["mean_abs_shap"], "share": f"{r['share']:.0%}"}
+            for r in exp["by_column"][:top]]
+    _print(args, _table(rows, ["column", "mean |SHAP|", "share"]))
+    split = [r for r in exp["by_feature"] if r["feature"] not in {c["feature"] for c in exp["by_column"]}]
+    if split:
+        _print(args, "  engineered features: " + ", ".join(
+            f"{r['feature']} {r['mean_abs_shap']:.3g}" for r in split[:6]))
+    _print(args, "  charts and full tables: explanations/ in the model folder")
 
 
 # ---- predict -------------------------------------------------------------------
@@ -272,7 +295,21 @@ def cmd_predict(args) -> int:
             raise CLIError(f"Dataset is missing feature columns the model needs: {missing}")
         if args.proba and not model.estimator.supports_proba:
             raise CLIError("This model does not produce probabilities")
-        return model.predict_frame(df, keep=keep, proba=args.proba, label_sep=args.label_sep)
+        return model.predict_frame(df, keep=keep, proba=args.proba, label_sep=args.label_sep,
+                                   explain=args.explain, explain_class=args.explain_class)
+
+    if args.explain_class is not None and not args.explain:
+        args.explain = True
+    if args.explain:
+        from medley_waters.explain import require_shap
+
+        require_shap()
+        if args.explain_class is not None and model.classes is not None and \
+                str(args.explain_class) not in {str(c) for c in model.classes}:
+            raise CLIError(f"--explain-class {args.explain_class!r} is not one of the classes {model.classes}")
+        if model.background is None:
+            print("note: the model was trained without --explain, so SHAP values use a sample of "
+                  "this data as the reference rows", file=sys.stderr)
 
     if isinstance(data, pd.DataFrame):
         result = predict_frame(data)
@@ -329,6 +366,11 @@ def cmd_info(args) -> int:
     print("features:")
     for col, typ in (info.get("schema") or {}).items():
         print(f"  {col:<30} {typ}")
+    exp = info.get("explanation")
+    if exp:
+        print(f"top columns (mean |SHAP|, {'target units' if exp['units'] == 'target' else 'probability'}):")
+        for r in exp["top_columns"]:
+            print(f"  {r['feature']:<30} {r['mean_abs_shap']:.4g}  ({r['share']:.0%})")
     return 0
 
 
@@ -417,6 +459,8 @@ def build_parser() -> argparse.ArgumentParser:
     t.add_argument("--workers", type=int, help="Ray Train workers for the distributed tier")
     t.add_argument("--memory-limit-gb", type=float, help="above this, use the distributed tier (default 2)")
     t.add_argument("-o", "--out", help="model folder (default: mw-models/<data>-<algorithm>-<time>)")
+    t.add_argument("--explain", action="store_true",
+                   help="compute SHAP feature importance (saved with charts under explanations/)")
     t.add_argument("--seed", type=int, default=0)
     t.add_argument("--json", action="store_true", help="print the result as one JSON object")
     t.set_defaults(func=cmd_train)
@@ -433,6 +477,11 @@ def build_parser() -> argparse.ArgumentParser:
     pr.add_argument("--ids-only", action="store_true",
                     help="write only the id column(s) and the prediction, e.g. for a submission file")
     pr.add_argument("--label-sep", default="|", help="separator for multi-label predictions")
+    pr.add_argument("--explain", action="store_true",
+                    help="add SHAP columns: each input column's contribution to the prediction")
+    pr.add_argument("--explain-class", metavar="LABEL",
+                    help="explain this class's probability (default: the predicted class; "
+                         "for yes/no targets the second class, e.g. True)")
     pr.set_defaults(func=cmd_predict)
 
     s = sub.add_parser("serve", help="serve a saved model over HTTP with Ray Serve")

@@ -7,11 +7,14 @@ from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 from typing import Any, Optional
 
+import cloudpickle
 import numpy as np
 
 from ..core import Estimator, Paradigm
 
 META_FILE = "medley_meta.json"
+EXPLAIN_DIR = "explanations"
+BACKGROUND_FILE = "background.pkl"
 _VERSIONED = ("medley-waters", "ray", "scikit-learn", "xgboost", "lightgbm", "catboost", "numpy", "pandas")
 
 
@@ -40,6 +43,9 @@ class TrainedModel:
     validation: Optional[dict[str, Any]] = None  # how metrics were measured (SPEC V-1)
     # Out-of-fold predictions from CV (SPEC V-4): kept in memory for ensembling, saved as oof.npy
     oof: Optional[np.ndarray] = field(default=None, repr=False)
+    # SHAP (SPEC X): global importance, and reference rows for explaining new data
+    explanation: Optional[dict[str, Any]] = None
+    background: Any = field(default=None, repr=False)
     versions: dict[str, str] = field(default_factory=_versions)
 
     @property
@@ -52,8 +58,42 @@ class TrainedModel:
     def predict_proba(self, X) -> np.ndarray:
         return self.estimator.predict_proba(X)
 
+    # ---- explanations (SPEC X) ------------------------------------------------
+    def explain(self, X, *, explain_class: Any = None, background: Any = None):
+        """Per-row SHAP contributions of every input column (SPEC X-4).
+
+        Returns a DataFrame: shap_base_value plus shap_<column> per input column (and
+        shap_class for classifiers), adding up to each row's prediction or probability.
+        Uses the reference rows saved at training (train with explain=True); otherwise
+        a sample of X itself.
+        """
+        from .. import explain as ex
+
+        bg = background if background is not None else self.background
+        if bg is None:
+            bg = ex.take_rows(X, ex.BACKGROUND_ROWS)
+        by_column, _ = ex.explain(self.estimator, X, bg)
+        return ex.contributions(by_column, getattr(self.estimator, "task", None),
+                                self.classes, explain_class)
+
+    def compute_importance(self, X, *, max_rows: Optional[int] = None) -> dict[str, Any]:
+        """Global SHAP importance on (a sample of) training features X (SPEC X-5).
+
+        Also keeps a small sample of X as reference rows for explaining later.
+        """
+        from .. import explain as ex
+
+        self.background = ex.take_rows(X, ex.BACKGROUND_ROWS, seed=0)
+        rows = max_rows or (ex.IMPORTANCE_ROWS if ex.likely_exact(self.estimator)
+                            else ex.IMPORTANCE_ROWS_SLOW)
+        by_column, by_feature = ex.explain(self.estimator, ex.take_rows(X, rows, seed=1),
+                                           self.background)
+        self.explanation = ex.importance(by_column, by_feature,
+                                         getattr(self.estimator, "task", None), self.classes)
+        return self.explanation
+
     def predict_frame(self, df, *, keep: str | list[str] = "all", proba: bool = False,
-                      label_sep: str = "|"):
+                      label_sep: str = "|", explain: bool = False, explain_class: Any = None):
         """Predictions as a table ready to save or submit (SPEC L-8).
 
         keep   "all" (default): every input column, then the prediction column(s)
@@ -61,6 +101,7 @@ class TrainedModel:
                An input column with the target's name is replaced by the prediction.
         The prediction column is named after the training target and holds labels in
         their original type, so e.g. bool targets come back as True/False.
+        explain adds SHAP columns after the predictions (SPEC X-4).
         """
         import pandas as pd
 
@@ -81,6 +122,9 @@ class TrainedModel:
             if P.ndim == 2:
                 for j, c in enumerate(self.classes):
                     out[f"proba_{c}"] = P[:, j]
+        if explain:
+            shap_cols = self.explain(df, explain_class=explain_class)
+            out = pd.concat([out, shap_cols.set_index(out.index)], axis=1)
         if keep == "all":
             cols = [c for c in df.columns if c not in out.columns]
         elif keep == "ids":
@@ -110,6 +154,7 @@ class TrainedModel:
             "features": self.estimator.feature_names_,
             "schema": self.estimator.schema_,
             "engineered_features": _engineered(self.estimator),
+            "explanation": _explanation_summary(self.explanation),
             "classes": self.classes,
             "supports_proba": self.estimator.supports_proba,
             "device_used": self.estimator.device_used_,
@@ -125,12 +170,36 @@ class TrainedModel:
         (directory / META_FILE).write_text(json.dumps(meta, indent=2))
         if self.oof is not None:
             np.save(directory / "oof.npy", self.oof)
+        if self.explanation is not None:
+            from ..explain import save_plots
+
+            exp_dir = directory / EXPLAIN_DIR
+            exp_dir.mkdir(exist_ok=True)
+            (exp_dir / "importance.json").write_text(json.dumps(_jsonable(self.explanation), indent=2))
+            import pandas as pd
+
+            pd.DataFrame(self.explanation["by_column"]).rename(columns={"feature": "column"}).to_csv(
+                exp_dir / "importance_columns.csv", index=False)
+            pd.DataFrame(self.explanation["by_feature"]).to_csv(
+                exp_dir / "importance_features.csv", index=False)
+            save_plots(self.explanation, exp_dir)
+        if self.background is not None:
+            (directory / EXPLAIN_DIR).mkdir(exist_ok=True)
+            with open(directory / EXPLAIN_DIR / BACKGROUND_FILE, "wb") as f:
+                cloudpickle.dump(self.background, f)
         return directory
 
     @classmethod
     def load(cls, directory: str | Path) -> "TrainedModel":
         directory = Path(directory)
         meta = json.loads((directory / META_FILE).read_text())
+        exp_dir = directory / EXPLAIN_DIR
+        explanation = background = None
+        if (exp_dir / "importance.json").exists():
+            explanation = json.loads((exp_dir / "importance.json").read_text())
+        if (exp_dir / BACKGROUND_FILE).exists():
+            with open(exp_dir / BACKGROUND_FILE, "rb") as f:
+                background = cloudpickle.load(f)
         return cls(
             paradigm=Paradigm.parse(meta["paradigm"]), algorithm=meta["name"],
             estimator=Estimator.load(directory), params=meta["params"],
@@ -139,6 +208,7 @@ class TrainedModel:
             target=meta.get("target"), id_columns=meta.get("id_columns") or [],
             validation=meta.get("validation"),
             oof=np.load(directory / "oof.npy") if (directory / "oof.npy").exists() else None,
+            explanation=explanation, background=background,
             versions=meta.get("versions", {}),
         )
 
@@ -147,6 +217,14 @@ def _engineered(est) -> Optional[dict[str, Any]]:
     members = getattr(est, "members", None)
     builder = getattr(members[0] if members else est, "builder_", None)
     return builder.describe() if builder is not None else None
+
+
+def _explanation_summary(exp: Optional[dict[str, Any]], top: int = 10) -> Optional[dict[str, Any]]:
+    if not exp:
+        return None
+    out = {k: v for k, v in exp.items() if k not in ("by_column", "by_feature")}
+    out["top_columns"] = exp["by_column"][:top]
+    return out
 
 
 def _jsonable(obj: Any) -> Any:
