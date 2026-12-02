@@ -1,0 +1,249 @@
+"""Training on Ray (SPEC T, D-6, H-3).
+
+In-memory tier: every fit is a Ray Tune trial, even a plain single fit, so
+"train once", "hyperparameter search" and "run on a cluster" share one path:
+
+    driver ──ray.put(data)──▶ Ray Tune ──▶ N trials (Ray actors, CPU or GPU each)
+                                         └─ preprocess → fit → score on holdout → checkpoint
+           ◀── best trial ── refit on train+val (Ray task) ──▶ TrainedModel
+
+Distributed tier (Ray Dataset, files, or data above the memory limit): see
+``distributed.py``.
+"""
+from __future__ import annotations
+
+import tempfile
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Optional
+
+import numpy as np
+import pandas as pd
+import ray
+import scipy.sparse as sp
+from ray import tune
+from sklearn.model_selection import train_test_split
+
+from ..core import REGISTRY, AlgorithmSpec, Estimator, Paradigm
+from ..devices import cluster_gpus, device_policy
+from .metrics import DEFAULT_METRIC, METRIC_MODES, evaluate
+from .model import TrainedModel
+
+DEFAULT_MEMORY_LIMIT = 2 * 1024**3  # 2 GB (SPEC D-6)
+
+
+@dataclass
+class TuneOptions:
+    """Hyperparameter search settings. ``num_samples=1`` means a single fit."""
+
+    num_samples: int = 10
+    metric: Optional[str] = None  # defaults per paradigm (rmse / f1_macro)
+    search_space: Optional[dict[str, Any]] = None  # overrides the algorithm's own
+    max_concurrent_trials: Optional[int] = None
+    cpus_per_trial: float = 1
+    gpus_per_trial: Optional[float] = None  # None = 1 when a GPU is usable, else 0 (SPEC H-3)
+    time_budget_s: Optional[float] = None
+    extra: dict[str, Any] = field(default_factory=dict)  # passed to tune.TuneConfig
+
+
+def _trial(config: dict[str, Any], spec: AlgorithmSpec, build_opts: dict, data: dict) -> None:
+    """One Ray Tune trial: build, fit, evaluate, checkpoint."""
+    est = spec.build(config, **build_opts)
+    est.fit(data["X_train"], data["y_train"])
+    scores = evaluate(spec.paradigm, est, data["X_val"], data["y_val"])
+    with tempfile.TemporaryDirectory() as tmp:
+        est.save(tmp)
+        tune.report({**scores, "gpu": float(est.device_used_ == "gpu")},
+                    checkpoint=tune.Checkpoint.from_directory(tmp))
+
+
+@ray.remote
+def _refit(spec: AlgorithmSpec, params: dict, build_opts: dict, X, y) -> Estimator:
+    return spec.build(params, **build_opts).fit(X, y)
+
+
+def _is_distributed_input(X) -> bool:
+    if isinstance(X, (str, Path)):
+        return True
+    return type(X).__module__.startswith("ray.data") and type(X).__name__ == "Dataset"
+
+
+def _nbytes(X) -> int:
+    if isinstance(X, pd.DataFrame):
+        return int(X.memory_usage(deep=True).sum())
+    if isinstance(X, np.ndarray):
+        return int(X.nbytes)
+    if sp.issparse(X):
+        return int(X.data.nbytes + X.indices.nbytes + X.indptr.nbytes)
+    return 0
+
+
+def train(
+    paradigm: str | Paradigm,
+    algorithm: str,
+    X,
+    y=None,
+    *,
+    target: Optional[str] = None,
+    params: Optional[dict[str, Any]] = None,
+    tune_options: Optional[TuneOptions] = None,
+    device: str = "auto",
+    column_types: Optional[dict[str, str]] = None,
+    validation_size: float = 0.2,
+    validation_data: Optional[tuple[Any, Any]] = None,
+    refit: bool = True,
+    distributed: Optional[bool] = None,
+    num_workers: Optional[int] = None,
+    memory_limit_bytes: int = DEFAULT_MEMORY_LIMIT,
+    storage_path: Optional[str] = None,
+    random_state: int = 0,
+    verbose: int = 0,
+) -> TrainedModel:
+    """Train one algorithm on Ray and return the best model.
+
+    X             array, sparse matrix, DataFrame, list of rows/dicts/strings,
+                  ray.data.Dataset, or a Parquet/CSV/JSON path (SPEC D-1)
+    y / target    labels, or the name of the label column inside X
+    params        fixed hyperparameters (merged over the algorithm defaults)
+    tune_options  set to run a hyperparameter search; omit for a single fit
+    device        "auto" (GPU if present), "gpu" (require), "cpu" (SPEC H-2)
+    column_types  override inferred column types, e.g. {"review": "text"}
+    distributed   force (True) or forbid (False) the Ray Train tier; None = by size
+    """
+    paradigm = Paradigm.parse(paradigm)
+    spec = REGISTRY.get(paradigm, algorithm)
+    spec.build()  # fail fast on a missing optional dependency, before starting Ray
+    policy = device_policy(device)
+    params = dict(params or {})
+
+    if not ray.is_initialized():
+        ray.init(ignore_reinit_error=True, log_to_driver=verbose > 0)
+    gpus_in_cluster = cluster_gpus()
+    if policy == "gpu" and gpus_in_cluster == 0:
+        raise RuntimeError("device='gpu' was requested but the Ray cluster has no GPUs")
+    use_gpu = policy != "cpu" and gpus_in_cluster > 0 and bool(spec.gpu and spec.gpu.installed)
+
+    # ---- pick the tier (SPEC D-6) -------------------------------------------
+    go_distributed = distributed
+    if go_distributed is None:
+        go_distributed = _is_distributed_input(X) or _nbytes(X) > memory_limit_bytes
+    if go_distributed:
+        from .distributed import train_distributed
+
+        if tune_options is not None:
+            raise NotImplementedError("Hyperparameter search on the distributed tier is not built yet")
+        return train_distributed(
+            spec, X, y, target=target, params=params, use_gpu=use_gpu, policy=policy,
+            column_types=column_types, validation_size=validation_size, num_workers=num_workers,
+            storage_path=storage_path, random_state=random_state,
+        )
+
+    if target is not None:
+        if not isinstance(X, pd.DataFrame):
+            raise TypeError("target= needs X to be a DataFrame (or a Ray Dataset / file path)")
+        X, y = X.drop(columns=[target]), X[target]
+    if y is None:
+        raise ValueError(f"{paradigm.value} needs labels: pass y=... or target='column'")
+
+    if validation_data is not None:
+        X_tr, y_tr = X, y
+        X_val, y_val = validation_data
+    else:
+        stratify = y if paradigm == Paradigm.CLASSIFICATION and _can_stratify(y) else None
+        X_tr, X_val, y_tr, y_val = train_test_split(
+            X, y, test_size=validation_size, random_state=random_state, stratify=stratify
+        )
+
+    opts = tune_options or TuneOptions(num_samples=1)
+    metric = opts.metric or DEFAULT_METRIC[paradigm]
+    mode = METRIC_MODES[metric]
+    gpus_per_trial = opts.gpus_per_trial if opts.gpus_per_trial is not None else (1 if use_gpu else 0)
+    build_opts = {"device": policy if gpus_per_trial else "cpu", "column_types": column_types}
+
+    space = dict(params)
+    if tune_options is not None:
+        search = opts.search_space if opts.search_space is not None else (
+            spec.search_space() if spec.search_space else {}
+        )
+        space = {**search, **params}  # fixed params win over the search space
+
+    trainable = tune.with_resources(
+        tune.with_parameters(
+            _trial, spec=spec, build_opts=build_opts,
+            data={"X_train": X_tr, "y_train": y_tr, "X_val": X_val, "y_val": y_val},
+        ),
+        {"cpu": opts.cpus_per_trial, "gpu": gpus_per_trial},
+    )
+    tuner = tune.Tuner(
+        trainable,
+        param_space=space,
+        tune_config=tune.TuneConfig(
+            metric=metric, mode=mode, num_samples=opts.num_samples,
+            max_concurrent_trials=opts.max_concurrent_trials,
+            time_budget_s=opts.time_budget_s, **opts.extra,
+        ),
+        run_config=tune.RunConfig(
+            name=f"mw-{paradigm.value}-{algorithm}", storage_path=storage_path, verbose=verbose,
+        ),
+    )
+    results = tuner.fit()
+    errors = [r.error for r in results if r.error]
+    if len(errors) == len(results):
+        raise RuntimeError(f"All {len(results)} trials failed; first error: {errors[0]}")
+
+    best = results.get_best_result(metric=metric, mode=mode)
+    trials = [
+        {"config": r.config, "metrics": {k: r.metrics[k] for k in METRIC_MODES if k in r.metrics}}
+        for r in results if not r.error and r.metrics
+    ]
+    metrics = {k: best.metrics[k] for k in METRIC_MODES if k in best.metrics}
+    if refit:
+        estimator = ray.get(
+            _refit.options(num_gpus=gpus_per_trial, num_cpus=opts.cpus_per_trial).remote(
+                spec, best.config, build_opts, _concat(X_tr, X_val), _concat(y_tr, y_val)
+            )
+        )
+    else:
+        estimator = Estimator.load(best.checkpoint.to_directory())
+
+    return TrainedModel(
+        paradigm=paradigm, algorithm=algorithm, estimator=estimator,
+        params={**spec.default_params, **best.config}, metrics=metrics, trials=trials,
+        checkpoint_path=best.checkpoint.path if best.checkpoint else None, tier="in-memory",
+    )
+
+
+def compare(
+    paradigm: str | Paradigm, X, y=None, algorithms: Optional[list[str]] = None, **train_kwargs: Any
+) -> pd.DataFrame:
+    """Train several algorithms and return a leaderboard (one row per algorithm)."""
+    paradigm = Paradigm.parse(paradigm)
+    names = algorithms or [s.name for s in REGISTRY.list(paradigm, available_only=True)]
+    train_kwargs.setdefault("refit", False)
+    rows = []
+    for name in names:
+        try:
+            m = train(paradigm, name, X, y, **train_kwargs)
+            rows.append({"algorithm": name, **m.metrics, "device": m.estimator.device_used_})
+        except Exception as exc:  # keep the leaderboard going
+            rows.append({"algorithm": name, "error": str(exc)[:200]})
+    df = pd.DataFrame(rows)
+    metric = (train_kwargs.get("tune_options") or TuneOptions()).metric or DEFAULT_METRIC[paradigm]
+    if metric in df:
+        df = df.sort_values(metric, ascending=METRIC_MODES[metric] == "min")
+    return df.reset_index(drop=True)
+
+
+def _can_stratify(y) -> bool:
+    counts = pd.Series(np.asarray(y).ravel()).value_counts()
+    return len(counts) > 1 and counts.min() >= 2
+
+
+def _concat(a, b):
+    if isinstance(a, (pd.DataFrame, pd.Series)):
+        return pd.concat([a, b])
+    if sp.issparse(a):
+        return sp.vstack([a, b]).tocsr()
+    if isinstance(a, list):
+        return list(a) + list(b)
+    return np.concatenate([np.asarray(a), np.asarray(b)])

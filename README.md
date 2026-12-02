@@ -1,0 +1,118 @@
+# Medley-Waters: ML Algo Junction
+
+Pick the ML algorithm that fits your application, then train and serve it on Ray
+with the same three calls whatever the algorithm. Data can be any size and any
+mix of numbers, categories, dates and free text, and a GPU is used automatically
+when one is present. The rules are in [SPEC.md](SPEC.md).
+
+```python
+import medley_waters as mw
+
+mw.list_algorithms("classification")                 # browse (JSON-friendly, UI-ready)
+board = mw.compare("classification", X, y)            # leaderboard across algorithms
+model = mw.train("classification", "lightgbm", df, target="label",
+                 tune_options=mw.TuneOptions(num_samples=20))   # Ray Tune search
+mw.train("classification", "xgboost", "s3://bucket/*.parquet", target="label")  # distributed
+model.save("artifacts/churn")
+mw.serve("artifacts/churn", name="churn")            # Ray Serve: POST /churn
+```
+
+```bash
+pip install -e ".[boosting,dev]"    # CPU machine
+pip install -e ".[gpu,dev]"         # NVIDIA GPU machine (adds cuML and PyTorch)
+python -m medley_waters doctor      # shows GPUs found and what to install
+python examples/quickstart.py
+python examples/mixed_data.py
+pytest tests
+```
+
+## Architecture
+
+```
+src/medley_waters/
+  core/
+    paradigms.py      Paradigm enum: regression, classification (+ clustering, rag reserved)
+    base.py           Estimator interface: fit / predict / predict_proba / save / load
+    registry.py       AlgorithmSpec + Registry, plugin entry points
+  algorithms/
+    regression.py     built-in regression algorithms (one AlgorithmSpec each)
+    classification.py built-in classification algorithms
+  data/
+    schema.py         any input -> DataFrame; column type inference
+    preprocess.py     type-aware pipeline (impute, encode, TF-IDF, dates)
+  devices.py          GPU detection, device policy (auto/gpu/cpu), install hints
+  ray_backend/
+    train.py          train() and compare(): every fit is a Ray Tune trial
+    distributed.py    large data: Ray Data + Ray Train XGBoost
+    metrics.py        per-paradigm metrics and default optimisation target
+    model.py          TrainedModel: estimator + params + metrics, save/load
+    serve.py          one Ray Serve deployment that serves any TrainedModel
+examples/quickstart.py
+tests/test_core.py
+```
+
+### 1. One estimator interface
+Every algorithm is wrapped as an `Estimator` (`fit`, `predict`, `predict_proba`,
+`save`, `load`). `SklearnStyleEstimator` covers scikit-learn, XGBoost, LightGBM,
+CatBoost and most tabular deep-learning libraries. Ray code only sees this
+interface, so adding an algorithm never touches training or serving.
+
+### 2. A registry of `AlgorithmSpec`s
+Each algorithm is a declarative spec: name, paradigm, family, description,
+default params, a Ray Tune search space, and optional dependencies. `describe()`
+returns plain JSON, which is exactly what a future no-code UI will render as a
+picker and a hyper-parameter form.
+
+Clustering and RAG slot in the same way. A package (internal or third-party)
+exposes `register(registry)` under the `medley_waters.algorithms` entry point
+and its algorithms appear in `mw.list_algorithms()`. New paradigms also add
+their metrics in `metrics.py` and, for RAG, a different serving payload.
+
+### 3. Training on Ray
+```
+driver ──ray.put(data)──▶ Ray Tune ──▶ N trials (Ray actors, cpu/gpu per trial)
+                                     └─ fit → score on holdout → checkpoint
+       ◀── best trial ── refit on train+val (Ray task) ──▶ TrainedModel
+```
+A single fit is just a 1-trial run, so "train", "tune" and "run on a cluster"
+share one code path. Pointing `ray.init(address=...)` at a cluster scales it out.
+
+### 4. Serving on Ray Serve
+`mw.serve(model_or_path, name=..., num_replicas=1 | "auto")`
+- `GET /<name>` returns algorithm, metrics, features, classes
+- `POST /<name>` with `{"instances": [[...]] | [{...}], "return_proba": true}`
+
+## Algorithms in v0.1
+
+| Family | Regression | Classification |
+|---|---|---|
+| Linear | ridge, elastic_net | logistic_regression |
+| Tree ensemble | random_forest | random_forest |
+| Gradient boosting | hist_gradient_boosting, xgboost, lightgbm, catboost* | same |
+| Kernel | svr | svc |
+| Neural | mlp (sklearn placeholder) | mlp (sklearn placeholder) |
+
+\* optional install (`.[boosting]`); shows `available: false` until installed.
+
+## Data and GPUs (v0.2)
+- **Any input:** NumPy, sparse, DataFrame, rows, records, a list of strings, a Ray
+  Dataset, or Parquet/CSV/JSON paths. Column types are inferred and can be overridden.
+- **Automatic preprocessing** per algorithm: imputation, scaling only where it helps,
+  one-hot or ordinal categories, TF-IDF for text, date parts. Saved inside the model,
+  so serving takes raw records.
+- **Any labels:** strings, ints or bools come back exactly as given.
+- **Large data:** Ray Datasets, file paths, or data over 2 GB go to Ray Train
+  (distributed XGBoost now, LightGBM next).
+- **GPU:** `device="auto"` (default) uses a GPU when Ray has one and the algorithm has a
+  GPU build (XGBoost, CatBoost, LightGBM-GPU, cuML for scikit-learn models). If a GPU fit
+  fails it retries on the CPU and records why. `MW_DEVICE=cpu` turns GPUs off everywhere.
+
+## Roadmap (proposed)
+- **Neural tabular (PyTorch):** FT-Transformer, TabM, and TabPFN v2 (foundation
+  model, strong on small data), trained with Ray Train `TorchTrainer` for multi-GPU.
+- **Distributed LightGBM** and hyperparameter search on the distributed tier.
+- **Transformer text embeddings** as an upgrade to TF-IDF for text columns.
+- **Smarter search:** Optuna or HyperOpt search plus ASHA early stopping.
+- **Clustering**, then **RAG**, as plugin packs on the same registry.
+- Model registry / experiment tracking (MLflow), then the no-code UI on top of
+  `list_algorithms()` + `train()` + `serve()`.

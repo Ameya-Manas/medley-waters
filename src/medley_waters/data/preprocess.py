@@ -1,0 +1,110 @@
+"""Automatic, type-aware preprocessing (SPEC D-3).
+
+The pipeline is fitted on training data only and saved inside the model, so
+serving accepts the same raw data the model was trained on (SPEC D-5).
+"""
+from __future__ import annotations
+
+import numpy as np
+import pandas as pd
+from sklearn.base import BaseEstimator, TransformerMixin
+from sklearn.compose import ColumnTransformer
+from sklearn.decomposition import TruncatedSVD
+from sklearn.feature_extraction.text import TfidfVectorizer
+from sklearn.impute import SimpleImputer
+from sklearn.pipeline import Pipeline, make_pipeline
+from sklearn.preprocessing import FunctionTransformer, OneHotEncoder, OrdinalEncoder, StandardScaler
+
+TEXT_MAX_FEATURES = 20_000
+TEXT_SVD_COMPONENTS = 128
+
+
+# Module-level functions so fitted pipelines pickle cleanly.
+def _as_float(X):
+    return pd.DataFrame(X).astype("float64")
+
+
+def _as_str(X):
+    df = pd.DataFrame(X)
+    return df.astype(object).where(df.notna(), "__missing__").astype(str)
+
+
+def _text_1d(X):
+    s = X.iloc[:, 0] if isinstance(X, pd.DataFrame) else pd.Series(np.asarray(X).ravel())
+    return s.fillna("").astype(str).to_numpy()
+
+
+def _datetime_parts(X):
+    df = pd.DataFrame(X)
+    out = {}
+    for c in df.columns:
+        d = pd.to_datetime(df[c], errors="coerce", format="mixed", utc=True).dt.tz_localize(None)
+        out[f"{c}__year"] = d.dt.year
+        out[f"{c}__month"] = d.dt.month
+        out[f"{c}__day"] = d.dt.day
+        out[f"{c}__dow"] = d.dt.dayofweek
+        out[f"{c}__hour"] = d.dt.hour
+        out[f"{c}__epoch"] = (d - pd.Timestamp("1970-01-01")).dt.total_seconds()
+    return pd.DataFrame(out).astype("float64")
+
+
+class SafeSVD(BaseEstimator, TransformerMixin):
+    """TruncatedSVD that shrinks n_components to what the data allows."""
+
+    def __init__(self, n_components: int = TEXT_SVD_COMPONENTS, random_state: int = 0):
+        self.n_components = n_components
+        self.random_state = random_state
+
+    def fit(self, X, y=None):
+        k = max(1, min(self.n_components, X.shape[1] - 1, X.shape[0] - 1))
+        self.svd_ = TruncatedSVD(n_components=k, random_state=self.random_state).fit(X)
+        return self
+
+    def transform(self, X):
+        return self.svd_.transform(X)
+
+
+def build_preprocessor(
+    schema: dict[str, str], *, needs_scaling: bool, accepts_sparse: bool
+) -> ColumnTransformer:
+    by_type: dict[str, list[str]] = {}
+    for col, t in schema.items():
+        by_type.setdefault(t, []).append(col)
+
+    parts = []
+    num = [SimpleImputer(strategy="median", add_indicator=True, keep_empty_features=True)]
+    if needs_scaling:
+        num.append(StandardScaler())
+    if by_type.get("numeric"):
+        parts.append(("numeric", make_pipeline(*num), by_type["numeric"]))
+    if by_type.get("boolean"):
+        parts.append(("boolean", make_pipeline(
+            FunctionTransformer(_as_float, feature_names_out="one-to-one"),
+            SimpleImputer(strategy="most_frequent", keep_empty_features=True)), by_type["boolean"]))
+    if by_type.get("datetime"):
+        dt = [FunctionTransformer(_datetime_parts),
+              SimpleImputer(strategy="median", keep_empty_features=True)]
+        if needs_scaling:
+            dt.append(StandardScaler())
+        parts.append(("datetime", make_pipeline(*dt), by_type["datetime"]))
+    if by_type.get("categorical"):
+        if needs_scaling:
+            enc = OneHotEncoder(handle_unknown="infrequent_if_exist", min_frequency=5,
+                                max_categories=100, sparse_output=accepts_sparse)
+        else:
+            enc = OrdinalEncoder(handle_unknown="use_encoded_value", unknown_value=-1,
+                                 encoded_missing_value=-1)
+        parts.append(("categorical", make_pipeline(
+            FunctionTransformer(_as_str, feature_names_out="one-to-one"), enc), by_type["categorical"]))
+    for col in by_type.get("text", []):
+        steps = [FunctionTransformer(_text_1d),
+                 TfidfVectorizer(max_features=TEXT_MAX_FEATURES, ngram_range=(1, 2),
+                                 sublinear_tf=True, strip_accents="unicode")]
+        if not accepts_sparse:
+            steps.append(SafeSVD())
+        parts.append((f"text_{col}", Pipeline([(f"s{i}", s) for i, s in enumerate(steps)]), [col]))
+
+    return ColumnTransformer(
+        parts, remainder="drop", sparse_threshold=0.3 if accepts_sparse else 0.0,
+        verbose_feature_names_out=False,
+    )

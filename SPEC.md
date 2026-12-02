@@ -1,0 +1,141 @@
+# Medley-Waters Specification
+
+Status: v0.2 draft · Scope: Regression and Classification (Clustering and RAG must
+follow the same contracts when they arrive).
+
+Each rule is numbered so tests and pull requests can cite it ("implements D-3").
+**MUST** is a hard rule, checked by tests. **SHOULD** is the default behaviour,
+which a user can override.
+
+---
+
+## 1. Public API (A)
+
+- **A-1** The package exposes `list_algorithms`, `get_algorithm`, `train`,
+  `compare`, `serve`, `load`, `shutdown`, `hardware`. Nothing else is needed for the
+  common path.
+- **A-2** `train(paradigm, algorithm, X, y=None, **options) -> TrainedModel`.
+  `y` may be omitted when `X` is a table and `target="col"` is given.
+- **A-3** Every option has a default. A call with only paradigm, algorithm and
+  data MUST work.
+- **A-4** Everything returned for display (`list_algorithms`, `TrainedModel.info`,
+  `hardware()`) MUST be JSON-serialisable, so a no-code UI can render it as is.
+
+## 2. Data (D): any size, any type
+
+- **D-1 Accepted inputs.** `X` MAY be a NumPy array, a SciPy sparse matrix, a pandas
+  DataFrame, a list of rows, a list of dicts, a list of strings (one text column),
+  a `ray.data.Dataset`, or a path or glob to Parquet/CSV/JSON files.
+- **D-2 Column typing.** When `X` is tabular, each column is inferred as
+  `numeric`, `boolean`, `categorical`, `text` or `datetime`:
+  - numeric and boolean dtypes stay as they are;
+  - datetime dtypes, or strings that parse as dates in ≥95% of a sample, are `datetime`;
+  - string or object columns are `text` when their average length is ≥ 4 words or they are
+    mostly unique (≥ 50% unique and ≥ 20 distinct values) and contain whitespace;
+    otherwise they are `categorical`.
+  The user MAY override this with `column_types={"col": "text", ...}`. The inferred
+  schema is stored on the model and shown in `info()`.
+- **D-3 Automatic preprocessing.** Every algorithm receives a preprocessing pipeline
+  that is fitted on training data only and saved with the model:
+  | Type | Transform |
+  |---|---|
+  | numeric | median imputation (+ missing indicator); standard scaling if the algorithm declares `needs_scaling` |
+  | boolean | cast to 0/1 |
+  | categorical | most-frequent imputation; one-hot (rare levels grouped) for `needs_scaling` algorithms, ordinal codes otherwise |
+  | text | TF-IDF (word 1–2-grams, capped vocabulary); reduced to dense SVD components when the algorithm does not accept sparse input |
+  | datetime | year, month, day, day-of-week, hour, plus epoch seconds |
+- **D-4 Labels.** Classification labels MAY be any hashable type (strings, ints,
+  bools). They are encoded internally and decoded on output, so `predict` returns the
+  original labels.
+- **D-5 Serving input.** Serving MUST accept the same raw format the model was
+  trained on (records with the original column names, or rows in the original column
+  order). Preprocessing runs inside the deployment. Clients never preprocess.
+- **D-6 Scale tiers.** The training path is picked from the data size:
+  | Tier | When | Path |
+  |---|---|---|
+  | in-memory | fits on the driver (default limit: 2 GB in memory, configurable) | data shared through the Ray object store; trials run in parallel with Ray Tune |
+  | distributed | a `ray.data.Dataset`, a file path, or larger than the limit | preprocessing fitted on a sample, applied with `map_batches`; data-parallel training with Ray Train (XGBoost now, LightGBM next) |
+  An algorithm declares `distributed=True` to support the distributed tier. Asking
+  for the distributed tier with an algorithm that does not support it MUST raise an
+  error that names the algorithms that do.
+
+## 3. Hardware (H): GPU when present, CPU otherwise
+
+- **H-1 Detection.** `hardware()` reports the GPUs visible to the driver and to the
+  Ray cluster (count, names, memory where known), plus which GPU backends are installed
+  (CUDA-enabled XGBoost, CatBoost, LightGBM, cuML, PyTorch).
+- **H-2 Device policy.** `device="auto" | "gpu" | "cpu"` on `train` (default `auto`),
+  overridable globally with the env var `MW_DEVICE`.
+  - `auto`: use the GPU when the trial has one assigned and the algorithm has a GPU
+    implementation installed; otherwise use the CPU.
+  - `gpu`: like `auto`, but MUST raise an error when no GPU is available.
+  - `cpu`: never use a GPU.
+- **H-3 Ray resources.** Under `auto` or `gpu`, when the cluster has GPUs and the
+  algorithm supports them, each trial or worker requests `gpus_per_trial` (default 1,
+  fractions allowed). Otherwise it requests none, so CPU-only clusters work unchanged.
+- **H-4 Fallback.** If a GPU fit fails (driver, out of memory, or an unsupported build),
+  the fit MUST retry on the CPU and record `device_used="cpu"` together with the
+  reason. A run never fails only because of the GPU under `auto`.
+- **H-5 Declared per algorithm.** Each `AlgorithmSpec` declares how it uses a GPU:
+  extra params (e.g. XGBoost `device="cuda"`, CatBoost `task_type="GPU"`) and/or an
+  alternative GPU implementation (e.g. cuML for scikit-learn models). The device used
+  is recorded on the model.
+
+## 4. Installation (I)
+
+- **I-1** `pip install medley-waters` installs a CPU-complete core: Ray (Train, Tune,
+  Serve, Data), scikit-learn, pandas, NumPy, SciPy.
+- **I-2** Extras:
+  | Extra | Adds |
+  |---|---|
+  | `boosting` | xgboost, lightgbm, catboost (the Linux wheels of xgboost and catboost already contain CUDA support) |
+  | `gpu` | `boosting`, plus `cuml-cu12` (GPU scikit-learn equivalents) and `torch` |
+  | `neural` | `torch` (CPU or CUDA build, chosen by pip/index) |
+  | `all` | everything |
+- **I-3** `python -m medley_waters doctor` prints the detected hardware, the
+  installed backends, and the exact `pip install` command that would enable the
+  missing GPU backends for this machine.
+- **I-4** A missing optional dependency MUST never break `import medley_waters`.
+  The algorithm shows `available: false`, and training it raises an error that
+  contains the install command.
+
+## 5. Registry and plugins (R)
+
+- **R-1** An algorithm is one `AlgorithmSpec`: `name`, `paradigm`, `family`,
+  `description`, `builder`, `default_params`, `search_space`, `requires`, `tags`,
+  plus the capability flags `needs_scaling`, `accepts_sparse`, `distributed`,
+  `gpu`.
+- **R-2** `(paradigm, name)` is unique.
+- **R-3** External packs register through the entry-point group
+  `medley_waters.algorithms`, whose hook receives the registry. Clustering and RAG
+  ship this way.
+- **R-4** A new paradigm adds its metrics, its default metric, and (if needed) its
+  serving payload. No other module changes.
+
+## 6. Training (T)
+
+- **T-1** Every in-memory fit is a Ray Tune trial. A plain fit is one trial.
+- **T-2** Without `validation_data`, a holdout split is made (stratified for
+  classification). Metrics are always computed on data the trial did not train on.
+- **T-3** `tune_options` turns on hyperparameter search. Fixed `params` always win
+  over the search space.
+- **T-4** `refit=True` (default) refits the best configuration on all data as a Ray
+  task. On the distributed tier the model is trained once on the train split, and the
+  validation split drives early stopping and metrics.
+- **T-5** The model records: algorithm, params, metrics, all trial results, schema,
+  device used, library versions.
+
+## 7. Serving (S)
+
+- **S-1** One Ray Serve deployment serves any `TrainedModel`.
+- **S-2** `GET /<name>` returns `info()`. `POST /<name>` takes
+  `{"instances": [...], "return_proba": bool}`.
+- **S-3** A replica requests a GPU only when the model was trained for GPU
+  inference and the cluster has one. Otherwise it serves on the CPU.
+- **S-4** Bad input returns a JSON error with the reason, not a stack trace.
+
+## 8. Out of scope for v0.2
+
+Neural tabular models (FT-Transformer, TabM, TabPFN v2), text embeddings from
+transformer models (the planned upgrade to TF-IDF for D-3), Optuna search and ASHA,
+experiment tracking. Each will be added as a numbered rule before it is built.

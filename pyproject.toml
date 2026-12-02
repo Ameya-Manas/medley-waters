@@ -1,0 +1,40 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "medley-waters"
+version = "0.2.0"
+description = "ML Algo Junction: pick the algorithm that fits your application; train and serve it on Ray."
+requires-python = ">=3.10"
+dependencies = [
+  "ray[data,train,tune,serve]>=2.50",
+  "scikit-learn>=1.4",
+  "numpy",
+  "pandas",
+  "scipy",
+  "pyarrow",
+  "cloudpickle",
+]
+
+[project.optional-dependencies]
+# Linux wheels of xgboost and catboost already include CUDA, so "boosting" uses a
+# GPU whenever one is present. "gpu" adds the GPU-only libraries on top.
+boosting = ["xgboost>=2.1", "lightgbm>=4.0", "catboost>=1.2"]
+neural = ["torch>=2.3"]
+gpu = [
+  "medley-waters[boosting,neural]",
+  "cuml-cu12>=25.0; platform_system == 'Linux'",  # GPU scikit-learn equivalents (RAPIDS)
+]
+all = ["medley-waters[gpu]"]
+dev = ["pytest", "requests"]
+
+# Third-party algorithm packs register here, e.g. a clustering plugin:
+#   [project.entry-points."medley_waters.algorithms"]
+#   clustering = "my_pkg.mw_plugin:register"   # def register(registry): ...
+
+[project.scripts]
+medley-waters = "medley_waters.__main__:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
