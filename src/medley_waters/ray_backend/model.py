@@ -56,6 +56,7 @@ class TrainedModel:
         return _jsonable({
             "algorithm": self.key,
             "tier": self.tier,
+            "task": getattr(self.estimator, "task", None),
             "params": self.params,
             "metrics": self.metrics,
             "features": self.estimator.feature_names_,

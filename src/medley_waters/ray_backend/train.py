@@ -17,6 +17,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Optional
 
+import cloudpickle
 import numpy as np
 import pandas as pd
 import ray
@@ -58,8 +59,10 @@ def _trial(config: dict[str, Any], spec: AlgorithmSpec, build_opts: dict, data: 
 
 
 @ray.remote
-def _refit(spec: AlgorithmSpec, params: dict, build_opts: dict, X, y) -> Estimator:
-    return spec.build(params, **build_opts).fit(X, y)
+def _refit(spec: AlgorithmSpec, params: dict, build_opts: dict, X, y) -> bytes:
+    # Return bytes: numpy arrays handed back by ray.get are read-only (zero-copy),
+    # and some libraries (libsvm) need writable model buffers at predict time.
+    return cloudpickle.dumps(spec.build(params, **build_opts).fit(X, y))
 
 
 def _is_distributed_input(X) -> bool:
@@ -84,7 +87,7 @@ def train(
     X,
     y=None,
     *,
-    target: Optional[str] = None,
+    target: Optional[str | list[str]] = None,
     params: Optional[dict[str, Any]] = None,
     tune_options: Optional[TuneOptions] = None,
     device: str = "auto",
@@ -103,7 +106,8 @@ def train(
 
     X             array, sparse matrix, DataFrame, list of rows/dicts/strings,
                   ray.data.Dataset, or a Parquet/CSV/JSON path (SPEC D-1)
-    y / target    labels, or the name of the label column inside X
+    y / target    labels, or the label column name(s) inside X. Several columns, a 0/1
+                  matrix, or a list of label lists means multi-label (SPEC C-1)
     params        fixed hyperparameters (merged over the algorithm defaults)
     tune_options  set to run a hyperparameter search; omit for a single fit
     device        "auto" (GPU if present), "gpu" (require), "cpu" (SPEC H-2)
@@ -141,7 +145,8 @@ def train(
     if target is not None:
         if not isinstance(X, pd.DataFrame):
             raise TypeError("target= needs X to be a DataFrame (or a Ray Dataset / file path)")
-        X, y = X.drop(columns=[target]), X[target]
+        cols = [target] if isinstance(target, str) else list(target)
+        X, y = X.drop(columns=cols), (X[cols[0]] if len(cols) == 1 else X[cols])
     if y is None:
         raise ValueError(f"{paradigm.value} needs labels: pass y=... or target='column'")
 
@@ -198,11 +203,11 @@ def train(
     ]
     metrics = {k: best.metrics[k] for k in METRIC_MODES if k in best.metrics}
     if refit:
-        estimator = ray.get(
+        estimator = cloudpickle.loads(ray.get(
             _refit.options(num_gpus=gpus_per_trial, num_cpus=opts.cpus_per_trial).remote(
                 spec, best.config, build_opts, _concat(X_tr, X_val), _concat(y_tr, y_val)
             )
-        )
+        ))
     else:
         estimator = Estimator.load(best.checkpoint.to_directory())
 
@@ -235,6 +240,10 @@ def compare(
 
 
 def _can_stratify(y) -> bool:
+    from ..core.targets import is_multilabel
+
+    if is_multilabel(y):
+        return False
     counts = pd.Series(np.asarray(y).ravel()).value_counts()
     return len(counts) > 1 and counts.min() >= 2
 

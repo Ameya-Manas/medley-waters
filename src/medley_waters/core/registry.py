@@ -55,6 +55,7 @@ class AlgorithmSpec:
     needs_scaling: bool = False  # linear, kernel and neural models
     accepts_sparse: bool = False  # can take TF-IDF / one-hot sparse matrices directly
     distributed: bool = False  # supports the Ray Train distributed tier (SPEC D-6)
+    native_multilabel: bool = False  # else wrapped one-model-per-label (SPEC C-2)
     gpu: Optional[GpuSupport] = None
 
     @property
@@ -91,6 +92,8 @@ class AlgorithmSpec:
             "gpu": self.gpu is not None,
             "gpu_installed": bool(self.gpu and self.gpu.installed and self.available),
             "distributed": self.distributed,
+            "multilabel": ("native" if self.native_multilabel else "per-label")
+            if self.paradigm == Paradigm.CLASSIFICATION else None,
             "accepts_sparse": self.accepts_sparse,
         }
 
