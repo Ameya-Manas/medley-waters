@@ -175,6 +175,24 @@ def cmd_train(args) -> int:
     if not in_memory:
         common["target"] = targets[0]
 
+    if task == "regression" and in_memory:  # SPEC G-6
+        from medley_waters.core.targets import describe_profile, profile_regression_target
+        from medley_waters.ray_backend.auto import loss_candidates
+
+        profile = profile_regression_target(y)
+        _print(args, f"  target shape: {describe_profile(profile)}")
+        extra = loss_candidates(profile) if args.algorithm == "auto" and not args.candidates else []
+        if extra:
+            _print(args, f"    also trying {', '.join(extra)} (squared error is still tried)")
+        if extra and not args.metric:
+            _print(args, "    selecting on rmse, which every loss can win: it rewards predicting the "
+                         "mean, as r2 does")
+            if profile.get("zero_heavy"):
+                _print(args, "    tweedie_deviance is also reported; --metric tweedie_deviance to "
+                             "select on it")
+            if profile.get("heavy_tails"):
+                _print(args, "    --metric mae if the outliers are noise you do not need to predict")
+
     if args.algorithm == "auto":
         _print(args, f"Comparing algorithms for {task} ...")
         model, board = mw.auto_train(task, X, y, candidates=_split_list(args.candidates) or None,
@@ -204,7 +222,8 @@ def cmd_train(args) -> int:
         return 0
     from medley_waters.ray_backend.metrics import DEFAULT_METRIC, METRIC_MODES
 
-    primary = args.metric or DEFAULT_METRIC[mw.Paradigm.parse(task)]
+    primary = args.metric or (model.target_profile or {}).get("selection_metric") or \
+        DEFAULT_METRIC[mw.Paradigm.parse(task)]
     validation = info.get("validation") or {}
     scheme = (f"{validation['folds']}-fold cross-validation" + (", grouped" if validation.get("grouped") else "")
               if validation.get("scheme") == "cv" else "holdout split")
@@ -226,6 +245,8 @@ def cmd_train(args) -> int:
         e = info["ensemble"]
         weights = f", weights {e['weights']}" if e.get("weights") else ""
         _print(args, f"  ensemble: {e['method']} of {', '.join(e['members'])}{weights}")
+    if info.get("loss"):
+        _print(args, f"  loss: {info['loss']}  (selected on {primary})")
     if info.get("id_columns"):
         _print(args, f"  id columns (not used as features, kept in predictions): {info['id_columns']}")
     eng = info.get("engineered_features") or {}
@@ -378,6 +399,10 @@ def cmd_info(args) -> int:
         return 0
     print(f"{info['algorithm']}  ({info['task']}, {info['tier']}, trained on {info['device_used']})")
     print("metrics:  " + ", ".join(f"{k}={v:.4f}" for k, v in info["metrics"].items()))
+    if info.get("loss"):
+        prof = info.get("target_profile") or {}
+        print(f"loss:     {info['loss']}" + (f"  (selected on {prof['selection_metric']})"
+                                            if prof.get("selection_metric") else ""))
     if info.get("classes"):
         print(f"classes:  {info['classes']}")
     if info.get("threshold"):
@@ -446,7 +471,9 @@ def build_parser() -> argparse.ArgumentParser:
     t.add_argument("--candidates", help="comma-separated algorithms for --algorithm auto")
     t.add_argument("--tune", type=int, default=0, metavar="N",
                    help="hyperparameter search with N trials on the chosen algorithm")
-    t.add_argument("--metric", help="metric to optimise (default: rmse for regression, f1_macro for classification)")
+    t.add_argument("--metric", help="metric to optimise (default: rmse for regression, f1_macro for "
+                                    "classification). Regression also takes mae, r2 and "
+                                    "tweedie_deviance (targets >= 0)")
     t.add_argument("--label-sep", metavar="SEP",
                    help="target cells hold several labels separated by SEP (multi-label), e.g. '|'")
     t.add_argument("--drop", help="comma-separated columns to ignore (leaks, irrelevant columns)")

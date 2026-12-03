@@ -129,3 +129,68 @@ def infer_task(y: Any) -> str:
     if integer_valued and values.nunique() <= 20:
         return "classification"
     return "regression"
+
+
+# ---- regression target shape (SPEC G) -----------------------------------------
+ZERO_HEAVY_SHARE = 0.25  # G-1: at least this share of exact zeros (and no negatives)
+HEAVY_TAIL_SHARE = 0.35  # G-1: top 1% of rows hold at least this share of the spread
+MIN_ROWS_FOR_SHAPE = 100
+
+
+def tail_share(values: np.ndarray, top: float = 0.01) -> float:
+    """Share of the total squared deviation from the mean held by the top ``top`` rows.
+
+    About 0.09 for normal data, 0.2-0.25 for exponential or gamma, 0.4+ for heavy tails
+    (lognormal, Student t with 3 dof, a few gross outliers).
+    """
+    v = np.asarray(values, dtype="float64")
+    d = (v - v.mean()) ** 2
+    total = d.sum()
+    if len(v) == 0 or total <= 0:
+        return 0.0
+    k = max(1, int(np.ceil(top * len(v))))
+    return float(np.sort(d)[-k:].sum() / total)
+
+
+def profile_regression_target(y: Any) -> dict[str, Any]:
+    """Describe a regression target's shape and the extra losses it calls for (SPEC G-1).
+
+    zero_heavy   no negatives and >= 25% exact zeros (claims, clicks, sales) -> Tweedie
+    heavy_tails  the top 1% of rows hold >= 35% of the squared spread -> Huber. On a
+                 zero-heavy target this is measured on the non-zero rows only, so the
+                 zeros themselves never count as "outliers".
+    """
+    v = pd.to_numeric(pd.Series(np.asarray(y, dtype=object).ravel()), errors="coerce").dropna()
+    v = v.to_numpy(dtype="float64")
+    v = v[np.isfinite(v)]
+    n = len(v)
+    out: dict[str, Any] = {"rows": int(n), "zero_heavy": False, "heavy_tails": False}
+    if n == 0:
+        return out
+    zero_share = float(np.mean(v == 0))
+    positive = v[v != 0]
+    out.update({
+        "min": float(v.min()), "max": float(v.max()), "mean": float(v.mean()),
+        "median": float(np.median(v)), "zero_share": round(zero_share, 4),
+    })
+    if n < MIN_ROWS_FOR_SHAPE:
+        out["note"] = f"too few rows (< {MIN_ROWS_FOR_SHAPE}) to judge the shape"
+        return out
+    out["zero_heavy"] = bool(v.min() >= 0 and zero_share >= ZERO_HEAVY_SHARE and len(positive) >= 10)
+    tail_rows = positive if out["zero_heavy"] else v
+    share = tail_share(tail_rows) if len(tail_rows) >= MIN_ROWS_FOR_SHAPE else 0.0
+    out["tail_share"] = round(share, 4)
+    out["tail_share_of"] = "non-zero rows" if out["zero_heavy"] else "all rows"
+    out["heavy_tails"] = bool(share >= HEAVY_TAIL_SHARE)
+    return out
+
+
+def describe_profile(profile: dict[str, Any]) -> str:
+    """One line for people, e.g. for the CLI."""
+    parts = []
+    if profile.get("zero_heavy"):
+        parts.append(f"non-negative with {profile['zero_share']:.0%} zeros")
+    if profile.get("heavy_tails"):
+        parts.append(f"heavy tails (top 1% of {profile['tail_share_of']} hold "
+                     f"{profile['tail_share']:.0%} of the squared spread)")
+    return "; ".join(parts) or "no zero-inflation or heavy tails"

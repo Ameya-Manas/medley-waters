@@ -94,15 +94,14 @@ def _len(X) -> int:
     return X.shape[0] if hasattr(X, "shape") else len(X)
 
 
-def scores_from_oof(encoder: TargetEncoder, y, oof: np.ndarray) -> dict[str, float]:
+def scores_from_oof(encoder: TargetEncoder, y, oof: np.ndarray, extra=()) -> dict[str, float]:
     """The same metrics as ``evaluate`` (SPEC C-4), computed from stacked predictions."""
     Y = encoder.transform(y)
     task = encoder.task_
     if task == "regression":
-        pred = oof[:, 0]
-        return {"r2": float(skm.r2_score(Y, pred)),
-                "rmse": float(np.sqrt(skm.mean_squared_error(Y, pred))),
-                "mae": float(skm.mean_absolute_error(Y, pred))}
+        from .metrics import regression_scores
+
+        return regression_scores(Y, oof[:, 0], extra)
     if task == "multilabel":
         P = (oof >= 0.5).astype(int)
         out = {"accuracy": float(skm.accuracy_score(Y, P)),

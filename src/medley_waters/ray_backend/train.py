@@ -27,7 +27,7 @@ from sklearn.model_selection import train_test_split
 
 from ..core import REGISTRY, AlgorithmSpec, Estimator, Paradigm
 from ..devices import cluster_gpus, device_policy
-from .metrics import DEFAULT_METRIC, METRIC_MODES, evaluate
+from .metrics import DEFAULT_METRIC, METRIC_MODES, evaluate, extra_metrics
 from .model import TrainedModel
 from .validation import (fold_predictions, groups_from, make_splits, oof_columns, resolve_cv,
                          summarize_folds, take)
@@ -57,7 +57,7 @@ def _trial(config: dict[str, Any], spec: AlgorithmSpec, build_opts: dict, data: 
         return _cv_trial(config, spec, build_opts, data)
     est = spec.build(config, **build_opts)
     est.fit(data["X_train"], data["y_train"])
-    scores = evaluate(spec.paradigm, est, data["X_val"], data["y_val"])
+    scores = evaluate(spec.paradigm, est, data["X_val"], data["y_val"], data.get("extra", ()))
     with tempfile.TemporaryDirectory() as tmp:
         est.save(tmp)
         tune.report({**scores, "gpu": float(est.device_used_ == "gpu")},
@@ -74,7 +74,7 @@ def _cv_trial(config: dict[str, Any], spec: AlgorithmSpec, build_opts: dict, dat
         est = spec.build(config, **build_opts)
         est.fit(take(X, tr), take(y, tr))
         X_va, y_va = take(X, va), take(y, va)
-        fold_scores.append(evaluate(spec.paradigm, est, X_va, y_va))
+        fold_scores.append(evaluate(spec.paradigm, est, X_va, y_va, data.get("extra", ())))
         oof[va] = fold_predictions(est, X_va, encoder)
     scores = summarize_folds(fold_scores)
     with tempfile.TemporaryDirectory() as tmp:
@@ -125,6 +125,7 @@ def train(
     target: Optional[str | list[str]] = None,
     params: Optional[dict[str, Any]] = None,
     tune_options: Optional[TuneOptions] = None,
+    metric: Optional[str] = None,
     device: str = "auto",
     column_types: Optional[dict[str, str]] = None,
     id_columns: Optional[list[str]] = None,
@@ -151,6 +152,8 @@ def train(
                   matrix, or a list of label lists means multi-label (SPEC C-1)
     params        fixed hyperparameters (merged over the algorithm defaults)
     tune_options  set to run a hyperparameter search; omit for a single fit
+    metric        metric that picks the best trial (tune_options.metric wins). Default:
+                  rmse / f1_macro
     device        "auto" (GPU if present), "gpu" (require), "cpu" (SPEC H-2)
     column_types  override inferred column types, e.g. {"review": "text"}
     id_columns    row-id columns to leave out of the features; None = detect (SPEC D-8)
@@ -209,6 +212,15 @@ def train(
         [str(y.name)] if isinstance(y, pd.Series) and y.name is not None else
         [str(c) for c in y.columns] if isinstance(y, pd.DataFrame) else None)
 
+    profile = None
+    if paradigm == Paradigm.REGRESSION:  # SPEC G-1
+        from ..core.targets import profile_regression_target
+
+        profile = profile_regression_target(y)
+        check_loss_fits(spec, profile)
+    metric = (tune_options.metric if tune_options else None) or metric or DEFAULT_METRIC[paradigm]
+    check_metric(paradigm, metric, profile)
+
     from ..data import detect_id_columns
 
     group_values = groups_from(X, groups)
@@ -224,8 +236,7 @@ def train(
         from .threshold import resolve_metric
 
         threshold_metric = resolve_metric(TargetEncoder().fit(y, paradigm.value).task_, tune_threshold,
-                                          (tune_options.metric if tune_options else None)
-                                          or DEFAULT_METRIC[paradigm])
+                                          metric)
 
     n_folds = 0 if validation_data is not None else resolve_cv(cv, _rows(X))
     if n_folds:
@@ -249,8 +260,8 @@ def train(
         validation = {"scheme": "validation_data" if validation_data is not None else "holdout",
                       "size": None if validation_data is not None else validation_size}
 
+    data["extra"] = extra_metrics(paradigm, profile, metric)  # SPEC G-4
     opts = tune_options or TuneOptions(num_samples=1)
-    metric = opts.metric or DEFAULT_METRIC[paradigm]
     mode = METRIC_MODES[metric]
     gpus_per_trial = opts.gpus_per_trial if opts.gpus_per_trial is not None else (1 if use_gpu else 0)
     build_opts = {"device": policy if gpus_per_trial else "cpu", "column_types": column_types,
@@ -310,6 +321,7 @@ def train(
         checkpoint_path=best.checkpoint.path if best.checkpoint else None, tier="in-memory",
         target=target_names, id_columns=ids if isinstance(X, pd.DataFrame) else [],
         validation=validation, oof=oof,
+        target_profile=None if profile is None else {**profile, "selection_metric": metric},
     )
     if threshold_metric is not None:
         from .threshold import tune_model
@@ -318,6 +330,22 @@ def train(
     if explain and refit:
         add_importance(model, X, None)
     return model
+
+
+def check_metric(paradigm: Paradigm, metric: str, profile: Optional[dict] = None) -> None:
+    """Refuse an unknown metric, or one that cannot apply, before any training."""
+    if metric not in METRIC_MODES:
+        raise ValueError(f"Unknown metric {metric!r}; options: {sorted(METRIC_MODES)}")
+    if metric == "tweedie_deviance" and (paradigm != Paradigm.REGRESSION or (
+            profile and profile.get("min", 0) < 0)):
+        raise ValueError("tweedie_deviance needs a regression target with no negative values")
+
+
+def check_loss_fits(spec: AlgorithmSpec, profile: Optional[dict]) -> None:
+    """SPEC G-2: a Tweedie loss needs a target with no negative values."""
+    if spec.loss == "tweedie" and profile and profile.get("min", 0) < 0:
+        raise ValueError(f"{spec.name} uses a Tweedie loss, which needs a target with no "
+                         f"negative values (the smallest is {profile['min']:g})")
 
 
 def add_importance(model: TrainedModel, X, target=None) -> TrainedModel:

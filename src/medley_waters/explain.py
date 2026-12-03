@@ -243,8 +243,8 @@ def _link(f: np.ndarray, P: np.ndarray, task: str) -> Optional[str]:
     """How explainer output f relates to the model output P: identity, logit or softmax."""
     if _close(f, P):
         return "identity"
-    if task == "regression":
-        return None
+    if task == "regression":  # a log-link loss (Tweedie, SPEC G-2) explains log(prediction)
+        return "log" if _close(np.exp(np.clip(f, -700, 700)), P) else None
     if P.shape[1] == 2 and _close(_sigmoid(f[:, -1]), P[:, 1]):
         return "logit"
     if f.shape[1] == P.shape[1] and _close(_softmax(f), P):
@@ -252,10 +252,22 @@ def _link(f: np.ndarray, P: np.ndarray, task: str) -> Optional[str]:
     return None
 
 
-def to_probability(v: np.ndarray, base: np.ndarray, link: str) -> tuple[np.ndarray, np.ndarray]:
-    """Move log-odds contributions to probability units, keeping exact additivity."""
+def to_probability(v: np.ndarray, base: np.ndarray, link: str,
+                   output: Optional[np.ndarray] = None) -> tuple[np.ndarray, np.ndarray]:
+    """Move log-odds (or log) contributions to probability (or target) units, keeping
+    exact additivity. ``output``: the model's own predictions, used by the log link so
+    rows add up to them exactly (XGBoost predicts in float32)."""
     if link == "identity":
         return v, base
+    if link == "log":  # same secant scaling as logit, into target units
+        vm, m0 = v[:, :, 0], float(base[0])
+        dm = vm.sum(axis=1)
+        p, p0 = np.exp(m0 + dm), np.exp(m0)
+        if output is not None:
+            p = np.asarray(output, dtype=float).ravel()
+        safe = np.where(np.abs(dm) > 1e-9, dm, 1.0)
+        ratio = np.where(np.abs(dm) > 1e-9, (p - p0) / safe, p)
+        return (vm * ratio[:, None])[:, :, None], np.array([p0])
     if link == "logit":
         vm, m0 = v[:, :, -1], float(base[-1])
         dm = vm.sum(axis=1)
@@ -359,7 +371,8 @@ def _explain_exact(target: _Target, Xt, Bt, M, G: int):
         for i in range(0, n, step):
             chunk = Xt[i:i + step]
             v, base = _raw(kind, explainer, target.frame(_dense(chunk) if tree_dense else chunk))
-            v, out_base = to_probability(_grouped(v, M), base, link)
+            out = target.output(chunk) if link == "log" else None
+            v, out_base = to_probability(_grouped(v, M), base, link, out)
             parts.append(v)
         return np.concatenate(parts), out_base, kind
     except Exception:

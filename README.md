@@ -44,6 +44,14 @@ label for multi-label, and class weights for multi-class. It optimises `--metric
 out-of-fold rows, and `mw predict` and `mw serve` apply it. It needs cross-validation,
 so it does nothing with `--cv 0`.
 
+Regression targets are profiled before training. When the target is non-negative with
+many zeros (clicks, claims, sales), the comparison also tries Tweedie-loss LightGBM and
+XGBoost; when a few extreme rows dominate the spread, it also tries Huber-loss versions.
+Squared error is always tried too, and every loss competes on the same folds and metric
+(`rmse` unless you pass `--metric`), so an ordinary dataset trains exactly as before.
+`mw train` prints the detected shape and the chosen loss; zero-heavy targets also report
+`tweedie_deviance` (`--metric tweedie_deviance` selects on it).
+
 ## Python
 
 ```python
@@ -135,6 +143,7 @@ share one code path. Pointing `ray.init(address=...)` at a cluster scales it out
 | Linear | ridge, elastic_net | logistic_regression |
 | Tree ensemble | random_forest | random_forest |
 | Gradient boosting | hist_gradient_boosting, xgboost, lightgbm, catboost* | same |
+| Other losses | lightgbm_tweedie, xgboost_tweedie, lightgbm_huber, xgboost_huber* | |
 | Kernel | svr | svc |
 | Neural | mlp (sklearn placeholder) | mlp (sklearn placeholder) |
 
