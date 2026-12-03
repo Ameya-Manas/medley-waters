@@ -48,11 +48,32 @@ class TrainedModel:
     background: Any = field(default=None, repr=False)
     # Tuned decision rule (SPEC K): cutoff / per-label cutoffs / class weights
     decision: Optional[dict[str, Any]] = None
+    # Regression target shape, losses tried and the selection metric (SPEC G-5)
+    target_profile: Optional[dict[str, Any]] = None
     versions: dict[str, str] = field(default_factory=_versions)
 
     @property
     def key(self) -> str:
         return f"{self.paradigm.value}/{self.algorithm}"
+
+    @property
+    def loss(self) -> Optional[str]:
+        """Training loss of a regression model, e.g. "tweedie"; for an ensemble the
+        members' losses joined with "+" (SPEC G-5)."""
+        if self.paradigm != Paradigm.REGRESSION:
+            return None
+        from ..core import REGISTRY
+
+        names = getattr(self.estimator, "names", None) or [self.algorithm]
+        losses = []
+        for name in names:
+            try:
+                loss = REGISTRY.get(self.paradigm, name).loss or None
+            except KeyError:
+                loss = None
+            if loss and loss not in losses:
+                losses.append(loss)
+        return "+".join(losses) or None
 
     def predict(self, X) -> np.ndarray:
         if self.decision and self.decision.get("applied"):  # SPEC K-5
@@ -157,6 +178,8 @@ class TrainedModel:
             "validation": self.validation,
             "ensemble": getattr(self.estimator, "summary", None),
             "threshold": self.decision,
+            "loss": self.loss,
+            "target_profile": self.target_profile,
             "params": self.params,
             "metrics": self.metrics,
             "features": self.estimator.feature_names_,
@@ -217,7 +240,7 @@ class TrainedModel:
             validation=meta.get("validation"),
             oof=np.load(directory / "oof.npy") if (directory / "oof.npy").exists() else None,
             explanation=explanation, background=background, decision=meta.get("threshold"),
-            versions=meta.get("versions", {}),
+            target_profile=meta.get("target_profile"), versions=meta.get("versions", {}),
         )
 
 

@@ -1,6 +1,6 @@
 # Medley-Waters Specification
 
-Status: v0.8 draft · Scope: Regression and Classification (Clustering and RAG must
+Status: v0.9 draft · Scope: Regression and Classification (Clustering and RAG must
 follow the same contracts when they arrive).
 
 Each rule is numbered so tests and pull requests can cite it ("implements D-3").
@@ -258,7 +258,8 @@ training, prediction, ensembles and serving share it. `feature_engineering=False
   `--explain` uses a sample of the data being explained instead.
 - **X-6 Methods.** Tree models use exact TreeSHAP and linear models exact LinearSHAP.
   Their log-odds values are moved to probability units with a per-row scaling that keeps
-  X-2. Other models (SVM, MLP, native multi-label models) use permutation SHAP over the
+  X-2. Log-link regression losses (Tweedie, G-2) are moved from log units to target
+  units the same way. Other models (SVM, MLP, native multi-label models) use permutation SHAP over the
   input features against 25 reference rows: slower and sampled, but still exactly
   additive. Ensembles are explained as the weighted sum of their members' values;
   stacked ensembles pass the members' values through the linear meta-model.
@@ -295,6 +296,38 @@ training, prediction, ensembles and serving share it. `feature_engineering=False
   (stacking: its inner cross-validation predictions).
 - **K-7 Without cross-validation.** Holdout training and the distributed tier keep no
   out-of-fold predictions, so the default rule is used and `info()["threshold"]` says why.
+
+## 7e. Regression losses for awkward targets (G)
+
+- **G-1 Target shape.** Every in-memory regression fit profiles its target
+  (`core.targets.profile_regression_target`). *Zero-heavy*: no negative values and at
+  least 25% exact zeros (claims, clicks, sales). *Heavy tails*: the top 1% of rows hold
+  at least 35% of the total squared deviation from the mean (about 9% for normal data,
+  20-25% for exponential or gamma, 40%+ for lognormal, Student t(3) or a few gross
+  outliers). On a zero-heavy target heavy tails are measured on the non-zero rows only,
+  so the zeros never count as outliers. Fewer than 100 rows: neither flag is set.
+- **G-2 Loss variants.** The registry has `lightgbm_tweedie`, `xgboost_tweedie` (Tweedie
+  loss, log link, variance power 1.5, tuned in 1.1-1.9) and `lightgbm_huber`,
+  `xgboost_huber` (Huber / pseudo-Huber). Every regression algorithm records its `loss`
+  (`describe()["loss"]`). A Tweedie algorithm on a target with negative values MUST fail
+  with a clear error before training.
+- **G-3 Scale-free Huber.** Huber's switch point (`alpha` / `huber_slope`, default
+  `"auto"`) is set at fit time to the 90th percentile of |y - median(y)| (the median of
+  the non-zero deviations when that is 0), so it works in any target units.
+- **G-4 Selection is unchanged.** `auto_train` adds the Tweedie variants for a zero-heavy
+  target and the Huber variants for heavy tails, only when the user gave no candidate
+  list. Squared error is always still tried. Every candidate competes on the same folds
+  and the same selection metric (default `rmse`, which is minimised by the true mean
+  whatever the training loss), and may join the ensemble. A target with neither shape
+  MUST get exactly the old candidates and metrics. For a zero-heavy target the metrics
+  also include `tweedie_deviance` (power 1.5; predictions below 1% of the mean target
+  are raised to it), which `--metric tweedie_deviance` can select on; on a target with
+  negative values that metric MUST be refused before training.
+- **G-5 Recorded.** `info()["loss"]` (an ensemble joins its members' losses with "+")
+  and `info()["target_profile"]` (the shape, `selection_metric`, `extra_candidates`,
+  `losses_tried`) are saved with the model and shown by `mw info`.
+- **G-6 CLI.** `mw train` prints the detected shape, the extra losses it will try and the
+  selection metric before training, and the chosen loss after.
 
 ## 8. Serving (S)
 

@@ -57,6 +57,8 @@ class AlgorithmSpec:
     distributed: bool = False  # supports the Ray Train distributed tier (SPEC D-6)
     native_multilabel: bool = False  # else wrapped one-model-per-label (SPEC C-2)
     gpu: Optional[GpuSupport] = None
+    # Regression training loss (SPEC G-2): "squared_error", "tweedie", "huber", ...
+    loss: str = ""
 
     @property
     def key(self) -> str:
@@ -95,6 +97,7 @@ class AlgorithmSpec:
             "multilabel": ("native" if self.native_multilabel else "per-label")
             if self.paradigm == Paradigm.CLASSIFICATION else None,
             "accepts_sparse": self.accepts_sparse,
+            "loss": self.loss or None,
         }
 
 

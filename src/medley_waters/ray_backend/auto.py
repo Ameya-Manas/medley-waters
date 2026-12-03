@@ -14,16 +14,30 @@ import pandas as pd
 import ray
 
 from ..core import REGISTRY, Paradigm
-from .metrics import DEFAULT_METRIC, METRIC_MODES
+from .metrics import DEFAULT_METRIC, METRIC_MODES, extra_metrics
 from .model import TrainedModel
 from .ensemble import build_ensemble
-from .train import TuneOptions, _is_distributed_input, add_importance, train
+from .train import TuneOptions, _is_distributed_input, add_importance, check_metric, train
 from .validation import scores_from_oof
 
 SHORTLIST = {
     Paradigm.CLASSIFICATION: ["logistic_regression", "random_forest", "lightgbm", "xgboost"],
     Paradigm.REGRESSION: ["ridge", "random_forest", "lightgbm", "xgboost"],
 }
+# Extra regression candidates, added only when the target's shape calls for them (SPEC G-2)
+LOSS_CANDIDATES = {
+    "zero_heavy": ["lightgbm_tweedie", "xgboost_tweedie"],
+    "heavy_tails": ["lightgbm_huber", "xgboost_huber"],
+}
+
+
+def loss_candidates(profile: Optional[dict]) -> list[str]:
+    """The extra loss variants for a regression target profile; [] for ordinary targets."""
+    out: list[str] = []
+    for flag, names in LOSS_CANDIDATES.items():
+        if profile and profile.get(flag):
+            out += [n for n in names if n not in out]
+    return out
 
 
 def _better(a: float, b: float, metric: str) -> bool:
@@ -60,8 +74,7 @@ def auto_train(
     kept only if its out-of-fold score beats the best single model's.
     """
     paradigm = Paradigm.parse(paradigm)
-    metric = metric or DEFAULT_METRIC[paradigm]
-    if METRIC_MODES.get(metric) is None:
+    if metric is not None and METRIC_MODES.get(metric) is None:
         raise ValueError(f"Unknown metric {metric!r}; options: {sorted(METRIC_MODES)}")
     train_kwargs.pop("refit", None)
     explain = bool(train_kwargs.pop("explain", False))
@@ -77,7 +90,7 @@ def auto_train(
             raise ValueError("No installed algorithm supports the distributed tier; "
                              'pip install "medley-waters[boosting]"')
         model = train(paradigm, names[0], X, y, explain=explain, tune_threshold=tune_threshold,
-                      **train_kwargs)
+                      metric=metric, **train_kwargs)
         board = pd.DataFrame([{"algorithm": names[0], **model.metrics}])
         return model, board
 
@@ -85,6 +98,16 @@ def auto_train(
     if target is not None:
         cols = [target] if isinstance(target, str) else list(target)
         X, y = X.drop(columns=cols), (X[cols[0]] if len(cols) == 1 else X[cols])
+
+    # SPEC G: the target's shape decides the extra losses and the extra reported metric.
+    profile = None
+    if paradigm == Paradigm.REGRESSION:
+        from ..core.targets import profile_regression_target
+
+        profile = profile_regression_target(y)
+    metric = metric or DEFAULT_METRIC[paradigm]
+    check_metric(paradigm, metric, profile)
+    extra = extra_metrics(paradigm, profile, metric)
 
     threshold_metric = None
     if tune_threshold:  # validate before the (long) comparison
@@ -96,13 +119,17 @@ def auto_train(
 
     available = {s.name for s in REGISTRY.list(paradigm, available_only=True)}
     names = [n for n in (candidates or SHORTLIST[paradigm]) if candidates or n in available]
+    extra_losses: list[str] = []
+    if not candidates and paradigm == Paradigm.REGRESSION:
+        extra_losses = [n for n in loss_candidates(profile) if n in available]
+        names += extra_losses
 
     # 1. Compare with default hyperparameters on the same validation scheme.
     models: dict[str, TrainedModel] = {}
     rows = []
     for name in names:
         try:
-            m = train(paradigm, name, X, y, refit=False, **train_kwargs)
+            m = train(paradigm, name, X, y, refit=False, metric=metric, **train_kwargs)
             models[name] = m
             rows.append({"algorithm": name, **m.metrics, "device": m.estimator.device_used_})
         except Exception as exc:  # keep the leaderboard going
@@ -138,9 +165,9 @@ def auto_train(
 
         top = sorted(models, key=rank)[:ensemble_size]
         encoder = TargetEncoder().fit(y, paradigm.value)
-        single_oof = scores_from_oof(encoder, y, best_single.oof)[metric]
+        single_oof = scores_from_oof(encoder, y, best_single.oof, extra)[metric]
         result = build_ensemble(paradigm, [models[n] for n in top], _features(best_single, X), y,
-                                metric=metric, build_opts=build_opts)
+                                metric=metric, build_opts=build_opts, extra=extra)
         if result is None:
             rows.append({"algorithm": "ensemble (no gain: the best mix was a single model)"})
         else:
@@ -156,6 +183,13 @@ def auto_train(
         est = cloudpickle.loads(ray.get(_refit_one.remote(
             spec, best_single.params, build_opts, _features(best_single, X), y)))
         final = replace(best_single, estimator=est)
+
+    if profile is not None:  # SPEC G-5
+        tried = sorted({REGISTRY.get(paradigm, n).loss or "unknown" for n in models}
+                       | {REGISTRY.get(paradigm, n).loss or "unknown" for n in names
+                          if n in available})
+        final.target_profile = {**profile, "selection_metric": metric,
+                                "extra_candidates": extra_losses, "losses_tried": tried}
 
     if threshold_metric is not None:  # SPEC K, on the final model (single or ensemble)
         from .threshold import tune_model

@@ -59,7 +59,7 @@ def _combine(method: str, preds: list[np.ndarray], weights: np.ndarray, meta, ta
 
 
 def choose_combiner(encoder: TargetEncoder, y, oofs: list[np.ndarray], metric: str,
-                    random_state: int = 0) -> dict[str, Any]:
+                    random_state: int = 0, extra=()) -> dict[str, Any]:
     """Score average / weighted / stack on OOF predictions; return the best."""
     task = encoder.task_
     k = len(oofs)
@@ -68,7 +68,7 @@ def choose_combiner(encoder: TargetEncoder, y, oofs: list[np.ndarray], metric: s
     w = np.full(k, 1 / k)
     avg = _combine("average", oofs, w, None, task)
     candidates.append({"method": "average", "weights": w, "meta": None, "oof": avg,
-                       "scores": scores_from_oof(encoder, y, avg)})
+                       "scores": scores_from_oof(encoder, y, avg, extra)})
 
     # Greedy forward selection with replacement.
     counts = np.zeros(k)
@@ -78,7 +78,8 @@ def choose_combiner(encoder: TargetEncoder, y, oofs: list[np.ndarray], metric: s
         for i in range(k):
             trial = counts.copy()
             trial[i] += 1
-            s = scores_from_oof(encoder, y, _combine("weighted", oofs, trial / trial.sum(), None, task))[metric]
+            s = scores_from_oof(encoder, y, _combine("weighted", oofs, trial / trial.sum(), None, task),
+                                extra)[metric]
             if round_best is None or _better(s, round_best[0], metric):
                 round_best = (s, i)
         if best_score is not None and not _better(round_best[0], best_score, metric):
@@ -88,7 +89,7 @@ def choose_combiner(encoder: TargetEncoder, y, oofs: list[np.ndarray], metric: s
     w = counts / counts.sum()
     mix = _combine("weighted", oofs, w, None, task)
     candidates.append({"method": "weighted", "weights": w, "meta": None, "oof": mix,
-                       "scores": scores_from_oof(encoder, y, mix)})
+                       "scores": scores_from_oof(encoder, y, mix, extra)})
 
     if task != "multilabel":
         Z = _stack_features(oofs, task)
@@ -99,7 +100,7 @@ def choose_combiner(encoder: TargetEncoder, y, oofs: list[np.ndarray], metric: s
         inner = inner.reshape(-1, 1) if task == "regression" else inner
         meta.fit(Z, Y)
         candidates.append({"method": "stack", "weights": None, "meta": meta, "oof": inner,
-                           "scores": scores_from_oof(encoder, y, inner)})
+                           "scores": scores_from_oof(encoder, y, inner, extra)})
 
     best = candidates[0]
     for c in candidates[1:]:
@@ -173,7 +174,8 @@ def _refit_member(spec, params: dict, build_opts: dict, X, y) -> bytes:
 
 
 def build_ensemble(paradigm: Paradigm, candidates: list[TrainedModel], X, y, *, metric: str,
-                   build_opts: dict, random_state: int = 0) -> Optional[tuple[TrainedModel, dict]]:
+                   build_opts: dict, random_state: int = 0,
+                   extra=()) -> Optional[tuple[TrainedModel, dict]]:
     """Combine candidates that carry OOF predictions; refit members on all data in parallel.
 
     Returns (ensemble model, choice details), or None when fewer than two candidates
@@ -183,7 +185,7 @@ def build_ensemble(paradigm: Paradigm, candidates: list[TrainedModel], X, y, *, 
     if len(usable) < 2:
         return None
     encoder = TargetEncoder().fit(y, paradigm.value)
-    choice = choose_combiner(encoder, y, [m.oof for m in usable], metric, random_state)
+    choice = choose_combiner(encoder, y, [m.oof for m in usable], metric, random_state, extra)
 
     keep = list(range(len(usable)))
     if choice["method"] == "weighted":  # drop members the greedy search never picked

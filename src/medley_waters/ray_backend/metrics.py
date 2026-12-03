@@ -9,6 +9,7 @@ from ..core import Estimator, Paradigm
 # metric name -> mode ("max" or "min")
 METRIC_MODES = {
     "r2": "max", "rmse": "min", "mae": "min",
+    "tweedie_deviance": "min",  # SPEC G-4, non-negative targets only
     "accuracy": "max", "balanced_accuracy": "max", "f1_macro": "max",
     "log_loss": "min", "roc_auc": "max",
     # multi-label (SPEC C-4)
@@ -16,17 +17,54 @@ METRIC_MODES = {
 }
 DEFAULT_METRIC = {Paradigm.REGRESSION: "rmse", Paradigm.CLASSIFICATION: "f1_macro"}
 
+# Extra regression metrics, computed only when asked for (SPEC G-4)
+EXTRA_REGRESSION_METRICS = ("tweedie_deviance",)
+TWEEDIE_POWER = 1.5  # the metric's fixed power, so every model is scored on one scale
+TWEEDIE_FLOOR = 0.01  # predictions below 1% of the mean target are raised to it
 
-def evaluate(paradigm: Paradigm, est: Estimator, X, y) -> dict[str, float]:
+
+def tweedie_deviance(y, pred) -> float:
+    """Mean Tweedie deviance (power 1.5) of non-negative targets (SPEC G-4).
+
+    Like squared error, it is lowest when the prediction is the true mean; unlike it, it
+    scales errors by the size of the value, and it punishes predicting near 0 for a row
+    that turns out positive. Predictions below 1% of the mean target are raised to that
+    floor (a squared-error model can predict below 0).
+    """
+    y = np.asarray(y, dtype="float64").ravel()
+    if np.any(y < 0):
+        raise ValueError("tweedie_deviance needs a non-negative target")
+    floor = max(TWEEDIE_FLOOR * float(y.mean()), 1e-9)
+    pred = np.maximum(np.asarray(pred, dtype="float64").ravel(), floor)
+    return float(skm.mean_tweedie_deviance(y, pred, power=TWEEDIE_POWER))
+
+
+def regression_scores(y, pred, extra=()) -> dict[str, float]:
+    y = np.asarray(y, dtype="float64").ravel()
+    out = {
+        "r2": float(skm.r2_score(y, pred)),
+        "rmse": float(np.sqrt(skm.mean_squared_error(y, pred))),
+        "mae": float(skm.mean_absolute_error(y, pred)),
+    }
+    if "tweedie_deviance" in extra:
+        out["tweedie_deviance"] = tweedie_deviance(y, pred)
+    return out
+
+
+def extra_metrics(paradigm: Paradigm, profile=None, metric=None) -> tuple[str, ...]:
+    """Which extra metrics to report: the selection metric if it is one, plus Tweedie
+    deviance for zero-heavy targets. Empty for every other dataset (SPEC G-4)."""
+    if paradigm != Paradigm.REGRESSION:
+        return ()
+    wanted = {metric} | ({"tweedie_deviance"} if profile and profile.get("zero_heavy") else set())
+    return tuple(m for m in EXTRA_REGRESSION_METRICS if m in wanted)
+
+
+def evaluate(paradigm: Paradigm, est: Estimator, X, y, extra=()) -> dict[str, float]:
     if paradigm == Paradigm.REGRESSION or getattr(est, "task", None) != "multilabel":
         y = np.asarray(y).ravel()
     if paradigm == Paradigm.REGRESSION:
-        pred = est.predict(X)
-        return {
-            "r2": float(skm.r2_score(y, pred)),
-            "rmse": float(np.sqrt(skm.mean_squared_error(y, pred))),
-            "mae": float(skm.mean_absolute_error(y, pred)),
-        }
+        return regression_scores(y, est.predict(X), extra)
     if paradigm == Paradigm.CLASSIFICATION and getattr(est, "task", None) == "multilabel":
         return _multilabel(est, X, y)
     if paradigm == Paradigm.CLASSIFICATION:
