@@ -218,7 +218,7 @@ class FeatureBuilder:
                 if self.years_:
                     self.year_ref_ = ref
         if self.sums:
-            year_cols = set(self.years_.values()) | ({self.year_ref_} if self.year_ref_ else set())
+            year_cols = {c for c in candidates if is_year_column(c, df[c])}
             groups: dict[str, list[str]] = {}
             spelling: dict[str, str] = {}
             for col in candidates:

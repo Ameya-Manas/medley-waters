@@ -269,3 +269,9 @@ def test_require_shap_shows_the_real_import_error(monkeypatch):
         require_shap()
     msg = str(err.value)
     assert "DLL load failed" in msg and "-m pip install shap" in msg
+
+
+def test_f8_year_columns_never_summed():
+    df = pd.DataFrame({"MoSold": [1, 5, 12] * 10, "YrSold": [2006, 2007, 2008] * 10})
+    for years in (True, False):
+        assert FeatureBuilder(sums=True, years=years).fit(df).describe()["sum_features"] == {}
