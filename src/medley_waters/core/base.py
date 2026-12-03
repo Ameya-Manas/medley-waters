@@ -102,7 +102,8 @@ class SklearnStyleEstimator(Estimator):
         column_types: Optional[dict[str, str]] = None,
         preprocess: bool = True,
         id_columns: Optional[list[str]] = None,
-        feature_engineering: bool = True,
+        feature_engineering: Any = True,
+        target_transform: Optional[str] = None,
         **params: Any,
     ) -> None:
         super().__init__(**params)
@@ -117,6 +118,7 @@ class SklearnStyleEstimator(Estimator):
         self.preprocess = preprocess
         self.id_columns = list(id_columns or [])
         self.feature_engineering = feature_engineering
+        self.target_transform = target_transform  # "log": train on log1p(y) (SPEC Y)
         self.builder_ = None
         self.model_ = None
         self.prep_ = None
@@ -144,16 +146,20 @@ class SklearnStyleEstimator(Estimator):
             return X
         if fitting:
             self.feature_names_ = list(X.columns)
-            fe = getattr(self, "feature_engineering", True)
-            self.builder_ = FeatureBuilder(ids, split_columns=fe, id_features=fe).fit(X)
+            self.builder_ = FeatureBuilder.from_options(
+                ids, getattr(self, "feature_engineering", True)).fit(X)
         if getattr(self, "builder_", None) is not None:
             X = self.builder_.transform(X)
         if fitting:
             self.schema_ = infer_schema(X, self.column_types)
             if not self.preprocess:
                 return X
+            from ..data.features import feature_options
+
+            skew = feature_options(getattr(self, "feature_engineering", True))["skew"]
             self.prep_ = build_preprocessor(
-                self.schema_, needs_scaling=self.needs_scaling, accepts_sparse=self.accepts_sparse
+                self.schema_, needs_scaling=self.needs_scaling, accepts_sparse=self.accepts_sparse,
+                skew_fix=skew,
             )
             return self.prep_.fit_transform(X)
         return self.prep_.transform(X) if self.prep_ is not None else X
@@ -163,7 +169,14 @@ class SklearnStyleEstimator(Estimator):
 
         self.target_ = TargetEncoder().fit(y, self.paradigm)
         self.labels_ = self.target_.classes_
-        return self.target_.transform(y)
+        yt = self.target_.transform(y)
+        if self.log_target:
+            yt = forward_target(yt, "log")
+        return yt
+
+    @property
+    def log_target(self) -> bool:
+        return getattr(self, "target_transform", None) == "log" and self.paradigm == "regression"
 
     @property
     def task(self) -> Optional[str]:
@@ -229,6 +242,8 @@ class SklearnStyleEstimator(Estimator):
     def predict_encoded(self, X) -> np.ndarray:
         """Class codes, or a 0/1 indicator matrix for multi-label."""
         pred = np.asarray(self.model_.predict(self._transform(X)))
+        if self.log_target:  # back from log1p units to the target's own (SPEC Y-2)
+            pred = inverse_target(pred, "log")
         if self.task == "multilabel":
             return pred.reshape(len(pred), -1).astype(int)
         pred = pred.ravel()
@@ -255,6 +270,24 @@ class SklearnStyleEstimator(Estimator):
     @property
     def classes_(self):
         return self.labels_
+
+
+def forward_target(y, transform: Optional[str]):
+    """SPEC Y-1: the values a model trains on. "log" is log(1 + y), for y >= 0."""
+    y = np.asarray(y, dtype="float64")
+    if transform != "log":
+        return y
+    if np.nanmin(y) < 0:
+        raise ValueError("target_transform='log' needs a target with no negative values "
+                         f"(the smallest is {np.nanmin(y):g})")
+    return np.log1p(y)
+
+
+def inverse_target(pred, transform: Optional[str]):
+    pred = np.asarray(pred, dtype="float64")
+    if transform != "log":
+        return pred
+    return np.expm1(np.clip(pred, -50, 700))
 
 
 def _strict_gpu() -> bool:

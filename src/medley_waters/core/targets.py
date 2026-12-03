@@ -134,6 +134,7 @@ def infer_task(y: Any) -> str:
 # ---- regression target shape (SPEC G) -----------------------------------------
 ZERO_HEAVY_SHARE = 0.25  # G-1: at least this share of exact zeros (and no negatives)
 HEAVY_TAIL_SHARE = 0.35  # G-1: top 1% of rows hold at least this share of the spread
+RIGHT_SKEW = 1.0  # Y-4: skewness at or above this, all values >= 0, mostly non-zero
 MIN_ROWS_FOR_SHAPE = 100
 
 
@@ -164,7 +165,8 @@ def profile_regression_target(y: Any) -> dict[str, Any]:
     v = v.to_numpy(dtype="float64")
     v = v[np.isfinite(v)]
     n = len(v)
-    out: dict[str, Any] = {"rows": int(n), "zero_heavy": False, "heavy_tails": False}
+    out: dict[str, Any] = {"rows": int(n), "zero_heavy": False, "heavy_tails": False,
+                           "right_skewed": False}
     if n == 0:
         return out
     zero_share = float(np.mean(v == 0))
@@ -182,6 +184,13 @@ def profile_regression_target(y: Any) -> dict[str, Any]:
     out["tail_share"] = round(share, 4)
     out["tail_share_of"] = "non-zero rows" if out["zero_heavy"] else "all rows"
     out["heavy_tails"] = bool(share >= HEAVY_TAIL_SHARE)
+    # SPEC Y-4: positive and right-skewed (prices, incomes, sizes). Errors on such targets
+    # are usually judged relative to the value, so a log target and rmsle are suggested.
+    skew = float(pd.Series(v).skew())
+    out["skew"] = round(skew, 3)
+    if v.min() >= 0:
+        out["log_skew"] = round(float(pd.Series(np.log1p(v)).skew()), 3)
+    out["right_skewed"] = bool(v.min() >= 0 and not out["zero_heavy"] and skew >= RIGHT_SKEW)
     return out
 
 
@@ -193,4 +202,7 @@ def describe_profile(profile: dict[str, Any]) -> str:
     if profile.get("heavy_tails"):
         parts.append(f"heavy tails (top 1% of {profile['tail_share_of']} hold "
                      f"{profile['tail_share']:.0%} of the squared spread)")
+    if profile.get("right_skewed"):
+        parts.append(f"positive and right-skewed (skew {profile['skew']:.2f}, "
+                     f"{profile.get('log_skew', 0):.2f} after log)")
     return "; ".join(parts) or "no zero-inflation or heavy tails"

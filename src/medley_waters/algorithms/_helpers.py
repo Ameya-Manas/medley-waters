@@ -48,7 +48,11 @@ class ScaledLossEstimator(SklearnStyleEstimator):
 
     def fit(self, X, y=None):
         if y is not None and self.params.get(self.scale_param, "auto") == "auto":
-            self.params[self.scale_param] = huber_delta(y)
+            from ..core.base import forward_target
+
+            # in the units the model trains on (log units with a log target, SPEC Y)
+            self.params[self.scale_param] = huber_delta(
+                forward_target(y, "log" if self.log_target else None))
         return super().fit(X, y)
 
 

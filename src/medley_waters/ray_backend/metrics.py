@@ -10,6 +10,7 @@ from ..core import Estimator, Paradigm
 METRIC_MODES = {
     "r2": "max", "rmse": "min", "mae": "min",
     "tweedie_deviance": "min",  # SPEC G-4, non-negative targets only
+    "rmsle": "min",  # SPEC Y-3, RMSE of log(1 + y): relative errors; non-negative targets only
     "accuracy": "max", "balanced_accuracy": "max", "f1_macro": "max",
     "log_loss": "min", "roc_auc": "max",
     # multi-label (SPEC C-4)
@@ -18,7 +19,9 @@ METRIC_MODES = {
 DEFAULT_METRIC = {Paradigm.REGRESSION: "rmse", Paradigm.CLASSIFICATION: "f1_macro"}
 
 # Extra regression metrics, computed only when asked for (SPEC G-4)
-EXTRA_REGRESSION_METRICS = ("tweedie_deviance",)
+EXTRA_REGRESSION_METRICS = ("tweedie_deviance", "rmsle")
+# Metrics that need a target with no negative values
+NON_NEGATIVE_METRICS = ("tweedie_deviance", "rmsle")
 TWEEDIE_POWER = 1.5  # the metric's fixed power, so every model is scored on one scale
 TWEEDIE_FLOOR = 0.01  # predictions below 1% of the mean target are raised to it
 
@@ -39,6 +42,16 @@ def tweedie_deviance(y, pred) -> float:
     return float(skm.mean_tweedie_deviance(y, pred, power=TWEEDIE_POWER))
 
 
+def rmsle(y, pred) -> float:
+    """Root mean squared error of log(1 + y) (SPEC Y-3): an error of 10% costs the same on
+    a cheap row as on an expensive one. Predictions below 0 count as 0."""
+    y = np.asarray(y, dtype="float64").ravel()
+    if np.any(y < 0):
+        raise ValueError("rmsle needs a non-negative target")
+    pred = np.maximum(np.asarray(pred, dtype="float64").ravel(), 0)
+    return float(np.sqrt(np.mean((np.log1p(pred) - np.log1p(y)) ** 2)))
+
+
 def regression_scores(y, pred, extra=()) -> dict[str, float]:
     y = np.asarray(y, dtype="float64").ravel()
     out = {
@@ -48,15 +61,20 @@ def regression_scores(y, pred, extra=()) -> dict[str, float]:
     }
     if "tweedie_deviance" in extra:
         out["tweedie_deviance"] = tweedie_deviance(y, pred)
+    if "rmsle" in extra:
+        out["rmsle"] = rmsle(y, pred)
     return out
 
 
 def extra_metrics(paradigm: Paradigm, profile=None, metric=None) -> tuple[str, ...]:
-    """Which extra metrics to report: the selection metric if it is one, plus Tweedie
-    deviance for zero-heavy targets. Empty for every other dataset (SPEC G-4)."""
+    """Which extra metrics to report: the selection metric if it is one, Tweedie deviance
+    for zero-heavy targets and rmsle for positive right-skewed ones. Empty for every other
+    dataset (SPEC G-4, Y-4)."""
     if paradigm != Paradigm.REGRESSION:
         return ()
     wanted = {metric} | ({"tweedie_deviance"} if profile and profile.get("zero_heavy") else set())
+    if profile and profile.get("right_skewed"):
+        wanted.add("rmsle")
     return tuple(m for m in EXTRA_REGRESSION_METRICS if m in wanted)
 
 

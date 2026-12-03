@@ -154,9 +154,18 @@ def cmd_train(args) -> int:
         [] if args.id_columns == "none" else _split_list(args.id_columns))
     if args.group_col and in_memory and args.group_col not in X.columns:
         raise CLIError(f"--group-col {args.group_col!r} is not a column of the dataset")
+    fe: Any = not args.no_feature_engineering
+    if fe and (args.no_ordinal or args.ordinal_skip or args.no_skew_fix):
+        fe = {}
+        if args.no_ordinal:
+            fe["ordinal"] = False
+        if args.ordinal_skip:
+            fe["ordinal_skip"] = _split_list(args.ordinal_skip)
+        if args.no_skew_fix:
+            fe["skew"] = False
     common = dict(
         cv="auto" if args.cv is None else args.cv,
-        feature_engineering=not args.no_feature_engineering,
+        feature_engineering=fe, target_transform=args.target_transform,
         groups=X[args.group_col].to_numpy() if args.group_col and in_memory else None,
         device=args.device, column_types=_column_types(args) or None, id_columns=id_columns,
         validation_size=args.validation_size, validation_data=validation,
@@ -192,13 +201,20 @@ def cmd_train(args) -> int:
                              "select on it")
             if profile.get("heavy_tails"):
                 _print(args, "    --metric mae if the outliers are noise you do not need to predict")
+        if profile.get("right_skewed"):  # SPEC Y-4
+            if args.metric == "rmsle" or args.target_transform == "log":
+                _print(args, "    training on log(1 + target); predictions come back in target units")
+            else:
+                _print(args, "    rmsle is also reported. If errors are judged relative to the value "
+                             "(e.g. a score on log prices), use --metric rmsle: models then train on "
+                             "log(1 + target)")
 
     if args.algorithm == "auto":
         _print(args, f"Comparing algorithms for {task} ...")
         model, board = mw.auto_train(task, X, y, candidates=_split_list(args.candidates) or None,
                                      tune_samples=args.tune, metric=args.metric,
                                      ensemble=not args.no_ensemble, ensemble_size=args.ensemble_size,
-                                     **common)
+                                     feature_check=not args.no_feature_check, **common)
     else:
         tune = mw.TuneOptions(num_samples=args.tune, metric=args.metric) if args.tune > 1 else None
         _print(args, f"Training {task}/{args.algorithm} ...")
@@ -254,6 +270,26 @@ def cmd_train(args) -> int:
         _print(args, f"  split {col!r} on {rule['delimiter']!r} into {rule['parts']} parts")
     for col, feats in (eng.get("id_group_features") or {}).items():
         _print(args, f"  from {col!r}: {', '.join(feats)}")
+    if eng.get("ordinal_columns"):
+        cols = eng["ordinal_columns"]
+        _print(args, f"  ordered scales ({len(cols)} columns, kept as categories too): "
+                     + ", ".join(f"{c} ({r['scale']})" for c, r in cols.items()))
+    if eng.get("year_features"):
+        yf = eng["year_features"]
+        _print(args, f"  years before {yf['reference']}: {', '.join(yf['features'])}")
+    for feat, cols in (eng.get("sum_features") or {}).items():
+        _print(args, f"  {feat} = {' + '.join(cols)}")
+    fc = info.get("feature_check")
+    if fc:
+        refs = " and ".join(fc["reference_models"])
+        for g, r in fc["groups"].items():
+            gain = r["relative_gain"]
+            _print(args, f"  feature check, {g}: {'on' if r['on'] else 'off'} "
+                         f"(turning it {'on' if r['tried'] else 'off'} made {fc['metric']} "
+                         f"{abs(gain):.2%} {'better' if gain > 0 else 'worse'} on average, {refs})")
+    if info.get("target_transform"):
+        _print(args, f"  target: trained on log(1 + {', '.join(info.get('target') or ['y'])}), "
+                     "predictions in target units")
     for k, v in model.metrics.items():
         if k.endswith("_std"):
             continue
@@ -472,8 +508,12 @@ def build_parser() -> argparse.ArgumentParser:
     t.add_argument("--tune", type=int, default=0, metavar="N",
                    help="hyperparameter search with N trials on the chosen algorithm")
     t.add_argument("--metric", help="metric to optimise (default: rmse for regression, f1_macro for "
-                                    "classification). Regression also takes mae, r2 and "
-                                    "tweedie_deviance (targets >= 0)")
+                                    "classification). Regression also takes mae, r2, rmsle "
+                                    "(RMSE of log(1 + y), i.e. relative errors; trains on the log "
+                                    "target) and tweedie_deviance (targets >= 0)")
+    t.add_argument("--target-transform", choices=("auto", "log", "none"), default="auto",
+                   help="regression: 'log' trains on log(1 + target) and predicts back in target "
+                        "units; 'auto' (default) does so when --metric is rmsle")
     t.add_argument("--label-sep", metavar="SEP",
                    help="target cells hold several labels separated by SEP (multi-label), e.g. '|'")
     t.add_argument("--drop", help="comma-separated columns to ignore (leaks, irrelevant columns)")
@@ -495,6 +535,16 @@ def build_parser() -> argparse.ArgumentParser:
                         "or customer column)")
     t.add_argument("--no-feature-engineering", action="store_true",
                    help="don't split combined columns (e.g. 'B/0/P') or derive id-group features")
+    t.add_argument("--no-ordinal", action="store_true",
+                   help="don't add ordered versions of rating-scale columns (Po/Fa/TA/Gd/Ex, "
+                        "Low/Medium/High, ...)")
+    t.add_argument("--ordinal-skip", metavar="COLS",
+                   help="comma-separated columns that are not ordered even if they look like a scale")
+    t.add_argument("--no-skew-fix", action="store_true",
+                   help="don't log-transform skewed numeric columns for linear/kernel/neural models")
+    t.add_argument("--no-feature-check", action="store_true",
+                   help="with --algorithm auto: skip the cross-validated check that keeps optional "
+                        "feature groups (ordered scales, years, name-based sums) only if they help")
     t.add_argument("--no-ensemble", action="store_true",
                    help="don't try ensembling the top models (with --algorithm auto)")
     t.add_argument("--ensemble-size", type=int, default=3, metavar="K",

@@ -1,6 +1,6 @@
 # Medley-Waters Specification
 
-Status: v0.9 draft · Scope: Regression and Classification (Clustering and RAG must
+Status: v0.10 draft · Scope: Regression and Classification (Clustering and RAG must
 follow the same contracts when they arrive).
 
 Each rule is numbered so tests and pull requests can cite it ("implements D-3").
@@ -52,6 +52,11 @@ from Python.
   | categorical | most-frequent imputation; one-hot (rare levels grouped) for `needs_scaling` algorithms, ordinal codes otherwise |
   | text | TF-IDF (word 1–2-grams, capped vocabulary); reduced to dense SVD components when the algorithm does not accept sparse input |
   | datetime | year, month, day, day-of-week, hour, plus epoch seconds |
+- **D-3a Skewed numbers.** For algorithms that declare `needs_scaling` (linear, kernel,
+  neural), a numeric column with no negative values, more than 10 distinct values and
+  skewness above 0.75 in the training data is replaced by log(1 + x) before imputation and
+  scaling (values below 0 at prediction time count as 0). Tree models are unaffected: a
+  monotone transform does not change their splits. `--no-skew-fix` turns it off.
 - **D-4 Labels.** Classification labels MAY be any hashable type (strings, ints,
   bools). They are encoded internally and decoded on output, so `predict` returns the
   original labels. Multi-label targets follow section C. When training data comes from a
@@ -99,6 +104,41 @@ training, prediction, ensembles and serving share it. `feature_engineering=False
 - **F-4 Visibility.** What was split and derived is recorded in
   `info()["engineered_features"]` and printed by `mw train`.
 - **F-5 Distributed tier.** Splitting applies. Id-group features do not, for now.
+- **F-6 Ordered scales.** A text column is *ordered* only when every one of its values
+  (ignoring case, spaces, `_` and `-`) belongs to one known rating scale and it has at least
+  3 distinct values. Known scales, lowest first: quality codes `Po Fa TA Gd Ex`; ratings
+  `very poor, poor, fair, average/typical, good, very good, excellent`; levels `very low,
+  low, medium, high, very high`; frequencies `never ... always`; agreement `strongly
+  disagree ... strongly agree`; sizes `XXS ... XXXL`; tiers `bronze ... diamond`. An ordered
+  column gets `<col>__ord` (rank 1, 2, ...) **alongside** the original category, which
+  stays. A column with any value outside the scale is never ordered. Missing values stay
+  missing (imputed, with a missing indicator, D-3), so "no pool" is still told apart.
+  `ordinal_skip=[...]` (`--ordinal-skip`) leaves named columns alone; `--no-ordinal` turns
+  the group off.
+- **F-7 Years.** A numeric column named with `year`/`yr` whose values are ≥ 95% whole
+  numbers in 1800-2100 is a year column. With two or more, the one with the highest median
+  is the reference (e.g. the sale year), and every other year column that is at or before
+  it in ≥ 95% of rows gets `<col>__years_to_<ref>` = ref − col (e.g. the age of a house
+  when sold). A single year column gets nothing: "years since a fixed date" is only a
+  shifted copy of the year, which no model needs.
+- **F-8 Name-based sums.** Numeric, non-negative columns whose names end in the same word
+  (`...SF`, `...Area`, `...Bath`, `..._amount`; trailing digits ignored) are summed into
+  `sum_<word>` when 2 to 20 columns share it. Columns named as totals (`total`, `tot`,
+  `sum`, `all`, `overall`) are left out so nothing is counted twice; year columns too. Off
+  by default: a candidate for F-10.
+- **F-9 Groups and options.** `feature_engineering` is `True` (defaults), `False` (all of
+  section F and D-3a off) or a dict of overrides with the keys `split`, `id_groups`,
+  `ordinal`, `years`, `sums`, `skew` (booleans) and `ordinal_skip` (columns). Defaults: all on
+  except `sums`. A group given explicitly in the dict is never changed by F-10.
+- **F-10 Feature check.** `auto_train` (`--algorithm auto`) first finds which of the groups
+  `ordinal`, `years` and `sums` produce features on the data. Each one is switched away from
+  its default, one at a time, and scored on the same validation folds with a tree reference
+  model (`lightgbm`, else `xgboost`, `hist_gradient_boosting`, `random_forest`) and a linear
+  one (`ridge` / `logistic_regression`) at default settings. The switch is kept when the
+  average relative change of the two scores is an improvement. Every later fit (comparison,
+  tuning, ensemble, refit) uses the result, recorded in `info()["feature_check"]` and
+  printed by `mw train`. Data where no group applies costs nothing extra.
+  `feature_check=False` (`--no-feature-check`) uses the defaults.
 
 ## 3. Hardware (H): GPU when present, CPU otherwise
 
@@ -225,6 +265,11 @@ training, prediction, ensembles and serving share it. `feature_engineering=False
 - **E-4 Final ensemble.** Members are refit on all rows in parallel Ray tasks. The
   ensemble is a regular model: it saves, loads, predicts, serves and reports
   `info()["ensemble"]` (method, members, weights).
+- **E-6 A linear member.** The best linear model of the comparison (`ridge`,
+  `logistic_regression`, ...) always joins the ensemble candidates, even when it is not in
+  the top `ensemble_size`, because its errors differ most from the trees'. With `--tune N`
+  it is tuned too (min(N, 20) trials). It is only a candidate: the combiners decide its
+  weight, and E-3 still keeps the ensemble only when it beats the best single model.
 - **E-5 Honesty.** Ensemble metrics are computed from out-of-fold predictions, never
   from data a member trained on.
 
@@ -328,6 +373,28 @@ training, prediction, ensembles and serving share it. `feature_engineering=False
   `losses_tried`) are saved with the model and shown by `mw info`.
 - **G-6 CLI.** `mw train` prints the detected shape, the extra losses it will try and the
   selection metric before training, and the chosen loss after.
+
+## 7f. Log targets and relative errors (Y)
+
+- **Y-1 Target transform.** `target_transform="log"` (`--target-transform log`) makes every
+  regression model train on log(1 + y) and turn its predictions back with exp(·) − 1, so
+  `predict`, `mw predict`, serving, ensembles and metrics are all in the target's own units.
+  It needs a target with no negative values (checked before training). `"none"` turns it
+  off. `"auto"` (default) means `log` exactly when the selection metric is `rmsle`, since
+  squared error on log(1 + y) is what minimises it. `auto_train` resolves it once, so every
+  candidate, ensemble member and refit trains on the same scale.
+- **Y-2 Recorded.** `info()["target_transform"]` and `target_profile["target_transform"]`;
+  `mw train` prints it. Huber's switch point (G-3) is set in log units for a log target.
+  SHAP values stay in target units and exactly additive (X-2), using the same per-row
+  scaling as log-link losses (X-6).
+- **Y-3 rmsle.** Root mean squared error of log(1 + y) (negative predictions count as 0):
+  relative errors, so a 10% miss costs the same on a cheap row as on an expensive one.
+  `--metric rmsle` selects on it; it MUST be refused for a target with negative values.
+- **Y-4 Right-skewed targets.** The target profile (G-1) adds `skew`, `log_skew` and
+  `right_skewed`: no negative values, not zero-heavy, skewness ≥ 1 (prices, incomes,
+  sizes). For such a target `rmsle` is also reported and `mw train` suggests
+  `--metric rmsle` when errors are judged relative to the value. Selection is unchanged
+  unless the user asks.
 
 ## 8. Serving (S)
 

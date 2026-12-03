@@ -130,7 +130,8 @@ def train(
     column_types: Optional[dict[str, str]] = None,
     id_columns: Optional[list[str]] = None,
     cv: int | str | None = "auto",
-    feature_engineering: bool = True,
+    feature_engineering: Any = True,
+    target_transform: Optional[str] = "auto",
     groups: Any = None,
     validation_size: float = 0.2,
     validation_data: Optional[tuple[Any, Any]] = None,
@@ -159,7 +160,10 @@ def train(
     id_columns    row-id columns to leave out of the features; None = detect (SPEC D-8)
     cv            "auto" (5 folds up to 50k rows, else holdout), N folds, or 0 = holdout
     groups        column name or array: rows of one group stay in the same fold
-    feature_engineering  split combined columns and derive id-group features (SPEC F)
+    feature_engineering  engineered features (SPEC F): True, False, or a dict of groups,
+                  e.g. {"sums": True, "ordinal_skip": ["Grade"]}
+    target_transform  regression: "log" trains on log(1 + y) and predicts back in target
+                  units; "none"; "auto" (default) = "log" when metric is rmsle (SPEC Y)
     distributed   force (True) or forbid (False) the Ray Train tier; None = by size
     explain       also compute SHAP feature importance (SPEC X); off by default
     tune_threshold  classification: tune the decision cutoff(s) on out-of-fold
@@ -190,6 +194,8 @@ def train(
 
         if tune_options is not None and tune_options.num_samples > 1:
             raise NotImplementedError("Hyperparameter search on the distributed tier is not built yet")
+        if target_transform == "log":
+            raise NotImplementedError("target_transform='log' is not built for the distributed tier yet")
         model = train_distributed(
             spec, X, y, target=target, params=params, use_gpu=use_gpu, policy=policy,
             column_types=column_types, validation_size=validation_size, num_workers=num_workers,
@@ -220,6 +226,7 @@ def train(
         check_loss_fits(spec, profile)
     metric = (tune_options.metric if tune_options else None) or metric or DEFAULT_METRIC[paradigm]
     check_metric(paradigm, metric, profile)
+    transform = resolve_target_transform(paradigm, target_transform, metric, profile)
 
     from ..data import detect_id_columns
 
@@ -265,7 +272,8 @@ def train(
     mode = METRIC_MODES[metric]
     gpus_per_trial = opts.gpus_per_trial if opts.gpus_per_trial is not None else (1 if use_gpu else 0)
     build_opts = {"device": policy if gpus_per_trial else "cpu", "column_types": column_types,
-                  "id_columns": ids, "feature_engineering": feature_engineering}
+                  "id_columns": ids, "feature_engineering": feature_engineering,
+                  "target_transform": transform}
 
     space = dict(params)
     if tune_options is not None:
@@ -321,7 +329,8 @@ def train(
         checkpoint_path=best.checkpoint.path if best.checkpoint else None, tier="in-memory",
         target=target_names, id_columns=ids if isinstance(X, pd.DataFrame) else [],
         validation=validation, oof=oof,
-        target_profile=None if profile is None else {**profile, "selection_metric": metric},
+        target_profile=None if profile is None else {**profile, "selection_metric": metric,
+                                                     "target_transform": transform or "none"},
     )
     if threshold_metric is not None:
         from .threshold import tune_model
@@ -336,9 +345,33 @@ def check_metric(paradigm: Paradigm, metric: str, profile: Optional[dict] = None
     """Refuse an unknown metric, or one that cannot apply, before any training."""
     if metric not in METRIC_MODES:
         raise ValueError(f"Unknown metric {metric!r}; options: {sorted(METRIC_MODES)}")
-    if metric == "tweedie_deviance" and (paradigm != Paradigm.REGRESSION or (
+    from .metrics import NON_NEGATIVE_METRICS
+
+    if metric in NON_NEGATIVE_METRICS and (paradigm != Paradigm.REGRESSION or (
             profile and profile.get("min", 0) < 0)):
-        raise ValueError("tweedie_deviance needs a regression target with no negative values")
+        raise ValueError(f"{metric} needs a regression target with no negative values")
+
+
+TARGET_TRANSFORMS = ("auto", "log", "none")
+
+
+def resolve_target_transform(paradigm: Paradigm, transform: Optional[str], metric: str,
+                             profile: Optional[dict] = None) -> Optional[str]:
+    """SPEC Y-1: "log" or None. "auto" means log exactly when the metric is rmsle, since
+    a model trained on log(1 + y) with squared error minimises rmsle directly."""
+    transform = "none" if transform in (None, False) else str(transform)
+    if transform not in TARGET_TRANSFORMS:
+        raise ValueError(f"Unknown target_transform {transform!r}; options: {TARGET_TRANSFORMS}")
+    if transform == "auto":
+        transform = "log" if paradigm == Paradigm.REGRESSION and metric == "rmsle" else "none"
+    if transform == "none":
+        return None
+    if paradigm != Paradigm.REGRESSION:
+        raise ValueError("target_transform is for regression targets only")
+    if profile and profile.get("min", 0) < 0:
+        raise ValueError("target_transform='log' needs a target with no negative values "
+                         f"(the smallest is {profile['min']:g})")
+    return transform
 
 
 def check_loss_fits(spec: AlgorithmSpec, profile: Optional[dict]) -> None:
