@@ -1,6 +1,6 @@
 # Medley-Waters Specification
 
-Status: v0.7 draft · Scope: Regression and Classification (Clustering and RAG must
+Status: v0.8 draft · Scope: Regression and Classification (Clustering and RAG must
 follow the same contracts when they arrive).
 
 Each rule is numbered so tests and pull requests can cite it ("implements D-3").
@@ -266,6 +266,35 @@ training, prediction, ensembles and serving share it. `feature_engineering=False
   adds `"explanations"`: one record of X-4 columns per row.
 - **X-8 Distributed tier.** Models from the distributed tier are explained with
   XGBoost's own TreeSHAP; importance uses a sample of the training data.
+
+## 7d. Decision thresholds (K)
+
+- **K-1 Opt-in, classification only.** Off by default. `train(..., tune_threshold=True)` /
+  `auto_train(..., tune_threshold=True)` / `mw train --tune-threshold` turns it on. On a
+  regression target it MUST fail with a clear error, before any training.
+- **K-2 Rule per task.** Binary: one cutoff on the probability of the second class
+  (`label = second class if P >= t`). Multi-label: one cutoff per label. Multi-class: one
+  weight per class (`label = argmax_k P_k * w_k`). The defaults these replace are a cutoff
+  of 0.5, 0.5 per label, and equal weights (plain argmax).
+- **K-3 Metric and data.** The rule maximises one label-based metric: the training metric
+  when it depends on labels (accuracy, balanced accuracy, F1 macro; for multi-label also
+  F1 micro, F1 samples, Hamming loss), otherwise F1 macro, or the metric the user names
+  (`tune_threshold="accuracy"`, `--tune-threshold accuracy`). A metric that does not
+  apply to the task MUST be refused before training. The search runs on out-of-fold
+  predictions only, never on data a model trained on.
+- **K-4 Honesty.** The tuned rule's score is estimated by tuning on 4/5 of the out-of-fold
+  rows and scoring the other 1/5, five times. The rule is applied only if that estimate
+  strictly beats the default rule's out-of-fold score; otherwise the default stays and the
+  reason is recorded. Both scores are reported (`info()["threshold"]`, the leaderboard,
+  and the `mw train` summary).
+- **K-5 Persistence and use.** The rule is saved with the model and used by
+  `TrainedModel.predict`, `predict_frame`, `mw predict` and serving. Probabilities
+  (`predict_proba`, `--proba`, `return_proba`) are unchanged.
+- **K-6 Ensembles.** With `auto_train`, the rule is tuned once, for the final model, on its
+  out-of-fold predictions: the best single model's, or the ensemble's combined ones
+  (stacking: its inner cross-validation predictions).
+- **K-7 Without cross-validation.** Holdout training and the distributed tier keep no
+  out-of-fold predictions, so the default rule is used and `info()["threshold"]` says why.
 
 ## 8. Serving (S)
 

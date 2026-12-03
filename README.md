@@ -15,6 +15,7 @@ mw predict mw-models/<model> test.csv -o predictions.csv    # all input columns 
 mw predict mw-models/<model> test.csv --ids-only -o submission.csv   # id column + target only
 mw train data.csv --target price --explain                    # + SHAP feature importance and charts
 mw predict mw-models/<model> test.csv --explain -o explained.csv   # + each column's SHAP contribution
+mw train data.csv --target churned --tune-threshold           # tune the decision cutoff (classification)
 mw serve mw-models/<model> --port 8000
 mw info mw-models/<model>   |   mw algorithms   |   mw doctor
 ```
@@ -34,6 +35,14 @@ SHAP explanations are off by default (`pip install "medley-waters[explain]"`).
 `explanations/` in the model folder. On `mw predict` it adds `shap_<column>` values
 that add up to each row's prediction or probability. Tree and linear models are
 explained exactly and fast. Other models use permutation SHAP, which is slower.
+
+Threshold tuning is off by default. `--tune-threshold` on a classification target picks
+the decision rule on out-of-fold predictions: one cutoff for yes/no targets, one per
+label for multi-label, and class weights for multi-class. It optimises `--metric`
+(F1 macro when that metric ignores the cutoff), or a metric you name
+(`--tune-threshold accuracy`). The rule is kept only if it also wins on held-out
+out-of-fold rows, and `mw predict` and `mw serve` apply it. It needs cross-validation,
+so it does nothing with `--cv 0`.
 
 ## Python
 

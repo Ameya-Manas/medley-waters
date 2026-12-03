@@ -46,6 +46,8 @@ class TrainedModel:
     # SHAP (SPEC X): global importance, and reference rows for explaining new data
     explanation: Optional[dict[str, Any]] = None
     background: Any = field(default=None, repr=False)
+    # Tuned decision rule (SPEC K): cutoff / per-label cutoffs / class weights
+    decision: Optional[dict[str, Any]] = None
     versions: dict[str, str] = field(default_factory=_versions)
 
     @property
@@ -53,6 +55,11 @@ class TrainedModel:
         return f"{self.paradigm.value}/{self.algorithm}"
 
     def predict(self, X) -> np.ndarray:
+        if self.decision and self.decision.get("applied"):  # SPEC K-5
+            from .threshold import apply_rule
+
+            codes = apply_rule(self.decision, self.estimator.predict_proba(X))
+            return self.estimator.target_.inverse(codes)
         return self.estimator.predict(X)
 
     def predict_proba(self, X) -> np.ndarray:
@@ -149,6 +156,7 @@ class TrainedModel:
             "id_columns": self.id_columns,
             "validation": self.validation,
             "ensemble": getattr(self.estimator, "summary", None),
+            "threshold": self.decision,
             "params": self.params,
             "metrics": self.metrics,
             "features": self.estimator.feature_names_,
@@ -208,7 +216,7 @@ class TrainedModel:
             target=meta.get("target"), id_columns=meta.get("id_columns") or [],
             validation=meta.get("validation"),
             oof=np.load(directory / "oof.npy") if (directory / "oof.npy").exists() else None,
-            explanation=explanation, background=background,
+            explanation=explanation, background=background, decision=meta.get("threshold"),
             versions=meta.get("versions", {}),
         )
 

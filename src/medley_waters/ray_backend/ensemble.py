@@ -66,8 +66,9 @@ def choose_combiner(encoder: TargetEncoder, y, oofs: list[np.ndarray], metric: s
     candidates: list[dict[str, Any]] = []
 
     w = np.full(k, 1 / k)
-    candidates.append({"method": "average", "weights": w, "meta": None,
-                       "scores": scores_from_oof(encoder, y, _combine("average", oofs, w, None, task))})
+    avg = _combine("average", oofs, w, None, task)
+    candidates.append({"method": "average", "weights": w, "meta": None, "oof": avg,
+                       "scores": scores_from_oof(encoder, y, avg)})
 
     # Greedy forward selection with replacement.
     counts = np.zeros(k)
@@ -85,8 +86,9 @@ def choose_combiner(encoder: TargetEncoder, y, oofs: list[np.ndarray], metric: s
         best_score = round_best[0]
         counts[round_best[1]] += 1
     w = counts / counts.sum()
-    candidates.append({"method": "weighted", "weights": w, "meta": None,
-                       "scores": scores_from_oof(encoder, y, _combine("weighted", oofs, w, None, task))})
+    mix = _combine("weighted", oofs, w, None, task)
+    candidates.append({"method": "weighted", "weights": w, "meta": None, "oof": mix,
+                       "scores": scores_from_oof(encoder, y, mix)})
 
     if task != "multilabel":
         Z = _stack_features(oofs, task)
@@ -96,7 +98,7 @@ def choose_combiner(encoder: TargetEncoder, y, oofs: list[np.ndarray], metric: s
         inner = cross_val_predict(meta, Z, Y, cv=5, method=method)
         inner = inner.reshape(-1, 1) if task == "regression" else inner
         meta.fit(Z, Y)
-        candidates.append({"method": "stack", "weights": None, "meta": meta,
+        candidates.append({"method": "stack", "weights": None, "meta": meta, "oof": inner,
                            "scores": scores_from_oof(encoder, y, inner)})
 
     best = candidates[0]
@@ -198,8 +200,9 @@ def build_ensemble(paradigm: Paradigm, candidates: list[TrainedModel], X, y, *, 
     fitted = [cloudpickle.loads(b) for b in ray.get(refs)]
     est = EnsembleEstimator(fitted, [m.algorithm for m in members], choice["method"],
                             weights, choice["meta"], encoder)
-    oof = (np.tensordot(weights, np.stack([m.oof for m in members]), axes=1)
-           if weights is not None else None)
+    # OOF predictions of the chosen combiner (stack: its inner cross-validation), used
+    # e.g. for threshold tuning (SPEC K-6)
+    oof = choice["oof"]
     first = members[0]
     model = TrainedModel(
         paradigm=paradigm, algorithm="ensemble", estimator=est,
