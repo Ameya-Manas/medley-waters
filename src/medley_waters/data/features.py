@@ -6,6 +6,9 @@ prediction, ensembles and serving all see the same features.
     Cabin  "B/0/P"   -> Cabin__0 = "B", Cabin__1 = 0, Cabin__2 = "P"
     Name   "Ann Lee" -> Name__0 = "Ann", Name__1 = "Lee"
     PassengerId "0013_01" (an id column) -> PassengerId__group_size, PassengerId__member
+    KitchenQual "Gd" (all values on one rating scale) -> KitchenQual__ord = 4, category kept
+    YearBuilt, YrSold (two year columns)  -> YearBuilt__years_to_YrSold
+    BsmtSF, 1stFlrSF, 2ndFlrSF (one name suffix, opt-in) -> sum_SF
 """
 from __future__ import annotations
 
@@ -21,6 +24,30 @@ SAMPLE = 5000
 CONSISTENCY = 0.95  # share of values that must have the same number of parts
 MAX_PARTS = 6
 MIN_DISTINCT = 10  # small closed vocabularies stay ordinary categories
+MAX_SUM_MEMBERS = 20
+
+# Which engineered feature groups are on by default (SPEC F-9). Sums are candidates:
+# auto_train keeps them only when cross-validation says they help.
+DEFAULT_GROUPS = {"split": True, "id_groups": True, "ordinal": True, "years": True,
+                  "sums": False, "skew": True}
+
+
+def feature_options(options: Any) -> dict[str, Any]:
+    """Normalise ``feature_engineering``: True (defaults), False (all off) or a dict of
+    overrides such as {"sums": True, "ordinal_skip": ["Grade"]}."""
+    if options is False:
+        out = {k: False for k in DEFAULT_GROUPS}
+    else:
+        out = dict(DEFAULT_GROUPS)
+        if isinstance(options, dict):
+            unknown = set(options) - set(DEFAULT_GROUPS) - {"ordinal_skip"}
+            if unknown:
+                raise ValueError(f"Unknown feature_engineering keys {sorted(unknown)}; "
+                                 f"options: {sorted(DEFAULT_GROUPS) + ['ordinal_skip']}")
+            out.update({k: bool(v) for k, v in options.items() if k in DEFAULT_GROUPS})
+    out["ordinal_skip"] = list((options or {}).get("ordinal_skip") or []) \
+        if isinstance(options, dict) else []
+    return out
 
 
 def _strings(s: pd.Series) -> pd.Series:
@@ -60,6 +87,79 @@ def find_split(s: pd.Series) -> Optional[tuple[str, int]]:
     return None
 
 
+# ---- ordered rating scales (SPEC F-6) ------------------------------------------------
+# Each scale lists its levels from lowest to highest; a level may have synonyms. A column
+# is ordered only when every one of its values belongs to one scale.
+ORDINAL_SCALES: list[tuple[str, list[tuple[str, ...]]]] = [
+    ("quality code", [("po",), ("fa",), ("ta",), ("gd",), ("ex",)]),
+    ("rating", [("very poor",), ("poor", "bad"), ("fair",), ("average", "typical", "ok", "okay"),
+                ("good",), ("very good",), ("excellent",)]),
+    ("level", [("very low",), ("low",), ("medium", "med", "moderate", "mid"), ("high",),
+               ("very high",)]),
+    ("frequency", [("never",), ("rarely", "seldom"), ("sometimes", "occasionally"),
+                   ("often", "frequently"), ("always",)]),
+    ("agreement", [("strongly disagree",), ("disagree",), ("neutral", "neither"), ("agree",),
+                   ("strongly agree",)]),
+    ("size", [("xxs",), ("xs", "extra small"), ("s", "small"), ("m", "medium"),
+              ("l", "large"), ("xl", "extra large"), ("xxl",), ("xxxl",)]),
+    ("tier", [("bronze",), ("silver",), ("gold",), ("platinum",), ("diamond",)]),
+]
+MIN_ORDINAL_LEVELS = 3  # a two-value column gains nothing from an order
+
+
+def _norm_level(v: Any) -> str:
+    return re.sub(r"[\s_\-]+", " ", str(v).strip().lower())
+
+
+def find_scale(s: pd.Series) -> Optional[tuple[str, dict[str, int]]]:
+    """(scale name, value -> rank) if every value of the column is on one known scale."""
+    if pd.api.types.is_numeric_dtype(s) or pd.api.types.is_bool_dtype(s):
+        return None
+    vals = s.dropna()
+    if vals.empty:
+        return None
+    levels = {_norm_level(v) for v in vals.unique()}
+    if len(levels) < MIN_ORDINAL_LEVELS:
+        return None
+    for name, scale in ORDINAL_SCALES:
+        rank = {syn: i + 1 for i, level in enumerate(scale) for syn in level}
+        if levels <= rank.keys():
+            return name, rank
+    return None
+
+
+# ---- years (SPEC F-7) ------------------------------------------------------------
+_YEAR_NAME = re.compile(r"(year|yr)", re.IGNORECASE)
+YEAR_RANGE = (1800, 2100)
+
+
+def is_year_column(name: str, s: pd.Series) -> bool:
+    if not _YEAR_NAME.search(str(name)) or pd.api.types.is_bool_dtype(s) \
+            or not pd.api.types.is_numeric_dtype(s):
+        return False
+    v = s.dropna().astype("float64")
+    if v.nunique() < 2:
+        return False
+    ok = (np.mod(v, 1) == 0) & (v >= YEAR_RANGE[0]) & (v <= YEAR_RANGE[1])
+    return bool(ok.mean() >= CONSISTENCY)
+
+
+# ---- name-based sums (SPEC F-8) ---------------------------------------------------
+_TOTAL_TOKENS = {"total", "tot", "sum", "all", "overall"}
+
+
+def name_tokens(name: str) -> list[str]:
+    """Split a column name into words: "BsmtFinSF1" -> ["Bsmt", "Fin", "SF", "1"]."""
+    return re.findall(r"[A-Z]+(?=[A-Z][a-z]|\d|\b|_|$)|[A-Z]?[a-z]+|[A-Z]+|\d+", str(name))
+
+
+def name_suffix(name: str) -> Optional[str]:
+    words = [w for w in name_tokens(name) if not w.isdigit()]
+    if len(words) < 2 or len(words[-1]) < 2:
+        return None
+    return words[-1]
+
+
 def _numeric_share(s: pd.Series) -> float:
     s = s.dropna()
     if s.empty:
@@ -71,14 +171,72 @@ class FeatureBuilder:
     """Learns which columns to split and which id-derived features to add."""
 
     def __init__(self, id_columns: Optional[list[str]] = None, split_columns: bool = True,
-                 id_features: bool = True) -> None:
+                 id_features: bool = True, ordinal: bool = True, years: bool = True,
+                 sums: bool = False, ordinal_skip: Optional[list[str]] = None) -> None:
         self.id_columns = list(id_columns or [])
         self.split_columns = split_columns
         self.id_features = id_features
+        self.ordinal = ordinal
+        self.years = years
+        self.sums = sums
+        self.ordinal_skip = list(ordinal_skip or [])
+
+    @classmethod
+    def from_options(cls, id_columns, options: Any) -> "FeatureBuilder":
+        """Build from the ``feature_engineering`` option: True/False or a dict (SPEC F-9)."""
+        o = feature_options(options)
+        return cls(id_columns, split_columns=o["split"], id_features=o["id_groups"],
+                   ordinal=o["ordinal"], years=o["years"], sums=o["sums"],
+                   ordinal_skip=o["ordinal_skip"])
 
     def fit(self, df: pd.DataFrame) -> "FeatureBuilder":
         self.splits_: dict[str, dict[str, Any]] = {}
         self.id_groups_: dict[str, dict[str, Any]] = {}
+        self.ordinals_: dict[str, dict[str, Any]] = {}
+        self.years_: dict[str, str] = {}  # feature -> year column
+        self.year_ref_: Optional[str] = None
+        self.sums_: dict[str, list[str]] = {}  # feature -> member columns
+        candidates = [c for c in df.columns if c not in self.id_columns]
+        if self.ordinal:
+            for col in candidates:
+                if col in self.ordinal_skip:
+                    continue
+                found = find_scale(df[col])
+                if found:
+                    self.ordinals_[col] = {"scale": found[0], "rank": found[1]}
+        if self.years:
+            year_cols = [c for c in candidates if is_year_column(c, df[c])]
+            if len(year_cols) >= 2:
+                medians = {c: float(df[c].median()) for c in year_cols}
+                ref = max(year_cols, key=lambda c: medians[c])
+                for col in year_cols:
+                    if col == ref:
+                        continue
+                    both = df[[col, ref]].dropna()
+                    if len(both) and (both[ref] >= both[col]).mean() >= CONSISTENCY:
+                        self.years_[f"{col}__years_to_{ref}"] = col
+                if self.years_:
+                    self.year_ref_ = ref
+        if self.sums:
+            year_cols = {c for c in candidates if is_year_column(c, df[c])}
+            groups: dict[str, list[str]] = {}
+            spelling: dict[str, str] = {}
+            for col in candidates:
+                s = df[col]
+                if col in year_cols or pd.api.types.is_bool_dtype(s) \
+                        or not pd.api.types.is_numeric_dtype(s):
+                    continue
+                suffix = name_suffix(col)
+                if not suffix or s.min(skipna=True) < 0:
+                    continue
+                if {w.lower() for w in name_tokens(col)} & _TOTAL_TOKENS:
+                    continue  # a column that is already a total would be counted twice
+                groups.setdefault(suffix.lower(), []).append(col)
+                spelling.setdefault(suffix.lower(), suffix)
+            for key, cols in groups.items():
+                name = f"sum_{spelling[key]}"
+                if 2 <= len(cols) <= MAX_SUM_MEMBERS and name not in df.columns:
+                    self.sums_[name] = cols
         if self.split_columns:
             for col in df.columns:
                 if col in self.id_columns:
@@ -122,6 +280,22 @@ class FeatureBuilder:
                                       else part.astype(object).where(part.notna(), np.nan))
             if not rule["keep_original"]:
                 out = out.drop(columns=[col])
+        for col, rule in getattr(self, "ordinals_", {}).items():
+            if col in df.columns:
+                out[f"{col}__ord"] = df[col].map(
+                    lambda v: np.nan if pd.isna(v) else rule["rank"].get(_norm_level(v), np.nan)
+                ).astype("float64")
+        for feat, col in getattr(self, "years_", {}).items():
+            ref = self.year_ref_
+            if col in df.columns and ref in df.columns:
+                out[feat] = (pd.to_numeric(df[ref], errors="coerce")
+                             - pd.to_numeric(df[col], errors="coerce")).astype("float64")
+            else:
+                out[feat] = np.nan
+        for feat, cols in getattr(self, "sums_", {}).items():
+            present = [c for c in cols if c in df.columns]
+            out[feat] = (df[present].apply(pd.to_numeric, errors="coerce").sum(axis=1, min_count=1)
+                         .astype("float64") if present else np.nan)
         for col, rule in self.id_groups_.items():
             if col not in df.columns:
                 out[f"{col}__group_size"] = np.nan
@@ -144,6 +318,11 @@ class FeatureBuilder:
         for col in self.id_groups_:
             if feature in (f"{col}__group_size", f"{col}__member"):
                 return col
+        if feature.endswith("__ord") and feature[:-5] in getattr(self, "ordinals_", {}):
+            return feature[:-5]
+        if feature in getattr(self, "years_", {}):
+            return self.years_[feature]
+        # a sum has several sources: it is reported under its own name (SPEC X-3)
         return feature
 
     def describe(self) -> dict[str, Any]:
@@ -152,4 +331,20 @@ class FeatureBuilder:
                                   "kept_original": r["keep_original"]}
                               for c, r in self.splits_.items()},
             "id_group_features": {c: [f"{c}__group_size", f"{c}__member"] for c in self.id_groups_},
+            "ordinal_columns": {c: {"feature": f"{c}__ord", "scale": r["scale"]}
+                                for c, r in getattr(self, "ordinals_", {}).items()},
+            "year_features": ({"reference": self.year_ref_, "features": dict(self.years_)}
+                              if getattr(self, "years_", None) else {}),
+            "sum_features": dict(getattr(self, "sums_", {})),
         }
+
+    def groups_found(self) -> list[str]:
+        """The optional groups (F-9) that produced at least one feature on this data."""
+        found = []
+        if getattr(self, "ordinals_", None):
+            found.append("ordinal")
+        if getattr(self, "years_", None):
+            found.append("years")
+        if getattr(self, "sums_", None):
+            found.append("sums")
+        return found

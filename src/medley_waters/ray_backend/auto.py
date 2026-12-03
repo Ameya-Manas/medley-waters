@@ -10,6 +10,7 @@ from typing import Any, Optional
 from dataclasses import replace
 
 import cloudpickle
+import numpy as np
 import pandas as pd
 import ray
 
@@ -17,8 +18,11 @@ from ..core import REGISTRY, Paradigm
 from .metrics import DEFAULT_METRIC, METRIC_MODES, extra_metrics
 from .model import TrainedModel
 from .ensemble import build_ensemble
-from .train import TuneOptions, _is_distributed_input, add_importance, check_metric, train
+from .train import (TuneOptions, _is_distributed_input, add_importance, check_metric,
+                    resolve_target_transform, train)
 from .validation import scores_from_oof
+
+LINEAR_TUNE_SAMPLES = 20  # linear models have one or two hyperparameters
 
 SHORTLIST = {
     Paradigm.CLASSIFICATION: ["logistic_regression", "random_forest", "lightgbm", "xgboost"],
@@ -38,6 +42,74 @@ def loss_candidates(profile: Optional[dict]) -> list[str]:
         if profile and profile.get(flag):
             out += [n for n in names if n not in out]
     return out
+
+
+# Reference models for the feature check (SPEC F-10): one tree model and one linear model,
+# because engineered features help the two kinds differently.
+TREE_REFERENCES = ("lightgbm", "xgboost", "hist_gradient_boosting", "random_forest")
+LINEAR_REFERENCE = {Paradigm.CLASSIFICATION: "logistic_regression", Paradigm.REGRESSION: "ridge"}
+CHECKED_GROUPS = ("ordinal", "years", "sums")
+
+
+def _relative_gain(new: float, old: float, metric: str) -> float:
+    """Positive when ``new`` is better than ``old``, relative to the size of ``old``."""
+    scale = abs(old) if abs(old) > 1e-12 else 1.0
+    return (new - old) / scale if METRIC_MODES[metric] == "max" else (old - new) / scale
+
+
+def feature_check(paradigm: Paradigm, X, y, *, metric: str, available: set[str],
+                  train_kwargs: dict) -> tuple[Any, Optional[dict]]:
+    """SPEC F-10: keep each optional feature group only if it helps on held-out data.
+
+    Each group that produces features on this data (ordered scales, years, name-based
+    sums) is switched away from its default, one at a time, and scored on the same folds
+    with a tree reference model and a linear one. A switch is kept when the average
+    relative change of the two scores is an improvement. Groups the user set explicitly
+    are left alone. Returns (feature_engineering option for every later fit, report).
+    """
+    from ..data import detect_id_columns
+    from ..data.features import DEFAULT_GROUPS, FeatureBuilder, feature_options
+
+    given = train_kwargs.get("feature_engineering", True)
+    if given is False or not isinstance(X, pd.DataFrame):
+        return given, None
+    explicit = set(given) if isinstance(given, dict) else set()
+    base = feature_options(given)
+    ids = train_kwargs.get("id_columns")
+    ids = list(ids) if ids is not None else detect_id_columns(X)
+    probe = FeatureBuilder.from_options(ids, {**base, **{g: True for g in CHECKED_GROUPS}}).fit(X)
+    groups = [g for g in probe.groups_found() if g in CHECKED_GROUPS and g not in explicit]
+    tree = next((n for n in TREE_REFERENCES if n in available), None)
+    refs = [n for n in (tree, LINEAR_REFERENCE[paradigm]) if n and n in available]
+    if not groups or not refs:
+        return given, None
+
+    opts = {k: v for k, v in train_kwargs.items() if k != "feature_engineering"}
+
+    def score(fe: dict) -> dict[str, float]:
+        out = {}
+        for name in refs:
+            m = train(paradigm, name, X, y, refit=False, metric=metric, feature_engineering=fe,
+                      **opts)
+            out[name] = float(m.metrics[metric])
+        return out
+
+    base_scores = score(base)
+    chosen = dict(base)
+    report: dict[str, Any] = {"metric": metric, "reference_models": refs,
+                              "default_scores": base_scores, "groups": {}}
+    for g in groups:
+        variant = {**base, g: not base[g]}
+        scores = score(variant)
+        gain = float(np.mean([_relative_gain(scores[n], base_scores[n], metric) for n in refs]))
+        keep = gain > 0
+        if keep:
+            chosen[g] = variant[g]
+        report["groups"][g] = {"default": bool(base[g]), "tried": bool(variant[g]),
+                               "scores": scores, "relative_gain": round(gain, 5),
+                               "on": bool(chosen[g])}
+    report["chosen"] = {g: bool(chosen[g]) for g in DEFAULT_GROUPS}
+    return chosen, report
 
 
 def _better(a: float, b: float, metric: str) -> bool:
@@ -77,6 +149,7 @@ def auto_train(
     if metric is not None and METRIC_MODES.get(metric) is None:
         raise ValueError(f"Unknown metric {metric!r}; options: {sorted(METRIC_MODES)}")
     train_kwargs.pop("refit", None)
+    run_feature_check = train_kwargs.pop("feature_check", True)
     explain = bool(train_kwargs.pop("explain", False))
     tune_threshold = train_kwargs.pop("tune_threshold", False)
     if tune_threshold and paradigm != Paradigm.CLASSIFICATION:
@@ -108,6 +181,10 @@ def auto_train(
     metric = metric or DEFAULT_METRIC[paradigm]
     check_metric(paradigm, metric, profile)
     extra = extra_metrics(paradigm, profile, metric)
+    # SPEC Y: resolve once, so every candidate trains on the same target scale
+    transform = resolve_target_transform(paradigm, train_kwargs.pop("target_transform", "auto"),
+                                         metric, profile)
+    train_kwargs["target_transform"] = transform or "none"
 
     threshold_metric = None
     if tune_threshold:  # validate before the (long) comparison
@@ -123,6 +200,13 @@ def auto_train(
     if not candidates and paradigm == Paradigm.REGRESSION:
         extra_losses = [n for n in loss_candidates(profile) if n in available]
         names += extra_losses
+
+    # 0. Optional feature groups, kept only if they help (SPEC F-10).
+    check_report = None
+    if run_feature_check:
+        chosen, check_report = feature_check(paradigm, X, y, metric=metric, available=available,
+                                             train_kwargs=train_kwargs)
+        train_kwargs["feature_engineering"] = chosen
 
     # 1. Compare with default hyperparameters on the same validation scheme.
     models: dict[str, TrainedModel] = {}
@@ -152,10 +236,27 @@ def auto_train(
         if _better(tuned.metrics[metric], models[winner].metrics[metric], metric):
             models[winner] = tuned
 
+    # 2b. SPEC E-6: the best linear model always joins the ensemble candidates, because
+    # its errors differ most from the trees'. Tuned too when the winner is.
+    linear = [n for n in sorted(models, key=rank) if REGISTRY.get(paradigm, n).family == "linear"]
+    blend_linear = linear[0] if linear and ensemble and ensemble_size > 1 else None
+    if blend_linear and tune_samples > 1 and blend_linear != winner:
+        try:
+            tuned = train(paradigm, blend_linear, X, y, refit=False,
+                          tune_options=TuneOptions(num_samples=min(tune_samples, LINEAR_TUNE_SAMPLES),
+                                                   metric=metric), **train_kwargs)
+            rows.append({"algorithm": f"{blend_linear} (tuned)", **tuned.metrics,
+                         "device": tuned.estimator.device_used_})
+            if _better(tuned.metrics[metric], models[blend_linear].metrics[metric], metric):
+                models[blend_linear] = tuned
+        except Exception as exc:  # keep going with the untuned linear model
+            rows.append({"algorithm": f"{blend_linear} (tuned)", "error": str(exc)[:200]})
+
     build_opts = {"device": train_kwargs.get("device", "auto"),
                   "column_types": train_kwargs.get("column_types"),
                   "id_columns": models[winner].id_columns,
-                  "feature_engineering": train_kwargs.get("feature_engineering", True)}
+                  "feature_engineering": train_kwargs.get("feature_engineering", True),
+                  "target_transform": transform}
     best_single = models[winner]
     final: Optional[TrainedModel] = None
 
@@ -164,6 +265,8 @@ def auto_train(
         from ..core.targets import TargetEncoder
 
         top = sorted(models, key=rank)[:ensemble_size]
+        if blend_linear and blend_linear not in top:
+            top.append(blend_linear)
         encoder = TargetEncoder().fit(y, paradigm.value)
         single_oof = scores_from_oof(encoder, y, best_single.oof, extra)[metric]
         result = build_ensemble(paradigm, [models[n] for n in top], _features(best_single, X), y,
@@ -189,7 +292,9 @@ def auto_train(
                        | {REGISTRY.get(paradigm, n).loss or "unknown" for n in names
                           if n in available})
         final.target_profile = {**profile, "selection_metric": metric,
-                                "extra_candidates": extra_losses, "losses_tried": tried}
+                                "extra_candidates": extra_losses, "losses_tried": tried,
+                                "target_transform": transform or "none"}
+    final.feature_check = check_report
 
     if threshold_metric is not None:  # SPEC K, on the final model (single or ensemble)
         from .threshold import tune_model

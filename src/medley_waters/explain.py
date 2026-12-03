@@ -50,8 +50,15 @@ def require_shap():
     try:
         import shap
     except ImportError as exc:
-        raise ImportError('SHAP explanations need the shap package: '
-                          'pip install "medley-waters[explain]"') from exc
+        import sys
+
+        # Show the real reason: "not installed" and "installed but fails to import" (a
+        # broken or mismatched dependency, a different Python) need different fixes.
+        raise ImportError(
+            'SHAP explanations need the shap package: pip install "medley-waters[explain]". '
+            f"Importing it failed with {type(exc).__name__}: {exc}. "
+            f"This Python is {sys.executable}; if shap is installed, install it for this one: "
+            f'"{sys.executable}" -m pip install shap') from exc
     return shap
 
 
@@ -109,8 +116,10 @@ def take_rows(X, n: int, seed: int = 0):
 class _Target:
     """A fitted model and its output in explanation units: (rows, outputs)."""
 
-    def __init__(self, model, task: str, n_classes: int, booster: bool = False) -> None:
+    def __init__(self, model, task: str, n_classes: int, booster: bool = False,
+                 log_target: bool = False) -> None:
         self.model, self.task, self.n_classes, self.booster = model, task, n_classes, booster
+        self.log_target = log_target  # model trained on log1p(y) (SPEC Y): output expm1
 
     def frame(self, Xt):
         if self.booster:  # Ray Train XGBoost: the booster knows its features as f0, f1, ...
@@ -128,7 +137,8 @@ class _Target:
                 return s.reshape(-1, 1).astype(float)
             return s.astype(float) if s.ndim == 2 else np.column_stack([1 - s, s])
         if self.task == "regression":
-            return np.asarray(m.predict(Xt), dtype=float).reshape(-1, 1)
+            out = np.asarray(m.predict(Xt), dtype=float).reshape(-1, 1)
+            return np.expm1(out) if self.log_target else out
         if hasattr(m, "predict_proba"):
             P = m.predict_proba(Xt)
             if isinstance(P, list):  # one (rows, 2) array per label
@@ -151,7 +161,8 @@ def _targets(est) -> list[tuple[_Target, Optional[int]]]:
     model = est.model_
     if task == "multilabel" and type(model).__name__ == "MultiOutputClassifier":
         return [(_Target(m, "binary", 2), j) for j, m in enumerate(model.estimators_)]
-    return [(_Target(model, task, len(est.classes_) if est.classes_ is not None else 1), None)]
+    return [(_Target(model, task, len(est.classes_) if est.classes_ is not None else 1,
+                     log_target=bool(getattr(est, "log_target", False))), None)]
 
 
 def likely_exact(est) -> bool:
@@ -244,7 +255,10 @@ def _link(f: np.ndarray, P: np.ndarray, task: str) -> Optional[str]:
     if _close(f, P):
         return "identity"
     if task == "regression":  # a log-link loss (Tweedie, SPEC G-2) explains log(prediction)
-        return "log" if _close(np.exp(np.clip(f, -700, 700)), P) else None
+        if _close(np.exp(np.clip(f, -700, 700)), P):
+            return "log"
+        # a log target (SPEC Y) explains log(1 + prediction)
+        return "log1p" if _close(np.expm1(np.clip(f, -700, 700)), P) else None
     if P.shape[1] == 2 and _close(_sigmoid(f[:, -1]), P[:, 1]):
         return "logit"
     if f.shape[1] == P.shape[1] and _close(_softmax(f), P):
@@ -259,14 +273,15 @@ def to_probability(v: np.ndarray, base: np.ndarray, link: str,
     rows add up to them exactly (XGBoost predicts in float32)."""
     if link == "identity":
         return v, base
-    if link == "log":  # same secant scaling as logit, into target units
+    if link in ("log", "log1p"):  # same secant scaling as logit, into target units
         vm, m0 = v[:, :, 0], float(base[0])
         dm = vm.sum(axis=1)
-        p, p0 = np.exp(m0 + dm), np.exp(m0)
+        inv = np.exp if link == "log" else np.expm1
+        p, p0 = inv(m0 + dm), inv(m0)
         if output is not None:
             p = np.asarray(output, dtype=float).ravel()
         safe = np.where(np.abs(dm) > 1e-9, dm, 1.0)
-        ratio = np.where(np.abs(dm) > 1e-9, (p - p0) / safe, p)
+        ratio = np.where(np.abs(dm) > 1e-9, (p - p0) / safe, p + (link == "log1p"))
         return (vm * ratio[:, None])[:, :, None], np.array([p0])
     if link == "logit":
         vm, m0 = v[:, :, -1], float(base[-1])
@@ -371,7 +386,7 @@ def _explain_exact(target: _Target, Xt, Bt, M, G: int):
         for i in range(0, n, step):
             chunk = Xt[i:i + step]
             v, base = _raw(kind, explainer, target.frame(_dense(chunk) if tree_dense else chunk))
-            out = target.output(chunk) if link == "log" else None
+            out = target.output(chunk) if link in ("log", "log1p") else None
             v, out_base = to_probability(_grouped(v, M), base, link, out)
             parts.append(v)
         return np.concatenate(parts), out_base, kind

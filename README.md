@@ -52,6 +52,34 @@ Squared error is always tried too, and every loss competes on the same folds and
 `mw train` prints the detected shape and the chosen loss; zero-heavy targets also report
 `tweedie_deviance` (`--metric tweedie_deviance` selects on it).
 
+Positive, right-skewed targets (prices, incomes, sizes) also report `rmsle`, the RMSE of
+log(1 + y), where a 10% miss costs the same on a cheap row as on an expensive one. If your
+score works that way (e.g. "RMSE between the logarithms of the predicted and observed
+price"), pass `--metric rmsle`: every model then trains on log(1 + target) and predicts
+back in the target's units (`--target-transform log|none` to choose yourself).
+
+More engineered features, all generic:
+
+- Rating-scale columns (`Po/Fa/TA/Gd/Ex`, `Low/Medium/High`, `Poor ... Excellent`, ...) get an
+  ordered version `<col>__ord` next to the category. A column is ordered only if every
+  value is on one known scale (`--no-ordinal`, `--ordinal-skip COLS`).
+- With two or more year columns, each gets years-before the latest one, e.g.
+  `YearBuilt__years_to_YrSold` (the age when sold).
+- Columns whose names end in the same word (`...SF`, `...Bath`, `..._amount`) can be
+  summed into `sum_<word>`; columns named as totals are left out.
+- Linear models get log(1 + x) for skewed non-negative numbers (`--no-skew-fix`).
+
+`--algorithm auto` keeps the scale, year and sum features only if they improve the
+cross-validated score of a tree and a linear reference model (`--no-feature-check` to
+skip), and the best linear model always joins the ensemble candidates, kept only if the
+blend beats the best single model.
+
+Example (Kaggle House Prices, scored on RMSE of log price):
+
+```bash
+mw train train.csv --task regression --target SalePrice --drop Id --metric rmsle --tune 70
+```
+
 ## Python
 
 ```python

@@ -64,8 +64,49 @@ class SafeSVD(BaseEstimator, TransformerMixin):
         return self.svd_.transform(X)
 
 
+class SkewLog(BaseEstimator, TransformerMixin):
+    """log(1 + x) for right-skewed, non-negative numeric columns (SPEC D-3a).
+
+    Fitted on training data: a column is transformed when it has no negative values,
+    more than ``min_distinct`` distinct values and skewness above ``threshold``.
+    Linear, kernel and neural models get it; tree models do not need it.
+    """
+
+    def __init__(self, threshold: float = 0.75, min_distinct: int = 10):
+        self.threshold = threshold
+        self.min_distinct = min_distinct
+
+    def fit(self, X, y=None):
+        df = pd.DataFrame(X).apply(pd.to_numeric, errors="coerce")
+        self.n_features_in_ = df.shape[1]
+        self.feature_names_in_ = np.asarray([str(c) for c in df.columns], dtype=object)
+        self.log_ = np.zeros(df.shape[1], dtype=bool)
+        for j, c in enumerate(df.columns):
+            v = df[c].dropna()
+            if len(v) < 3 or v.min() < 0 or v.nunique() <= self.min_distinct:
+                continue
+            self.log_[j] = bool(v.skew() > self.threshold)
+        return self
+
+    def transform(self, X):
+        df = pd.DataFrame(X).apply(pd.to_numeric, errors="coerce").astype("float64")
+        for j in np.flatnonzero(self.log_):
+            c = df.columns[j]
+            df[c] = np.log1p(df[c].clip(lower=0))
+        return df
+
+    def get_feature_names_out(self, input_features=None):
+        if input_features is None:
+            input_features = self.feature_names_in_
+        return np.asarray([str(c) for c in input_features], dtype=object)
+
+    @property
+    def logged(self) -> list[str]:
+        return [str(c) for c, on in zip(self.feature_names_in_, self.log_) if on]
+
+
 def build_preprocessor(
-    schema: dict[str, str], *, needs_scaling: bool, accepts_sparse: bool
+    schema: dict[str, str], *, needs_scaling: bool, accepts_sparse: bool, skew_fix: bool = False
 ) -> ColumnTransformer:
     by_type: dict[str, list[str]] = {}
     for col, t in schema.items():
@@ -74,6 +115,8 @@ def build_preprocessor(
     parts = []
     num = [SimpleImputer(strategy="median", add_indicator=True, keep_empty_features=True)]
     if needs_scaling:
+        if skew_fix:
+            num.insert(0, SkewLog())
         num.append(StandardScaler())
     if by_type.get("numeric"):
         parts.append(("numeric", make_pipeline(*num), by_type["numeric"]))

@@ -50,6 +50,8 @@ class TrainedModel:
     decision: Optional[dict[str, Any]] = None
     # Regression target shape, losses tried and the selection metric (SPEC G-5)
     target_profile: Optional[dict[str, Any]] = None
+    # Which optional feature groups cross-validation kept (SPEC F-10)
+    feature_check: Optional[dict[str, Any]] = None
     versions: dict[str, str] = field(default_factory=_versions)
 
     @property
@@ -180,6 +182,9 @@ class TrainedModel:
             "threshold": self.decision,
             "loss": self.loss,
             "target_profile": self.target_profile,
+            "target_transform": getattr(self.estimator, "target_transform", None)
+            or _member_transform(self.estimator),
+            "feature_check": self.feature_check,
             "params": self.params,
             "metrics": self.metrics,
             "features": self.estimator.feature_names_,
@@ -240,8 +245,14 @@ class TrainedModel:
             validation=meta.get("validation"),
             oof=np.load(directory / "oof.npy") if (directory / "oof.npy").exists() else None,
             explanation=explanation, background=background, decision=meta.get("threshold"),
-            target_profile=meta.get("target_profile"), versions=meta.get("versions", {}),
+            target_profile=meta.get("target_profile"), feature_check=meta.get("feature_check"),
+            versions=meta.get("versions", {}),
         )
+
+
+def _member_transform(est) -> Optional[str]:
+    members = getattr(est, "members", None)
+    return getattr(members[0], "target_transform", None) if members else None
 
 
 def _engineered(est) -> Optional[dict[str, Any]]:
