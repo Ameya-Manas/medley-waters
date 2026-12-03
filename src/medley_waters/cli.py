@@ -1,6 +1,6 @@
 """Command-line interface (SPEC L).
 
-    mw train  DATA --target COL [--task regression|classification]   -> a saved model
+    mw train  DATA --target COL [--task regression|classification] [--tune-threshold]
     mw predict MODEL DATA [-o predictions.csv]
     mw serve  MODEL [--port 8000]
     mw info   MODEL
@@ -163,6 +163,11 @@ def cmd_train(args) -> int:
         distributed=distributed if in_memory else True, num_workers=args.workers,
         memory_limit_bytes=limit, random_state=args.seed, explain=args.explain,
     )
+    if args.tune_threshold:
+        if task != "classification":
+            raise CLIError("--tune-threshold is for classification; the target is being treated as "
+                           "regression (pass --task classification if it holds classes)")
+        common["tune_threshold"] = True if args.tune_threshold == "auto" else args.tune_threshold
     if args.explain:
         from medley_waters.explain import require_shap
 
@@ -233,6 +238,18 @@ def cmd_train(args) -> int:
             continue
         std = model.metrics.get(f"{k}_std")
         _print(args, f"  {k:<18} {v:.4f}" + (f" ± {std:.4f}" if std is not None else ""))
+    if model.decision:
+        from medley_waters.ray_backend.threshold import describe
+
+        d = model.decision
+        if "score_tuned" in d:
+            verdict = "applied" if d["applied"] else "not applied"
+            _print(args, f"  threshold tuning ({verdict}): {d['metric']} {d['score_default']:.4f} at the "
+                         f"default rule, {d['score_tuned']:.4f} tuned (cross-validated on out-of-fold "
+                         "predictions)")
+        _print(args, f"    {describe(d, model.classes)}")
+        if d.get("metric_note"):
+            _print(args, f"    note: {d['metric_note']}")
     if info.get("device_note"):
         _print(args, f"  note: {info['device_note']}")
     if model.explanation is not None:
@@ -363,6 +380,10 @@ def cmd_info(args) -> int:
     print("metrics:  " + ", ".join(f"{k}={v:.4f}" for k, v in info["metrics"].items()))
     if info.get("classes"):
         print(f"classes:  {info['classes']}")
+    if info.get("threshold"):
+        from medley_waters.ray_backend.threshold import describe
+
+        print(f"decision: {describe(info['threshold'], info.get('classes'))}")
     print("features:")
     for col, typ in (info.get("schema") or {}).items():
         print(f"  {col:<30} {typ}")
@@ -461,6 +482,11 @@ def build_parser() -> argparse.ArgumentParser:
     t.add_argument("-o", "--out", help="model folder (default: mw-models/<data>-<algorithm>-<time>)")
     t.add_argument("--explain", action="store_true",
                    help="compute SHAP feature importance (saved with charts under explanations/)")
+    t.add_argument("--tune-threshold", nargs="?", const="auto", metavar="METRIC",
+                   help="classification: tune the decision cutoff on out-of-fold predictions "
+                        "(binary: one cutoff; multi-label: one per label; multi-class: class "
+                        "weights). Optimises --metric, or f1_macro when that metric ignores the "
+                        "cutoff; or give a METRIC, e.g. --tune-threshold accuracy")
     t.add_argument("--seed", type=int, default=0)
     t.add_argument("--json", action="store_true", help="print the result as one JSON object")
     t.set_defaults(func=cmd_train)

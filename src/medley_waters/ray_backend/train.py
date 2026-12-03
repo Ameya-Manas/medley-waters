@@ -141,6 +141,7 @@ def train(
     random_state: int = 0,
     verbose: int = 0,
     explain: bool = False,
+    tune_threshold: bool | str = False,
 ) -> TrainedModel:
     """Train one algorithm on Ray and return the best model.
 
@@ -158,12 +159,17 @@ def train(
     feature_engineering  split combined columns and derive id-group features (SPEC F)
     distributed   force (True) or forbid (False) the Ray Train tier; None = by size
     explain       also compute SHAP feature importance (SPEC X); off by default
+    tune_threshold  classification: tune the decision cutoff(s) on out-of-fold
+                  predictions (SPEC K). True = for the training metric (f1_macro when that
+                  metric ignores the cutoff), or a metric name. Off by default
     """
     paradigm = Paradigm.parse(paradigm)
     spec = REGISTRY.get(paradigm, algorithm)
     spec.build()  # fail fast on a missing optional dependency, before starting Ray
     policy = device_policy(device)
     params = dict(params or {})
+    if tune_threshold and paradigm != Paradigm.CLASSIFICATION:
+        raise ValueError("tune_threshold is for classification only (SPEC K-1)")
 
     if not ray.is_initialized():
         ray.init(ignore_reinit_error=True, log_to_driver=verbose > 0)
@@ -186,6 +192,10 @@ def train(
             column_types=column_types, validation_size=validation_size, num_workers=num_workers,
             storage_path=storage_path, random_state=random_state, id_columns=id_columns,
         )
+        if tune_threshold:  # no out-of-fold predictions on this tier yet (SPEC K-7)
+            from .threshold import tune_model
+
+            tune_model(model, None, "auto" if tune_threshold is True else str(tune_threshold))
         return add_importance(model, X, target) if explain else model
 
     if target is not None:
@@ -207,6 +217,15 @@ def train(
         ids = []
     # Id columns stay in X: the model drops them as features and derives group
     # features from them (SPEC D-8, F-3).
+
+    threshold_metric = None
+    if tune_threshold and refit:
+        from ..core.targets import TargetEncoder
+        from .threshold import resolve_metric
+
+        threshold_metric = resolve_metric(TargetEncoder().fit(y, paradigm.value).task_, tune_threshold,
+                                          (tune_options.metric if tune_options else None)
+                                          or DEFAULT_METRIC[paradigm])
 
     n_folds = 0 if validation_data is not None else resolve_cv(cv, _rows(X))
     if n_folds:
@@ -292,6 +311,10 @@ def train(
         target=target_names, id_columns=ids if isinstance(X, pd.DataFrame) else [],
         validation=validation, oof=oof,
     )
+    if threshold_metric is not None:
+        from .threshold import tune_model
+
+        tune_model(model, y, threshold_metric[0], note=threshold_metric[1], random_state=random_state)
     if explain and refit:
         add_importance(model, X, None)
     return model

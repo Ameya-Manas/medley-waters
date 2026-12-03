@@ -65,6 +65,9 @@ def auto_train(
         raise ValueError(f"Unknown metric {metric!r}; options: {sorted(METRIC_MODES)}")
     train_kwargs.pop("refit", None)
     explain = bool(train_kwargs.pop("explain", False))
+    tune_threshold = train_kwargs.pop("tune_threshold", False)
+    if tune_threshold and paradigm != Paradigm.CLASSIFICATION:
+        raise ValueError("tune_threshold is for classification only (SPEC K-1)")
 
     distributed = train_kwargs.get("distributed") or (
         train_kwargs.get("distributed") is None and _is_distributed_input(X))
@@ -73,7 +76,8 @@ def auto_train(
         if not names:
             raise ValueError("No installed algorithm supports the distributed tier; "
                              'pip install "medley-waters[boosting]"')
-        model = train(paradigm, names[0], X, y, explain=explain, **train_kwargs)
+        model = train(paradigm, names[0], X, y, explain=explain, tune_threshold=tune_threshold,
+                      **train_kwargs)
         board = pd.DataFrame([{"algorithm": names[0], **model.metrics}])
         return model, board
 
@@ -81,6 +85,14 @@ def auto_train(
     if target is not None:
         cols = [target] if isinstance(target, str) else list(target)
         X, y = X.drop(columns=cols), (X[cols[0]] if len(cols) == 1 else X[cols])
+
+    threshold_metric = None
+    if tune_threshold:  # validate before the (long) comparison
+        from ..core.targets import TargetEncoder
+        from .threshold import resolve_metric
+
+        threshold_metric = resolve_metric(TargetEncoder().fit(y, paradigm.value).task_,
+                                          tune_threshold, metric)
 
     available = {s.name for s in REGISTRY.list(paradigm, available_only=True)}
     names = [n for n in (candidates or SHORTLIST[paradigm]) if candidates or n in available]
@@ -144,6 +156,15 @@ def auto_train(
         est = cloudpickle.loads(ray.get(_refit_one.remote(
             spec, best_single.params, build_opts, _features(best_single, X), y)))
         final = replace(best_single, estimator=est)
+
+    if threshold_metric is not None:  # SPEC K, on the final model (single or ensemble)
+        from .threshold import tune_model
+
+        d = tune_model(final, y, threshold_metric[0], note=threshold_metric[1],
+                       random_state=train_kwargs.get("random_state", 0))
+        if "scores_tuned" in d:
+            rows.append({"algorithm": f"{final.algorithm} + tuned threshold"
+                         + ("" if d["applied"] else " (not kept: no gain)"), **d["scores_tuned"]})
 
     if explain:  # SPEC X-5, on the final model only
         add_importance(final, X)
