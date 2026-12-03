@@ -18,8 +18,9 @@ from ..core import REGISTRY, Paradigm
 from .metrics import DEFAULT_METRIC, METRIC_MODES, extra_metrics
 from .model import TrainedModel
 from .ensemble import build_ensemble
-from .train import (TuneOptions, _is_distributed_input, add_importance, check_metric,
-                    resolve_target_transform, train)
+from .train import (TuneOptions, _is_distributed_input, add_importance, build_estimator,
+                    check_metric, refit_resources, resolve_target_transform, text_build_opts,
+                    train)
 from .validation import scores_from_oof
 
 LINEAR_TUNE_SAMPLES = 20  # linear models have one or two hyperparameters
@@ -112,6 +113,61 @@ def feature_check(paradigm: Paradigm, X, y, *, metric: str, available: set[str],
     return chosen, report
 
 
+TEXT_VARIANTS = ("both", "embeddings")  # tried against "tfidf" (SPEC N-2)
+TEXT_MODEL_ALGORITHM = "text_transformer"
+
+
+def text_check(paradigm: Paradigm, X, y, *, metric: str, available: set[str],
+               train_kwargs: dict) -> tuple[str, Optional[dict]]:
+    """SPEC N-2: keep sentence embeddings for free-text columns only if they help.
+
+    When the data has a free-text column and the ``text`` extra is installed, the
+    representations "both" (TF-IDF + embeddings) and "embeddings" are scored against
+    "tfidf" on the same folds with the reference models of F-10. The best is kept when
+    the average relative change of the two scores is an improvement; otherwise TF-IDF
+    stays. Returns (text_features for every later fit, report).
+    """
+    from ..data import detect_id_columns, infer_schema
+    from ..text.embed import default_model, embeddings_installed
+
+    if not isinstance(X, pd.DataFrame):
+        return "tfidf", None
+    model_name = train_kwargs.get("embedding_model") or default_model()
+    schema = infer_schema(X, train_kwargs.get("column_types"))
+    ids = train_kwargs.get("id_columns")
+    ids = set(ids if ids is not None else detect_id_columns(X))
+    texts = [c for c, t in schema.items() if t == "text" and c not in ids]
+    if not texts:
+        return "tfidf", None
+    if not embeddings_installed():
+        return "tfidf", {"chosen": "tfidf", "text_columns": texts,
+                         "note": 'sentence embeddings not installed: pip install "medley-waters[text]"'}
+    tree = next((n for n in TREE_REFERENCES if n in available), None)
+    refs = [n for n in (tree, LINEAR_REFERENCE[paradigm]) if n and n in available]
+    if not refs:
+        return "tfidf", None
+    opts = {k: v for k, v in train_kwargs.items() if k not in ("text_features", "embedding_model")}
+
+    def score(tf: str) -> dict[str, float]:
+        return {name: float(train(paradigm, name, X, y, refit=False, metric=metric,
+                                  text_features=tf, embedding_model=model_name,
+                                  **opts).metrics[metric]) for name in refs}
+
+    base = score("tfidf")
+    report: dict[str, Any] = {"metric": metric, "text_columns": texts, "embedding_model": model_name,
+                              "reference_models": refs, "scores": {"tfidf": base}, "gains": {}}
+    chosen, best_gain = "tfidf", 0.0
+    for tf in TEXT_VARIANTS:
+        scores = score(tf)
+        gain = float(np.mean([_relative_gain(scores[n], base[n], metric) for n in refs]))
+        report["scores"][tf] = scores
+        report["gains"][tf] = round(gain, 5)
+        if gain > best_gain:
+            chosen, best_gain = tf, gain
+    report["chosen"] = chosen
+    return chosen, report
+
+
 def _better(a: float, b: float, metric: str) -> bool:
     return a > b if METRIC_MODES[metric] == "max" else a < b
 
@@ -123,7 +179,7 @@ def _features(model: TrainedModel, X):
 
 @ray.remote
 def _refit_one(spec, params: dict, build_opts: dict, X, y) -> bytes:
-    return cloudpickle.dumps(spec.build(params, **build_opts).fit(X, y))
+    return cloudpickle.dumps(build_estimator(spec, params, build_opts).fit(X, y))
 
 
 def auto_train(
@@ -136,6 +192,7 @@ def auto_train(
     metric: Optional[str] = None,
     ensemble: bool = True,
     ensemble_size: int = 3,
+    text_model: Optional[str | bool] = None,
     **train_kwargs: Any,
 ) -> tuple[TrainedModel, pd.DataFrame]:
     """Compare a shortlist, optionally tune the winner, optionally ensemble the top
@@ -144,6 +201,9 @@ def auto_train(
     With cross-validation (the default up to 50k rows) every candidate shares the same
     folds, so their out-of-fold predictions can be ensembled (SPEC E). The ensemble is
     kept only if its out-of-fold score beats the best single model's.
+
+    text_model    also fine-tune a pretrained language model (SPEC N-6): True for the
+                  default model, or a Hugging Face model name. Off by default (slow on CPU)
     """
     paradigm = Paradigm.parse(paradigm)
     if metric is not None and METRIC_MODES.get(metric) is None:
@@ -179,7 +239,7 @@ def auto_train(
 
         profile = profile_regression_target(y)
     metric = metric or DEFAULT_METRIC[paradigm]
-    check_metric(paradigm, metric, profile)
+    check_metric(paradigm, metric, profile, y)
     extra = extra_metrics(paradigm, profile, metric)
     # SPEC Y: resolve once, so every candidate trains on the same target scale
     transform = resolve_target_transform(paradigm, train_kwargs.pop("target_transform", "auto"),
@@ -196,6 +256,13 @@ def auto_train(
 
     available = {s.name for s in REGISTRY.list(paradigm, available_only=True)}
     names = [n for n in (candidates or SHORTLIST[paradigm]) if candidates or n in available]
+    candidate_params: dict[str, dict] = {}
+    if text_model:  # SPEC N-6: opt-in, competes like any other candidate
+        REGISTRY.get(paradigm, TEXT_MODEL_ALGORITHM).build()  # fail fast without the extra
+        if TEXT_MODEL_ALGORITHM not in names:
+            names.append(TEXT_MODEL_ALGORITHM)
+        if isinstance(text_model, str):
+            candidate_params[TEXT_MODEL_ALGORITHM] = {"model_name": text_model}
     extra_losses: list[str] = []
     if not candidates and paradigm == Paradigm.REGRESSION:
         extra_losses = [n for n in loss_candidates(profile) if n in available]
@@ -208,12 +275,23 @@ def auto_train(
                                              train_kwargs=train_kwargs)
         train_kwargs["feature_engineering"] = chosen
 
+    # 0b. Free-text columns: TF-IDF, sentence embeddings or both (SPEC N-2).
+    from ..text.embed import resolve_text_features
+
+    text_report = None
+    tf = resolve_text_features(train_kwargs.get("text_features", "auto"))
+    if tf == "auto":
+        tf, text_report = text_check(paradigm, X, y, metric=metric, available=available,
+                                     train_kwargs=train_kwargs)
+    train_kwargs["text_features"] = tf
+
     # 1. Compare with default hyperparameters on the same validation scheme.
     models: dict[str, TrainedModel] = {}
     rows = []
     for name in names:
         try:
-            m = train(paradigm, name, X, y, refit=False, metric=metric, **train_kwargs)
+            m = train(paradigm, name, X, y, refit=False, metric=metric,
+                      params=candidate_params.get(name), **train_kwargs)
             models[name] = m
             rows.append({"algorithm": name, **m.metrics, "device": m.estimator.device_used_})
         except Exception as exc:  # keep the leaderboard going
@@ -230,7 +308,7 @@ def auto_train(
 
     # 2. Optional search on the winner.
     if tune_samples > 1:
-        tuned = train(paradigm, winner, X, y, refit=False,
+        tuned = train(paradigm, winner, X, y, refit=False, params=candidate_params.get(winner),
                       tune_options=TuneOptions(num_samples=tune_samples, metric=metric), **train_kwargs)
         rows.append({"algorithm": f"{winner} (tuned)", **tuned.metrics, "device": tuned.estimator.device_used_})
         if _better(tuned.metrics[metric], models[winner].metrics[metric], metric):
@@ -256,7 +334,10 @@ def auto_train(
                   "column_types": train_kwargs.get("column_types"),
                   "id_columns": models[winner].id_columns,
                   "feature_engineering": train_kwargs.get("feature_engineering", True),
-                  "target_transform": transform}
+                  "target_transform": transform,
+                  **text_build_opts(X, train_kwargs.get("text_features"),
+                                    train_kwargs.get("embedding_model"),
+                                    train_kwargs.get("column_types"))}
     best_single = models[winner]
     final: Optional[TrainedModel] = None
 
@@ -283,7 +364,7 @@ def auto_train(
     # 4. Refit the chosen single model on all data.
     if final is None:
         spec = REGISTRY.get(paradigm, winner)
-        est = cloudpickle.loads(ray.get(_refit_one.remote(
+        est = cloudpickle.loads(ray.get(_refit_one.options(**refit_resources(spec, build_opts)).remote(
             spec, best_single.params, build_opts, _features(best_single, X), y)))
         final = replace(best_single, estimator=est)
 
@@ -295,6 +376,7 @@ def auto_train(
                                 "extra_candidates": extra_losses, "losses_tried": tried,
                                 "target_transform": transform or "none"}
     final.feature_check = check_report
+    final.text_check = text_report
 
     if threshold_metric is not None:  # SPEC K, on the final model (single or ensemble)
         from .threshold import tune_model

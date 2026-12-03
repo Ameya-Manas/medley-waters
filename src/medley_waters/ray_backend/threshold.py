@@ -24,7 +24,7 @@ from ..core.targets import TargetEncoder
 
 # Metrics that depend on the predicted labels, per task, and their direction.
 LABEL_METRICS = {
-    "binary": {"accuracy": "max", "balanced_accuracy": "max", "f1_macro": "max"},
+    "binary": {"accuracy": "max", "balanced_accuracy": "max", "f1_macro": "max", "f1": "max"},
     "multiclass": {"accuracy": "max", "balanced_accuracy": "max", "f1_macro": "max"},
     "multilabel": {"accuracy": "max", "hamming_loss": "min", "f1_micro": "max",
                    "f1_macro": "max", "f1_samples": "max"},
@@ -84,9 +84,12 @@ def label_scores(task: str, Y: np.ndarray, pred: np.ndarray, n_classes: int) -> 
     recall = np.divide(tp, true_n, out=np.zeros_like(tp), where=present)
     f1_denom = true_n + pred_n
     f1 = np.divide(2 * tp, f1_denom, out=np.zeros_like(tp), where=f1_denom > 0)
-    return {"accuracy": float(tp.sum() / len(Y)),
-            "balanced_accuracy": float(recall[present].mean()),
-            "f1_macro": float(f1[f1_denom > 0].mean())}
+    out = {"accuracy": float(tp.sum() / len(Y)),
+           "balanced_accuracy": float(recall[present].mean()),
+           "f1_macro": float(f1[f1_denom > 0].mean())}
+    if k == 2:
+        out["f1"] = float(f1[1])
+    return out
 
 
 def _score(task: str, metric: str, Y, pred, n_classes: int) -> float:

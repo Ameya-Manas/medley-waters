@@ -1,6 +1,6 @@
 # Medley-Waters Specification
 
-Status: v0.10 draft · Scope: Regression and Classification (Clustering and RAG must
+Status: v0.11 draft · Scope: Regression and Classification (Clustering and RAG must
 follow the same contracts when they arrive).
 
 Each rule is numbered so tests and pull requests can cite it ("implements D-3").
@@ -50,7 +50,7 @@ from Python.
   | numeric | median imputation (+ missing indicator); standard scaling if the algorithm declares `needs_scaling` |
   | boolean | cast to 0/1 |
   | categorical | most-frequent imputation; one-hot (rare levels grouped) for `needs_scaling` algorithms, ordinal codes otherwise |
-  | text | TF-IDF (word 1–2-grams, capped vocabulary); reduced to dense SVD components when the algorithm does not accept sparse input |
+  | text | TF-IDF (word 1–2-grams, capped vocabulary); reduced to dense SVD components when the algorithm does not accept sparse input. Sentence embeddings instead or as well: section N |
   | datetime | year, month, day, day-of-week, hour, plus epoch seconds |
 - **D-3a Skewed numbers.** For algorithms that declare `needs_scaling` (linear, kernel,
   neural), a numeric column with no negative values, more than 10 distinct values and
@@ -172,6 +172,7 @@ training, prediction, ensembles and serving share it. `feature_engineering=False
   | `boosting` | xgboost, lightgbm, catboost (the Linux wheels of xgboost and catboost already contain CUDA support) |
   | `gpu` | `boosting`, plus `cuml-cu12` (GPU scikit-learn equivalents) and `torch` |
   | `neural` | `torch` (CPU or CUDA build, chosen by pip/index) |
+  | `text` | `sentence-transformers`, `transformers`, `torch` (section N). pip's default `torch` on Linux is the CUDA build; a CPU-only machine can install `torch` from the PyTorch CPU index first |
   | `all` | everything |
 - **I-3** `python -m medley_waters doctor` prints the detected hardware, the
   installed backends, and the exact `pip install` command that would enable the
@@ -213,7 +214,9 @@ training, prediction, ensembles and serving share it. `feature_engineering=False
 - **C-4 Metrics.** Binary and multi-class: accuracy, balanced accuracy, F1 macro, log
   loss, ROC AUC. Multi-label: subset accuracy (reported as `accuracy`), Hamming loss,
   F1 micro, F1 macro, F1 samples, ROC AUC macro. The default tuning metric is F1 macro
-  for all three.
+  for all three. Binary also reports `f1`: the F1 of the second class (e.g. `1`, `True`,
+  `yes`), the "F1 score" of most competitions. `--metric f1` (and `--tune-threshold f1`)
+  select on it; on a multi-class or multi-label target it MUST be refused before training.
 - **C-5 Distributed tier.** Binary and multi-class only for now. Multi-label on the
   distributed tier MUST raise an error that says so.
 - Labels unseen in training: at prediction time they cannot occur. In multi-label
@@ -396,6 +399,58 @@ training, prediction, ensembles and serving share it. `feature_engineering=False
   `--metric rmsle` when errors are judged relative to the value. Selection is unchanged
   unless the user asks.
 
+## 7g. Text (N)
+
+Free-text columns (D-2) get two optional upgrades over TF-IDF. Both need the `text` extra
+(I-2). Without it, and on data with no free-text column, everything runs exactly as before.
+
+- **N-1 Representations.** `text_features` (`--text-features`) is `tfidf` (D-3),
+  `embeddings` (a pretrained sentence-embedding model turns each text into one dense,
+  L2-normalised vector; standard-scaled for `needs_scaling` algorithms) or `both` (the
+  two side by side). `embedding_model` (`--embedding-model`, env `MW_EMBEDDING_MODEL`)
+  names any Hugging Face sentence-transformers model; default `BAAI/bge-small-en-v1.5`
+  (384 dimensions, fast on a CPU). `auto` (default) means `tfidf` for `train` and the
+  check of N-2 for `auto_train`. Asking for `embeddings` or `both` without the extra MUST
+  fail with the install command.
+- **N-2 Text check.** `auto_train` with `text_features="auto"`, a free-text column (id
+  columns aside) and the extra installed scores `both` and `embeddings` against `tfidf`
+  on the same folds with the reference models of F-10 (one tree model, one linear). The
+  variant with the largest average relative gain is kept if that gain is positive;
+  otherwise TF-IDF stays. Every later fit (comparison, tuning, ensemble, refit) uses the
+  result. Without a text column nothing extra is trained. The report (scores, gains,
+  choice) is `info()["text_check"]` and `mw train` prints one line about it.
+- **N-3 Encode once.** The embedding model is pretrained and never fitted on the data, so
+  a text's vector depends only on the text. The driver encodes every training text once,
+  with all its threads, and ships the vectors to the Ray workers through the object
+  store; folds, trials and refits reuse them. New texts (prediction, serving) are encoded
+  when they arrive.
+- **N-4 Persistence.** A saved model stores the embedding model's name, not its weights:
+  they load from the Hugging Face cache (downloaded once) the first time the model
+  transforms data, on a GPU when the process has one (H-2).
+- **N-5 Visibility.** `info()["text_features"]` says how text became features
+  (`{"features": "both", "model": ...}`, or the fine-tuned model of N-6); `None` when
+  the data has no free-text column.
+- **N-6 Fine-tuned language model.** `text_transformer` (classification and regression,
+  every task of section C) fine-tunes a pretrained encoder (default `distilroberta-base`,
+  any Hugging Face name via `model_name` / `MW_TEXT_MODEL`) end to end: linear warm-up
+  and decay, AdamW, 2 epochs, sequences cut at 128 tokens. Each row becomes one string:
+  a single input column as is, several as `col: value | col: value` with free-text
+  columns first and missing values left out, so keywords and categories reach the model
+  too. Id columns (D-8) are left out. It is **opt-in**: `auto_train(text_model=True or
+  NAME)` / `mw train --text-model [NAME]` adds it to the candidates, where it competes on
+  the same folds, may join the ensemble (E), and is kept only if it wins (E-3). Without
+  that flag the shortlist is unchanged. `--algorithm text_transformer` trains it alone.
+- **N-7 Hardware.** It uses a GPU when the trial has one (H-2, H-3), with bf16 or fp16
+  mixed precision, and falls back to the CPU (H-4). Because it is heavy, its trials and
+  refits ask Ray for every CPU of a node (`AlgorithmSpec.whole_node`) and use them all as
+  threads. Refit tasks of every algorithm (single winner and ensemble members) request a
+  GPU when the trials had one.
+- **N-8 Persistence.** The fine-tuned weights and tokenizer are saved inside the model,
+  so prediction and serving need no download; they load on a GPU only where one is
+  available (S-3).
+- **N-9 Distributed tier.** Neither embeddings nor the language model run on the
+  distributed tier yet; text there stays TF-IDF.
+
 ## 8. Serving (S)
 
 - **S-1** One Ray Serve deployment serves any `TrainedModel`.
@@ -446,9 +501,9 @@ training, prediction, ensembles and serving share it. `feature_engineering=False
 - **L-9 Clusters.** `--ray-address` connects `train`, `predict` and `serve` to an
   existing Ray cluster. Without it, a local Ray instance is started.
 
-## 10. Out of scope for v0.7
+## 10. Out of scope for v0.11
 
-A graphical UI (planned after the CLI), neural tabular models (FT-Transformer, TabM, TabPFN v2), text embeddings from
-transformer models (the planned upgrade to TF-IDF for D-3), Optuna search and ASHA,
+A graphical UI (planned after the CLI), neural tabular models (FT-Transformer, TabM, TabPFN v2),
+text features and language models on the distributed tier (N-9), Optuna search and ASHA,
 experiment tracking, multi-output regression, multi-label on the distributed tier.
 Each will be added as a numbered rule before it is built.

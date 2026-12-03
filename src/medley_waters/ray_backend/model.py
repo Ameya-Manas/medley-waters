@@ -52,6 +52,8 @@ class TrainedModel:
     target_profile: Optional[dict[str, Any]] = None
     # Which optional feature groups cross-validation kept (SPEC F-10)
     feature_check: Optional[dict[str, Any]] = None
+    # How free-text columns became features, and what the check compared (SPEC N-2)
+    text_check: Optional[dict[str, Any]] = None
     versions: dict[str, str] = field(default_factory=_versions)
 
     @property
@@ -185,6 +187,8 @@ class TrainedModel:
             "target_transform": getattr(self.estimator, "target_transform", None)
             or _member_transform(self.estimator),
             "feature_check": self.feature_check,
+            "text_features": _text_features(self.estimator),
+            "text_check": self.text_check,
             "params": self.params,
             "metrics": self.metrics,
             "features": self.estimator.feature_names_,
@@ -246,7 +250,7 @@ class TrainedModel:
             oof=np.load(directory / "oof.npy") if (directory / "oof.npy").exists() else None,
             explanation=explanation, background=background, decision=meta.get("threshold"),
             target_profile=meta.get("target_profile"), feature_check=meta.get("feature_check"),
-            versions=meta.get("versions", {}),
+            text_check=meta.get("text_check"), versions=meta.get("versions", {}),
         )
 
 
@@ -271,3 +275,23 @@ def _explanation_summary(exp: Optional[dict[str, Any]], top: int = 10) -> Option
 
 def _jsonable(obj: Any) -> Any:
     return json.loads(json.dumps(obj, default=str))
+
+
+def _text_features(est) -> Optional[dict[str, Any]]:
+    """SPEC N-5: how text columns are represented, e.g. {"features": "both", "model": ...}.
+    None when the model has no free-text column."""
+    members = getattr(est, "members", None)
+    if members:
+        parts = [p for p in (_text_features(m) for m in members) if p]
+        return parts[0] if parts and all(p == parts[0] for p in parts) else (parts or None)
+    lm = getattr(est, "language_model", None)
+    if lm:
+        return {"features": "fine-tuned language model", "model": lm}
+    schema = getattr(est, "schema_", None) or {}
+    if "text" not in schema.values():
+        return None
+    tf = getattr(est, "text_features", "tfidf")
+    out = {"features": tf}
+    if tf in ("embeddings", "both"):
+        out["model"] = getattr(est, "embedding_model", None)
+    return out

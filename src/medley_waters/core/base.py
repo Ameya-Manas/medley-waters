@@ -104,6 +104,8 @@ class SklearnStyleEstimator(Estimator):
         id_columns: Optional[list[str]] = None,
         feature_engineering: Any = True,
         target_transform: Optional[str] = None,
+        text_features: str = "tfidf",
+        embedding_model: Optional[str] = None,
         **params: Any,
     ) -> None:
         super().__init__(**params)
@@ -119,6 +121,9 @@ class SklearnStyleEstimator(Estimator):
         self.id_columns = list(id_columns or [])
         self.feature_engineering = feature_engineering
         self.target_transform = target_transform  # "log": train on log1p(y) (SPEC Y)
+        # SPEC N-1: "tfidf" (D-3), "embeddings" or "both"; "auto" is resolved by auto_train
+        self.text_features = "tfidf" if text_features in (None, "auto") else text_features
+        self.embedding_model = embedding_model
         self.builder_ = None
         self.model_ = None
         self.prep_ = None
@@ -159,7 +164,8 @@ class SklearnStyleEstimator(Estimator):
             skew = feature_options(getattr(self, "feature_engineering", True))["skew"]
             self.prep_ = build_preprocessor(
                 self.schema_, needs_scaling=self.needs_scaling, accepts_sparse=self.accepts_sparse,
-                skew_fix=skew,
+                skew_fix=skew, text_features=getattr(self, "text_features", "tfidf"),
+                embedding_model=getattr(self, "embedding_model", None),
             )
             return self.prep_.fit_transform(X)
         return self.prep_.transform(X) if self.prep_ is not None else X

@@ -118,6 +118,8 @@ def scores_from_oof(encoder: TargetEncoder, y, oof: np.ndarray, extra=()) -> dic
     out = {"accuracy": float(skm.accuracy_score(Y, pred)),
            "balanced_accuracy": float(skm.balanced_accuracy_score(Y, pred)),
            "f1_macro": float(skm.f1_score(Y, pred, average="macro"))}
+    if len(encoder.classes_) == 2:
+        out["f1"] = float(skm.f1_score(Y, pred))
     P = np.clip(oof, 1e-15, 1)
     P = P / P.sum(axis=1, keepdims=True)
     labels = list(range(len(encoder.classes_)))
