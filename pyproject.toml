@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "medley-waters"
-version = "0.5.0"
+version = "0.6.0"
 description = "ML Algo Junction: pick the algorithm that fits your application; train and serve it on Ray."
 requires-python = ">=3.10"
 dependencies = [
@@ -16,13 +16,18 @@ dependencies = [
   "pyarrow",
   "cloudpickle",
   "fsspec",
+  # Neural tabular models, part of the core (SPEC M). On Linux pip's default torch is the
+  # CUDA build; a CPU-only machine can install torch from the PyTorch CPU index first.
+  "torch>=2.3",
+  "tabicl>=2.2,<3",
+  "tabm>=0.0.3,<0.1",
 ]
 
 [project.optional-dependencies]
 # Linux wheels of xgboost and catboost already include CUDA, so "boosting" uses a
 # GPU whenever one is present. "gpu" adds the GPU-only libraries on top.
 boosting = ["xgboost>=2.1", "lightgbm>=4.0", "catboost>=1.2"]
-neural = ["torch>=2.3"]
+neural = []  # kept so old install commands work: the neural models are now in the core
 gpu = [
   "medley-waters[boosting,neural]",
   "cuml-cu12>=25.0; platform_system == 'Linux'",  # GPU scikit-learn equivalents (RAPIDS)
