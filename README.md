@@ -60,9 +60,7 @@ Free-text columns (reviews, tweets, descriptions) get two optional upgrades from
   ensemble, and is kept only if it wins. It uses a GPU automatically and is slow without
   one (minutes per fold on a CPU even for a few thousand short texts).
 
-For a CPU-only machine, install the small CPU build of PyTorch first:
-`pip install torch --index-url https://download.pytorch.org/whl/cpu`, then
-`pip install "medley-waters[text]"`. On a GPU machine the plain install is enough.
+PyTorch itself comes with the core install (see the install commands under Python below).
 
 Binary targets also report `f1`, the F1 of the positive (second) class, which is what
 most competitions call "F1": `--metric f1 --tune-threshold` optimises it directly.
@@ -97,6 +95,20 @@ cross-validated score of a tree and a linear reference model (`--no-feature-chec
 skip), and the best linear model always joins the ensemble candidates, kept only if the
 blend beats the best single model.
 
+Neural tabular models are part of the core install and compete in `--algorithm auto`
+like every other candidate (same folds, kept or blended only if they help):
+
+- **TabICL v2** (`tabicl`), a pretrained tabular foundation model. It learns from your
+  rows in context, with no training, and is strongest on small and medium data. Its
+  weights (BSD-3) download once from Hugging Face.
+- **TabM** (`tabm`), one network holding an ensemble of 32 MLPs, trained with early
+  stopping. Scales to large data.
+
+Both use a GPU when one is present. On a CPU, auto mode adds TabICL up to 3,000 rows and
+TabM up to 20,000 rows, so runs stay bounded (100k and 1M rows with a GPU). `--neural on`
+adds them whatever the size, `--neural off` leaves them out, and `--algorithm tabicl`
+or `--algorithm tabm` trains one alone.
+
 Example (Kaggle House Prices, scored on RMSE of log price):
 
 ```bash
@@ -119,7 +131,12 @@ model.save("artifacts/churn")
 mw.serve("artifacts/churn", name="churn")            # Ray Serve: POST /churn
 ```
 
+PyTorch is part of the core install (for the neural tabular models). On Linux, pip's
+default PyTorch is the CUDA build (2-3 GB); on a CPU-only Linux machine install the CPU
+build first (Windows and macOS get the small CPU build by default):
+
 ```bash
+pip install torch --index-url https://download.pytorch.org/whl/cpu   # CPU-only Linux
 pip install -e ".[boosting,dev]"    # CPU machine
 pip install -e ".[gpu,dev]"         # NVIDIA GPU machine (adds cuML and PyTorch)
 python -m medley_waters doctor      # shows GPUs found and what to install
@@ -128,7 +145,7 @@ python -m medley_waters doctor      # shows GPUs found and what to install
 Full install (every optional feature) from a fresh clone:
 
 ```bash
-# CPU machine: the CPU build of PyTorch first, then everything except cuML
+# CPU machine: the CPU build of PyTorch first (Linux), then everything except cuML
 pip install torch --index-url https://download.pytorch.org/whl/cpu
 pip install -e ".[boosting,explain,text,excel,cloud,dev]"
 
@@ -164,6 +181,11 @@ src/medley_waters/
   algorithms/
     regression.py     built-in regression algorithms (one AlgorithmSpec each)
     classification.py built-in classification algorithms
+    neural.py         TabICL and TabM for both paradigms (SPEC M)
+  neural/
+    tabicl_model.py   TabICL wrapper: device, threads, small saved models
+    tabm_model.py     TabM training loop (early stopping, time budget)
+    common.py         auto-mode row limits (--neural), shared torch helpers
   data/
     schema.py         any input -> DataFrame; column type inference
     preprocess.py     type-aware pipeline (impute, encode, TF-IDF, dates)
@@ -221,7 +243,7 @@ share one code path. Pointing `ray.init(address=...)` at a cluster scales it out
 | Gradient boosting | hist_gradient_boosting, xgboost, lightgbm, catboost* | same |
 | Other losses | lightgbm_tweedie, xgboost_tweedie, lightgbm_huber, xgboost_huber* | |
 | Kernel | svr | svc |
-| Neural | mlp (sklearn placeholder) | mlp (sklearn placeholder) |
+| Neural | tabicl, tabm, mlp (sklearn) | same |
 | Language model | text_transformer** | text_transformer** |
 
 \* optional install (`.[boosting]`); shows `available: false` until installed.
@@ -237,16 +259,16 @@ share one code path. Pointing `ray.init(address=...)` at a cluster scales it out
 - **Binary, multi-class and multi-label** classification, detected from the labels.
   Multi-label takes a list of labels per row (`[["news", "tech"], []]`), a 0/1 matrix,
   or several target columns (`target=["red", "blue"]`), and works with every
-  classifier (natively for random forest, XGBoost and MLP; one model per label otherwise).
+  classifier (natively for random forest, XGBoost, MLP and TabM; one model per label otherwise).
 - **Large data:** Ray Datasets, file paths, or data over 2 GB go to Ray Train
   (distributed XGBoost now, LightGBM next).
 - **GPU:** `device="auto"` (default) uses a GPU when Ray has one and the algorithm has a
-  GPU build (XGBoost, CatBoost, LightGBM-GPU, cuML for scikit-learn models). If a GPU fit
+  GPU build (XGBoost, CatBoost, LightGBM-GPU, cuML for scikit-learn models, TabICL, TabM). If a GPU fit
   fails it retries on the CPU and records why. `MW_DEVICE=cpu` turns GPUs off everywhere.
 
 ## Roadmap (proposed)
-- **Neural tabular (PyTorch):** FT-Transformer, TabM, and TabPFN v2 (foundation
-  model, strong on small data), trained with Ray Train `TorchTrainer` for multi-GPU.
+- **Neural tabular on the distributed tier:** TabM with Ray Train `TorchTrainer` for
+  multi-GPU; more foundation models as permissive licences appear.
 - **Distributed LightGBM** and hyperparameter search on the distributed tier.
 - Text embeddings and language models on the distributed tier.
 - **Smarter search:** Optuna or HyperOpt search plus ASHA early stopping.

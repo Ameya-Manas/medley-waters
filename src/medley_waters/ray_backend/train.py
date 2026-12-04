@@ -333,7 +333,9 @@ def train(
         trainable,
         param_space=space,
         tune_config=tune.TuneConfig(
-            metric=metric, mode=mode, num_samples=opts.num_samples,
+            metric=metric, mode=mode,
+            # nothing to search (a pretrained model, SPEC M-2): one trial, not N identical ones
+            num_samples=opts.num_samples if space != dict(params) or tune_options is None else 1,
             max_concurrent_trials=opts.max_concurrent_trials,
             time_budget_s=opts.time_budget_s, **opts.extra,
         ),

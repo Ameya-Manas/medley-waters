@@ -1,6 +1,6 @@
 # Medley-Waters Specification
 
-Status: v0.11 draft · Scope: Regression and Classification (Clustering and RAG must
+Status: v0.12 draft · Scope: Regression and Classification (Clustering and RAG must
 follow the same contracts when they arrive).
 
 Each rule is numbered so tests and pull requests can cite it ("implements D-3").
@@ -165,13 +165,15 @@ training, prediction, ensembles and serving share it. `feature_engineering=False
 ## 4. Installation (I)
 
 - **I-1** `pip install medley-waters` installs a CPU-complete core: Ray (Train, Tune,
-  Serve, Data), scikit-learn, pandas, NumPy, SciPy.
+  Serve, Data), scikit-learn, pandas, NumPy, SciPy, and the neural tabular models of
+  section M (PyTorch, `tabicl`, `tabm`). pip's default PyTorch on Linux is the CUDA
+  build; a CPU-only machine can install it from the PyTorch CPU index first.
 - **I-2** Extras:
   | Extra | Adds |
   |---|---|
   | `boosting` | xgboost, lightgbm, catboost (the Linux wheels of xgboost and catboost already contain CUDA support) |
   | `gpu` | `boosting`, plus `cuml-cu12` (GPU scikit-learn equivalents) and `torch` |
-  | `neural` | `torch` (CPU or CUDA build, chosen by pip/index) |
+  | `neural` | nothing since section M put PyTorch in the core; kept so old commands work |
   | `text` | `sentence-transformers`, `transformers`, `torch` (section N). pip's default `torch` on Linux is the CUDA build; a CPU-only machine can install `torch` from the PyTorch CPU index first |
   | `all` | everything |
 - **I-3** `python -m medley_waters doctor` prints the detected hardware, the
@@ -451,6 +453,45 @@ Free-text columns (D-2) get two optional upgrades over TF-IDF. Both need the `te
 - **N-9 Distributed tier.** Neither embeddings nor the language model run on the
   distributed tier yet; text there stays TF-IDF.
 
+## 7h. Neural tabular models (M)
+
+Two neural models join every regression and classification task (every task of section
+C). They are part of the core install (I-1) and compete in auto mode by default.
+
+- **M-1 Algorithms.** `tabicl` and `tabm`, family `neural`, registered for both
+  paradigms. Both take the dense, scaled features of D-3 (one-hot categories, TF-IDF
+  reduced by SVD), use a GPU when the trial has one (H-2, H-3) and fall back to the CPU
+  (H-4). Their trials and refits use every CPU of a node (`whole_node`, N-7).
+- **M-2 TabICL.** TabICL v2 (Inria; code and weights BSD-3-Clause) is a pretrained
+  tabular foundation model: `fit` keeps the training rows as context and prediction is
+  one forward pass, with no training and nothing to tune (`tunable: false`). It uses 4
+  ensemble views on a CPU and 8 on a GPU (`n_estimators` overrides). Above 10 classes it
+  uses TabICL's many-class mode; multi-label is one model per label (C-2). The
+  checkpoint downloads once from Hugging Face. Chosen over TabPFN, whose weights since
+  v2.5 are non-commercial and gated.
+- **M-3 TabM.** TabM (Apache-2.0) is one network holding `k = 32` MLPs that share most
+  weights, all trained at once, each on its own loss; the prediction is their average.
+  Defaults: 3 blocks, width 256 on a CPU and 512 on a GPU, dropout 0.1, AdamW (learning
+  rate 2e-3, weight decay 3e-4), batch 256 (larger above 50k rows). 15% of the training
+  rows are held out for early stopping (patience 16 epochs, at most 200) on the averaged
+  prediction's loss, and the best epoch's weights are kept. Each fit stops after a time
+  budget (`time_limit`, default 5 minutes on a CPU, 30 on a GPU) so a CPU run stays
+  bounded. Multi-label is native. Learning rate, weight decay, dropout, depth and width
+  are tunable (`--tune N`).
+- **M-4 Auto mode.** `auto_train(neural=...)` / `mw train --neural auto|on|off`
+  (default: env `MW_NEURAL`, else `auto`). `auto` adds each model when the data has at
+  most its row limit: TabICL 3,000 rows on a CPU and 100,000 with a GPU; TabM 20,000 on
+  a CPU and 1,000,000 with a GPU (`MW_NEURAL_MAX_ROWS="tabicl=N,tabm=N"` overrides). A
+  model left out appears in the leaderboard with the reason. `on` adds both whatever the
+  size; `off` never. They compete on the same folds as every candidate (V-2), can join
+  the ensemble (E) and are kept only if they win (E-3), so on data where they do not
+  help the result is unchanged. With `--candidates` only the named algorithms run.
+  The distributed tier does not use them.
+- **M-5 Persistence.** TabM saves its weights inside the model. TabICL saves its
+  training context and reloads the pretrained weights from the local Hugging Face cache
+  (downloaded once), so a saved model stays small. Both load on a GPU only where one is
+  available (S-3).
+
 ## 8. Serving (S)
 
 - **S-1** One Ray Serve deployment serves any `TrainedModel`.
@@ -501,9 +542,10 @@ Free-text columns (D-2) get two optional upgrades over TF-IDF. Both need the `te
 - **L-9 Clusters.** `--ray-address` connects `train`, `predict` and `serve` to an
   existing Ray cluster. Without it, a local Ray instance is started.
 
-## 10. Out of scope for v0.11
+## 10. Out of scope for v0.12
 
-A graphical UI (planned after the CLI), neural tabular models (FT-Transformer, TabM, TabPFN v2),
+A graphical UI (planned after the CLI), neural tabular models on the distributed tier, TabPFN
+(its current weights are non-commercial and need a sign-in token),
 text features and language models on the distributed tier (N-9), Optuna search and ASHA,
 experiment tracking, multi-output regression, multi-label on the distributed tier.
 Each will be added as a numbered rule before it is built.

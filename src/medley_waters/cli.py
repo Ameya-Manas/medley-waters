@@ -223,7 +223,8 @@ def cmd_train(args) -> int:
                                      tune_samples=args.tune, metric=args.metric,
                                      ensemble=not args.no_ensemble, ensemble_size=args.ensemble_size,
                                      feature_check=not args.no_feature_check,
-                                     text_model=_text_model_option(args.text_model), **common)
+                                     text_model=_text_model_option(args.text_model),
+                                     neural=args.neural, **common)
     else:
         tune = mw.TuneOptions(num_samples=args.tune, metric=args.metric) if args.tune > 1 else None
         _print(args, f"Training {task}/{args.algorithm} ...")
@@ -562,6 +563,11 @@ def build_parser() -> argparse.ArgumentParser:
     t.add_argument("--text-model", nargs="?", const="default", metavar="NAME",
                    help="also fine-tune a pretrained language model (default distilroberta-base, "
                         "or a Hugging Face NAME) as a candidate. Slow without a GPU")
+    t.add_argument("--neural", choices=("auto", "on", "off"), default=None,
+                   help="neural tabular models TabICL and TabM as auto-mode candidates. auto "
+                        "(default): each up to its row limit (CPU: TabICL 3k rows, TabM 20k; "
+                        "GPU: 100k, 1M); on: whatever the size; off: never. Default: env MW_NEURAL, "
+                        "else auto")
     t.add_argument("--categorical-columns", help="force these columns to be treated as categories")
     t.add_argument("--column-type", action="append", metavar="COL=TYPE",
                    help="override a column type (numeric, boolean, categorical, text, datetime)")

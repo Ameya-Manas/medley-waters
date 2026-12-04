@@ -168,6 +168,13 @@ def text_check(paradigm: Paradigm, X, y, *, metric: str, available: set[str],
     return chosen, report
 
 
+def _n_rows(X) -> int:
+    try:
+        return int(X.shape[0])
+    except AttributeError:
+        return len(X)
+
+
 def _better(a: float, b: float, metric: str) -> bool:
     return a > b if METRIC_MODES[metric] == "max" else a < b
 
@@ -193,6 +200,7 @@ def auto_train(
     ensemble: bool = True,
     ensemble_size: int = 3,
     text_model: Optional[str | bool] = None,
+    neural: Any = None,
     **train_kwargs: Any,
 ) -> tuple[TrainedModel, pd.DataFrame]:
     """Compare a shortlist, optionally tune the winner, optionally ensemble the top
@@ -204,6 +212,9 @@ def auto_train(
 
     text_model    also fine-tune a pretrained language model (SPEC N-6): True for the
                   default model, or a Hugging Face model name. Off by default (slow on CPU)
+    neural        neural tabular models TabICL and TabM (SPEC M-4): "auto" adds each one up
+                  to its row limit, "on" adds them whatever the size, "off" never. None
+                  (default): env MW_NEURAL, else "auto"
     """
     paradigm = Paradigm.parse(paradigm)
     if metric is not None and METRIC_MODES.get(metric) is None:
@@ -263,6 +274,15 @@ def auto_train(
             names.append(TEXT_MODEL_ALGORITHM)
         if isinstance(text_model, str):
             candidate_params[TEXT_MODEL_ALGORITHM] = {"model_name": text_model}
+    neural_notes: list[dict] = []
+    if not candidates:  # SPEC M-4: the neural tabular models compete like any other
+        from ..devices import cluster_gpus, device_policy
+        from ..neural import neural_candidates
+
+        on_gpu = device_policy(train_kwargs.get("device", "auto")) != "cpu" and cluster_gpus() > 0
+        extra_neural, neural_notes = neural_candidates(neural, _n_rows(X), on_gpu=on_gpu,
+                                                       available=available)
+        names += [n for n in extra_neural if n not in names]
     extra_losses: list[str] = []
     if not candidates and paradigm == Paradigm.REGRESSION:
         extra_losses = [n for n in loss_candidates(profile) if n in available]
@@ -287,7 +307,7 @@ def auto_train(
 
     # 1. Compare with default hyperparameters on the same validation scheme.
     models: dict[str, TrainedModel] = {}
-    rows = []
+    rows = list(neural_notes)
     for name in names:
         try:
             m = train(paradigm, name, X, y, refit=False, metric=metric,
@@ -306,19 +326,24 @@ def auto_train(
 
     winner = min(models, key=rank)
 
-    # 2. Optional search on the winner.
-    if tune_samples > 1:
-        tuned = train(paradigm, winner, X, y, refit=False, params=candidate_params.get(winner),
+    # 2. Optional search on the winner. A pretrained model has nothing to tune (TabICL,
+    # SPEC M-2), so the search goes to the best model that has a search space.
+    tunable = [n for n in sorted(models, key=rank) if REGISTRY.get(paradigm, n).search_space]
+    tune_name = tunable[0] if tunable else None
+    if tune_samples > 1 and tune_name:
+        tuned = train(paradigm, tune_name, X, y, refit=False, params=candidate_params.get(tune_name),
                       tune_options=TuneOptions(num_samples=tune_samples, metric=metric), **train_kwargs)
-        rows.append({"algorithm": f"{winner} (tuned)", **tuned.metrics, "device": tuned.estimator.device_used_})
-        if _better(tuned.metrics[metric], models[winner].metrics[metric], metric):
-            models[winner] = tuned
+        rows.append({"algorithm": f"{tune_name} (tuned)", **tuned.metrics,
+                     "device": tuned.estimator.device_used_})
+        if _better(tuned.metrics[metric], models[tune_name].metrics[metric], metric):
+            models[tune_name] = tuned
+            winner = min(models, key=rank)
 
     # 2b. SPEC E-6: the best linear model always joins the ensemble candidates, because
     # its errors differ most from the trees'. Tuned too when the winner is.
     linear = [n for n in sorted(models, key=rank) if REGISTRY.get(paradigm, n).family == "linear"]
     blend_linear = linear[0] if linear and ensemble and ensemble_size > 1 else None
-    if blend_linear and tune_samples > 1 and blend_linear != winner:
+    if blend_linear and tune_samples > 1 and blend_linear != tune_name:
         try:
             tuned = train(paradigm, blend_linear, X, y, refit=False,
                           tune_options=TuneOptions(num_samples=min(tune_samples, LINEAR_TUNE_SAMPLES),
