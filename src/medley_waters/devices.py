@@ -123,6 +123,9 @@ def backends() -> dict[str, dict[str, Any]]:
                         "cuda_build": torch.version.cuda is not None}
     else:
         out["torch"] = {"installed": False}
+    # SPEC N: text embeddings and fine-tuned language models ("text" extra)
+    out["sentence_transformers"] = {"installed": has("sentence_transformers")}
+    out["transformers"] = {"installed": has("transformers")}
     return out
 
 

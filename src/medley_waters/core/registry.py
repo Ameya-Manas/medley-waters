@@ -59,6 +59,9 @@ class AlgorithmSpec:
     gpu: Optional[GpuSupport] = None
     # Regression training loss (SPEC G-2): "squared_error", "tweedie", "huber", ...
     loss: str = ""
+    # A heavy model (a language model) whose trials and refits take every CPU of a node,
+    # so its threads are not capped at one (SPEC N-7)
+    whole_node: bool = False
 
     @property
     def key(self) -> str:
@@ -101,7 +104,8 @@ class AlgorithmSpec:
         }
 
 
-_PIP_NAMES = {"sklearn": "scikit-learn", "cuml": "cuml-cu12"}
+_PIP_NAMES = {"sklearn": "scikit-learn", "cuml": "cuml-cu12",
+              "transformers": '"medley-waters[text]"', "sentence_transformers": '"medley-waters[text]"'}
 
 
 def _json(v: Any) -> Any:

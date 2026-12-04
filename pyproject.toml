@@ -28,7 +28,11 @@ gpu = [
   "cuml-cu12>=25.0; platform_system == 'Linux'",  # GPU scikit-learn equivalents (RAPIDS)
 ]
 explain = ["shap>=0.46", "matplotlib"]  # SHAP explanations (mw train/predict --explain)
-all = ["medley-waters[gpu,explain]"]
+# Text: sentence embeddings for free-text columns and fine-tuned language models (SPEC N).
+# torch comes from pip's default index (CUDA build on Linux); for a CPU-only machine
+# install torch from https://download.pytorch.org/whl/cpu first (see README).
+text = ["sentence-transformers>=3.0", "transformers>=4.40", "torch>=2.3"]
+all = ["medley-waters[gpu,explain,text]"]
 excel = ["openpyxl"]
 cloud = ["s3fs", "gcsfs", "adlfs"]
 dev = ["pytest", "requests", "shap>=0.46", "matplotlib"]

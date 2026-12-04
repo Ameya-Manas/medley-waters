@@ -16,6 +16,7 @@ mw predict mw-models/<model> test.csv --ids-only -o submission.csv   # id column
 mw train data.csv --target price --explain                    # + SHAP feature importance and charts
 mw predict mw-models/<model> test.csv --explain -o explained.csv   # + each column's SHAP contribution
 mw train data.csv --target churned --tune-threshold           # tune the decision cutoff (classification)
+mw train tweets.csv --target target --metric f1 --text-model   # + a fine-tuned language model (text)
 mw serve mw-models/<model> --port 8000
 mw info mw-models/<model>   |   mw algorithms   |   mw doctor
 ```
@@ -43,6 +44,28 @@ label for multi-label, and class weights for multi-class. It optimises `--metric
 (`--tune-threshold accuracy`). The rule is kept only if it also wins on held-out
 out-of-fold rows, and `mw predict` and `mw serve` apply it. It needs cross-validation,
 so it does nothing with `--cv 0`.
+
+Free-text columns (reviews, tweets, descriptions) get two optional upgrades from the
+`text` extra (`pip install "medley-waters[text]"`). Without it, text is TF-IDF as before.
+
+- **Sentence embeddings, automatic.** With the extra installed, `--algorithm auto`
+  scores TF-IDF, sentence embeddings (`BAAI/bge-small-en-v1.5`, fast on a CPU) and both
+  together on the same folds, and keeps embeddings only if they win. `--text-features
+  tfidf|embeddings|both` chooses yourself, `--embedding-model NAME` picks another
+  Hugging Face model. Each text is encoded once per run.
+- **A fine-tuned language model, opt-in.** `--text-model` (default `distilroberta-base`,
+  or `--text-model NAME`) adds a pretrained language model, fine-tuned on your rows, to
+  the comparison. Every row is written as text (`text: ... | keyword: ... | location:
+  ...`), so the other columns help too. It competes on the same folds, can join the
+  ensemble, and is kept only if it wins. It uses a GPU automatically and is slow without
+  one (minutes per fold on a CPU even for a few thousand short texts).
+
+For a CPU-only machine, install the small CPU build of PyTorch first:
+`pip install torch --index-url https://download.pytorch.org/whl/cpu`, then
+`pip install "medley-waters[text]"`. On a GPU machine the plain install is enough.
+
+Binary targets also report `f1`, the F1 of the positive (second) class, which is what
+most competitions call "F1": `--metric f1 --tune-threshold` optimises it directly.
 
 Regression targets are profiled before training. When the target is non-negative with
 many zeros (clicks, claims, sales), the comparison also tries Tweedie-loss LightGBM and
@@ -174,14 +197,16 @@ share one code path. Pointing `ray.init(address=...)` at a cluster scales it out
 | Other losses | lightgbm_tweedie, xgboost_tweedie, lightgbm_huber, xgboost_huber* | |
 | Kernel | svr | svc |
 | Neural | mlp (sklearn placeholder) | mlp (sklearn placeholder) |
+| Language model | text_transformer** | text_transformer** |
 
 \* optional install (`.[boosting]`); shows `available: false` until installed.
+\*\* optional install (`.[text]`); opt-in for `--algorithm auto` via `--text-model`.
 
 ## Data, tasks and GPUs
 - **Any input:** NumPy, sparse, DataFrame, rows, records, a list of strings, a Ray
   Dataset, or Parquet/CSV/JSON paths. Column types are inferred and can be overridden.
 - **Automatic preprocessing** per algorithm: imputation, scaling only where it helps,
-  one-hot or ordinal categories, TF-IDF for text, date parts. Saved inside the model,
+  one-hot or ordinal categories, TF-IDF and/or sentence embeddings for text, date parts. Saved inside the model,
   so serving takes raw records.
 - **Any labels:** strings, ints or bools come back exactly as given.
 - **Binary, multi-class and multi-label** classification, detected from the labels.
@@ -198,7 +223,7 @@ share one code path. Pointing `ray.init(address=...)` at a cluster scales it out
 - **Neural tabular (PyTorch):** FT-Transformer, TabM, and TabPFN v2 (foundation
   model, strong on small data), trained with Ray Train `TorchTrainer` for multi-GPU.
 - **Distributed LightGBM** and hyperparameter search on the distributed tier.
-- **Transformer text embeddings** as an upgrade to TF-IDF for text columns.
+- Text embeddings and language models on the distributed tier.
 - **Smarter search:** Optuna or HyperOpt search plus ASHA early stopping.
 - **Clustering**, then **RAG**, as plugin packs on the same registry.
 - Model registry / experiment tracking (MLflow), then the no-code UI on top of

@@ -172,6 +172,14 @@ def cmd_train(args) -> int:
         distributed=distributed if in_memory else True, num_workers=args.workers,
         memory_limit_bytes=limit, random_state=args.seed, explain=args.explain,
     )
+    if args.text_features != "auto" or args.embedding_model:  # SPEC N-1
+        from medley_waters.text.embed import resolve_text_features
+
+        common["text_features"] = resolve_text_features(args.text_features)
+        common["embedding_model"] = args.embedding_model
+    if args.text_model and args.algorithm != "auto":
+        raise CLIError("--text-model adds a candidate to --algorithm auto; to train only the "
+                       "language model use --algorithm text_transformer")
     if args.tune_threshold:
         if task != "classification":
             raise CLIError("--tune-threshold is for classification; the target is being treated as "
@@ -214,7 +222,8 @@ def cmd_train(args) -> int:
         model, board = mw.auto_train(task, X, y, candidates=_split_list(args.candidates) or None,
                                      tune_samples=args.tune, metric=args.metric,
                                      ensemble=not args.no_ensemble, ensemble_size=args.ensemble_size,
-                                     feature_check=not args.no_feature_check, **common)
+                                     feature_check=not args.no_feature_check,
+                                     text_model=_text_model_option(args.text_model), **common)
     else:
         tune = mw.TuneOptions(num_samples=args.tune, metric=args.metric) if args.tune > 1 else None
         _print(args, f"Training {task}/{args.algorithm} ...")
@@ -287,6 +296,7 @@ def cmd_train(args) -> int:
             _print(args, f"  feature check, {g}: {'on' if r['on'] else 'off'} "
                          f"(turning it {'on' if r['tried'] else 'off'} made {fc['metric']} "
                          f"{abs(gain):.2%} {'better' if gain > 0 else 'worse'} on average, {refs})")
+    _print_text(args, info)
     if info.get("target_transform"):
         _print(args, f"  target: trained on log(1 + {', '.join(info.get('target') or ['y'])}), "
                      "predictions in target units")
@@ -315,6 +325,27 @@ def cmd_train(args) -> int:
     _print(args, f"  predict:  mw predict {out} NEW_DATA -o predictions.csv")
     _print(args, f"  serve:    mw serve {out}")
     return 0
+
+
+def _text_model_option(value):
+    if not value:
+        return None
+    return True if value == "default" else value
+
+
+def _print_text(args, info: dict) -> None:
+    """SPEC N-5: how free-text columns were turned into features, and why."""
+    tc = info.get("text_check")
+    tf = info.get("text_features")
+    if tc and tc.get("scores"):
+        refs = " and ".join(tc["reference_models"])
+        gains = ", ".join(f"{k} {v:+.2%}" for k, v in tc["gains"].items())
+        _print(args, f"  text check ({', '.join(tc['text_columns'])}): {tc['chosen']} "
+                     f"({tc['metric']} vs TF-IDF: {gains}; {refs}; {tc['embedding_model']})")
+    elif tc and tc.get("note"):
+        _print(args, f"  text columns {', '.join(tc['text_columns'])}: TF-IDF ({tc['note']})")
+    if isinstance(tf, dict) and tf.get("features") == "fine-tuned language model":
+        _print(args, f"  text: fine-tuned language model {tf['model']}")
 
 
 def _print_importance(args, exp: dict, top: int = 10) -> None:
@@ -521,6 +552,16 @@ def build_parser() -> argparse.ArgumentParser:
                    help="row-id columns: not used as features, copied into predictions "
                         "(default: detected, e.g. PassengerId; 'none' to disable)")
     t.add_argument("--text-columns", help="force these columns to be treated as free text")
+    t.add_argument("--text-features", choices=("auto", "tfidf", "embeddings", "both"),
+                   default="auto",
+                   help="free-text columns as TF-IDF, sentence embeddings, or both. auto (default): "
+                        "with --algorithm auto and the 'text' extra installed, keep embeddings only "
+                        "if they score better; otherwise TF-IDF")
+    t.add_argument("--embedding-model", metavar="NAME",
+                   help="sentence-embedding model from Hugging Face (default BAAI/bge-small-en-v1.5)")
+    t.add_argument("--text-model", nargs="?", const="default", metavar="NAME",
+                   help="also fine-tune a pretrained language model (default distilroberta-base, "
+                        "or a Hugging Face NAME) as a candidate. Slow without a GPU")
     t.add_argument("--categorical-columns", help="force these columns to be treated as categories")
     t.add_argument("--column-type", action="append", metavar="COL=TYPE",
                    help="override a column type (numeric, boolean, categorical, text, datetime)")

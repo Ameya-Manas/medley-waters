@@ -170,7 +170,9 @@ class EnsembleEstimator(Estimator):
 
 @ray.remote
 def _refit_member(spec, params: dict, build_opts: dict, X, y) -> bytes:
-    return cloudpickle.dumps(spec.build(params, **build_opts).fit(X, y))
+    from .train import build_estimator
+
+    return cloudpickle.dumps(build_estimator(spec, params, build_opts).fit(X, y))
 
 
 def build_ensemble(paradigm: Paradigm, candidates: list[TrainedModel], X, y, *, metric: str,
@@ -197,8 +199,11 @@ def build_ensemble(paradigm: Paradigm, candidates: list[TrainedModel], X, y, *, 
     if len(members) == 1:  # the search settled on one model: no ensemble needed
         return None
 
-    refs = [_refit_member.remote(REGISTRY.get(paradigm, m.algorithm), m.params, build_opts, X, y)
-            for m in members]
+    from .train import refit_resources
+
+    specs = [REGISTRY.get(paradigm, m.algorithm) for m in members]
+    refs = [_refit_member.options(**refit_resources(spec, build_opts)).remote(
+                spec, m.params, build_opts, X, y) for spec, m in zip(specs, members)]
     fitted = [cloudpickle.loads(b) for b in ray.get(refs)]
     est = EnsembleEstimator(fitted, [m.algorithm for m in members], choice["method"],
                             weights, choice["meta"], encoder)

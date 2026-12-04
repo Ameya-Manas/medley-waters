@@ -55,7 +55,7 @@ def _trial(config: dict[str, Any], spec: AlgorithmSpec, build_opts: dict, data: 
     """One Ray Tune trial: build, fit, evaluate, checkpoint."""
     if "splits" in data:
         return _cv_trial(config, spec, build_opts, data)
-    est = spec.build(config, **build_opts)
+    est = build_estimator(spec, config, build_opts)
     est.fit(data["X_train"], data["y_train"])
     scores = evaluate(spec.paradigm, est, data["X_val"], data["y_val"], data.get("extra", ()))
     with tempfile.TemporaryDirectory() as tmp:
@@ -71,7 +71,7 @@ def _cv_trial(config: dict[str, Any], spec: AlgorithmSpec, build_opts: dict, dat
     oof = np.zeros((_rows(X), oof_columns(spec.paradigm, encoder)))
     fold_scores, est = [], None
     for tr, va in data["splits"]:
-        est = spec.build(config, **build_opts)
+        est = build_estimator(spec, config, build_opts)
         est.fit(take(X, tr), take(y, tr))
         X_va, y_va = take(X, va), take(y, va)
         fold_scores.append(evaluate(spec.paradigm, est, X_va, y_va, data.get("extra", ())))
@@ -97,7 +97,41 @@ def _metric_keys(metrics: dict) -> dict:
 def _refit(spec: AlgorithmSpec, params: dict, build_opts: dict, X, y) -> bytes:
     # Return bytes: numpy arrays handed back by ray.get are read-only (zero-copy),
     # and some libraries (libsvm) need writable model buffers at predict time.
-    return cloudpickle.dumps(spec.build(params, **build_opts).fit(X, y))
+    return cloudpickle.dumps(build_estimator(spec, params, build_opts).fit(X, y))
+
+
+def build_estimator(spec: AlgorithmSpec, params: dict, build_opts: dict) -> Estimator:
+    """spec.build, after installing the driver's pre-computed text embeddings (SPEC N-3)."""
+    opts = dict(build_opts)
+    cache = opts.pop("text_cache", None)
+    if cache is not None:
+        from ..text.embed import install
+
+        install(ray.get(cache) if isinstance(cache, ray.ObjectRef) else cache)
+    return spec.build(params, **opts)
+
+
+def refit_resources(spec: AlgorithmSpec, build_opts: dict) -> dict:
+    """Ray resources for a refit task: a GPU when the trials had one (SPEC H-3), and the
+    CPUs a heavy model asks for (SPEC N-7)."""
+    gpu = (build_opts.get("device", "auto") != "cpu" and bool(spec.gpu and spec.gpu.installed)
+           and cluster_gpus() > 0)
+    return {"num_gpus": 1 if gpu else 0, "num_cpus": trial_cpus(spec)}
+
+
+def trial_cpus(spec: AlgorithmSpec, requested: float = 1) -> float:
+    """CPUs per trial. A model that declares ``whole_node`` (a language model) gets the
+    CPUs of the largest node that are free now (all of them on an idle machine), since its
+    threads would otherwise be capped at one. Asking only for free CPUs means a serving
+    replica or another job holding some never leaves the trial waiting forever."""
+    if not getattr(spec, "whole_node", False):
+        return requested
+    try:
+        node_cpus = [n["Resources"].get("CPU", 0) for n in ray.nodes() if n.get("Alive")]
+        free = int(ray.available_resources().get("CPU", 0))
+        return max(requested, min(max(node_cpus) if node_cpus else 1, free))
+    except Exception:
+        return requested
 
 
 def _is_distributed_input(X) -> bool:
@@ -144,6 +178,8 @@ def train(
     verbose: int = 0,
     explain: bool = False,
     tune_threshold: bool | str = False,
+    text_features: Optional[str] = "auto",
+    embedding_model: Optional[str] = None,
 ) -> TrainedModel:
     """Train one algorithm on Ray and return the best model.
 
@@ -169,6 +205,10 @@ def train(
     tune_threshold  classification: tune the decision cutoff(s) on out-of-fold
                   predictions (SPEC K). True = for the training metric (f1_macro when that
                   metric ignores the cutoff), or a metric name. Off by default
+    text_features free-text columns as "tfidf" (D-3), "embeddings" (sentence embeddings),
+                  or "both" (SPEC N-1). "auto" = tfidf here; auto_train chooses on held-out
+                  data (N-2)
+    embedding_model  sentence-embedding model for text_features (default bge-small-en-v1.5)
     """
     paradigm = Paradigm.parse(paradigm)
     spec = REGISTRY.get(paradigm, algorithm)
@@ -225,7 +265,7 @@ def train(
         profile = profile_regression_target(y)
         check_loss_fits(spec, profile)
     metric = (tune_options.metric if tune_options else None) or metric or DEFAULT_METRIC[paradigm]
-    check_metric(paradigm, metric, profile)
+    check_metric(paradigm, metric, profile, y)
     transform = resolve_target_transform(paradigm, target_transform, metric, profile)
 
     from ..data import detect_id_columns
@@ -273,7 +313,8 @@ def train(
     gpus_per_trial = opts.gpus_per_trial if opts.gpus_per_trial is not None else (1 if use_gpu else 0)
     build_opts = {"device": policy if gpus_per_trial else "cpu", "column_types": column_types,
                   "id_columns": ids, "feature_engineering": feature_engineering,
-                  "target_transform": transform}
+                  "target_transform": transform,
+                  **text_build_opts(X, text_features, embedding_model, column_types)}
 
     space = dict(params)
     if tune_options is not None:
@@ -286,7 +327,7 @@ def train(
         tune.with_parameters(
             _trial, spec=spec, build_opts=build_opts, data=data,
         ),
-        {"cpu": opts.cpus_per_trial, "gpu": gpus_per_trial},
+        {"cpu": trial_cpus(spec, opts.cpus_per_trial), "gpu": gpus_per_trial},
     )
     tuner = tune.Tuner(
         trainable,
@@ -316,7 +357,8 @@ def train(
     if refit:
         X_all, y_all = (X, y) if n_folds else (_concat(X_tr, X_val), _concat(y_tr, y_val))
         estimator = cloudpickle.loads(ray.get(
-            _refit.options(num_gpus=gpus_per_trial, num_cpus=opts.cpus_per_trial).remote(
+            _refit.options(num_gpus=gpus_per_trial,
+                           num_cpus=trial_cpus(spec, opts.cpus_per_trial)).remote(
                 spec, best.config, build_opts, X_all, y_all
             )
         ))
@@ -341,10 +383,37 @@ def train(
     return model
 
 
-def check_metric(paradigm: Paradigm, metric: str, profile: Optional[dict] = None) -> None:
+def text_build_opts(X, text_features: Optional[str], embedding_model: Optional[str],
+                    column_types: Optional[dict] = None) -> dict:
+    """Estimator options for SPEC N-1, plus the pre-computed embeddings of every training
+    text (N-3) in the Ray object store, so workers never re-encode them."""
+    from ..text.embed import default_model, frame_texts, prime, resolve_text_features
+
+    tf = resolve_text_features(text_features)
+    if tf in ("auto", "tfidf"):
+        return {}
+    model = embedding_model or default_model()
+    out = {"text_features": tf, "embedding_model": model}
+    if isinstance(X, pd.DataFrame):
+        from ..data import infer_schema
+
+        snapshot = prime(frame_texts(X, infer_schema(X, column_types)), model)
+        if snapshot:
+            out["text_cache"] = ray.put(snapshot)
+    return out
+
+
+def check_metric(paradigm: Paradigm, metric: str, profile: Optional[dict] = None, y=None) -> None:
     """Refuse an unknown metric, or one that cannot apply, before any training."""
     if metric not in METRIC_MODES:
         raise ValueError(f"Unknown metric {metric!r}; options: {sorted(METRIC_MODES)}")
+    if metric == "f1" and y is not None:  # F1 of the second class: binary targets only
+        from ..core.targets import TargetEncoder
+
+        task = TargetEncoder().fit(y, paradigm.value).task_ if paradigm == Paradigm.CLASSIFICATION \
+            else "regression"
+        if task != "binary":
+            raise ValueError(f"f1 is for binary targets (this one is {task}); use f1_macro")
     from .metrics import NON_NEGATIVE_METRICS
 
     if metric in NON_NEGATIVE_METRICS and (paradigm != Paradigm.REGRESSION or (

@@ -12,6 +12,7 @@ METRIC_MODES = {
     "tweedie_deviance": "min",  # SPEC G-4, non-negative targets only
     "rmsle": "min",  # SPEC Y-3, RMSE of log(1 + y): relative errors; non-negative targets only
     "accuracy": "max", "balanced_accuracy": "max", "f1_macro": "max",
+    "f1": "max",  # binary only: F1 of the second class (e.g. 1 / True / yes), SPEC C-4
     "log_loss": "min", "roc_auc": "max",
     # multi-label (SPEC C-4)
     "f1_micro": "max", "f1_samples": "max", "hamming_loss": "min",
@@ -92,6 +93,10 @@ def evaluate(paradigm: Paradigm, est: Estimator, X, y, extra=()) -> dict[str, fl
             "balanced_accuracy": float(skm.balanced_accuracy_score(y, pred)),
             "f1_macro": float(skm.f1_score(y, pred, average="macro")),
         }
+        labels = getattr(est, "classes_", None)
+        if labels is not None and len(labels) == 2:  # binary: F1 of the second class
+            pos = labels[1]
+            out["f1"] = float(skm.f1_score(np.asarray(y) == pos, np.asarray(pred) == pos))
         if est.supports_proba:
             proba = est.predict_proba(X)
             labels = getattr(est, "classes_", None)

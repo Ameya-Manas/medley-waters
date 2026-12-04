@@ -106,8 +106,10 @@ class SkewLog(BaseEstimator, TransformerMixin):
 
 
 def build_preprocessor(
-    schema: dict[str, str], *, needs_scaling: bool, accepts_sparse: bool, skew_fix: bool = False
+    schema: dict[str, str], *, needs_scaling: bool, accepts_sparse: bool, skew_fix: bool = False,
+    text_features: str = "tfidf", embedding_model: str | None = None,
 ) -> ColumnTransformer:
+    """text_features: "tfidf" (D-3), "embeddings" or "both" (SPEC N-1)."""
     by_type: dict[str, list[str]] = {}
     for col, t in schema.items():
         by_type.setdefault(t, []).append(col)
@@ -140,12 +142,21 @@ def build_preprocessor(
         parts.append(("categorical", make_pipeline(
             FunctionTransformer(_as_str, feature_names_out="one-to-one"), enc), by_type["categorical"]))
     for col in by_type.get("text", []):
-        steps = [FunctionTransformer(_text_1d),
-                 TfidfVectorizer(max_features=TEXT_MAX_FEATURES, ngram_range=(1, 2),
-                                 sublinear_tf=True, strip_accents="unicode")]
-        if not accepts_sparse:
-            steps.append(SafeSVD())
-        parts.append((f"text_{col}", Pipeline([(f"s{i}", s) for i, s in enumerate(steps)]), [col]))
+        if text_features in ("tfidf", "both"):
+            steps = [FunctionTransformer(_text_1d),
+                     TfidfVectorizer(max_features=TEXT_MAX_FEATURES, ngram_range=(1, 2),
+                                     sublinear_tf=True, strip_accents="unicode")]
+            if not accepts_sparse:
+                steps.append(SafeSVD())
+            parts.append((f"text_{col}", Pipeline([(f"s{i}", s) for i, s in enumerate(steps)]), [col]))
+        if text_features in ("embeddings", "both"):
+            from ..text.embed import SentenceEmbedder, default_model
+
+            steps = [SentenceEmbedder(embedding_model or default_model())]
+            if needs_scaling:
+                steps.append(StandardScaler())
+            parts.append((f"embed_{col}", Pipeline([(f"s{i}", s) for i, s in enumerate(steps)]),
+                          [col]))
 
     return ColumnTransformer(
         parts, remainder="drop", sparse_threshold=0.3 if accepts_sparse else 0.0,
