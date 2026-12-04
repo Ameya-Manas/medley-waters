@@ -123,6 +123,31 @@ mw.serve("artifacts/churn", name="churn")            # Ray Serve: POST /churn
 pip install -e ".[boosting,dev]"    # CPU machine
 pip install -e ".[gpu,dev]"         # NVIDIA GPU machine (adds cuML and PyTorch)
 python -m medley_waters doctor      # shows GPUs found and what to install
+```
+
+Full install (every optional feature) from a fresh clone:
+
+```bash
+# CPU machine: the CPU build of PyTorch first, then everything except cuML
+pip install torch --index-url https://download.pytorch.org/whl/cpu
+pip install -e ".[boosting,explain,text,excel,cloud,dev]"
+
+# NVIDIA GPU machine (Linux): "all" = boosting, cuML, PyTorch, SHAP and text
+pip install -e ".[all,excel,cloud,dev]"
+```
+
+| Extra | Adds |
+|---|---|
+| `boosting` | XGBoost, LightGBM, CatBoost |
+| `explain` | SHAP explanations (`--explain`) |
+| `text` | sentence embeddings and fine-tuned language models (`--text-model`) |
+| `excel` | reading `.xlsx` files |
+| `cloud` | `s3://`, `gs://`, `abfs://` data |
+| `gpu` | `boosting` + cuML + PyTorch (NVIDIA GPUs, Linux) |
+| `all` | `gpu` + `explain` + `text` |
+| `dev` | pytest and test helpers |
+
+```bash
 python examples/quickstart.py
 python examples/mixed_data.py
 pytest tests
