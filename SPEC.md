@@ -602,10 +602,11 @@ search, the `hashing` embedder and the extractive answerer still work.
   "use_cache"}` and returns the result of Q-11, or `{"search": "..."}` for passages
   only. Bad input returns a JSON error (S-4). A replica requests a GPU only when the
   cluster has one.
-- **Q-17 Not yet built.** HyDE and multi-query expansion, an MCP server exposing the
-  index as a tool, ColPali page-image retrieval, a "does this corpus need RAG at all?"
-  long-context check, Graph-RAG, and Chroma as a vector store. Each gets numbered rules
-  before it is built.
+- **Q-17 Not yet built.** Multi-query expansion, an MCP server exposing the index as a
+  tool, ColPali page-image retrieval, a "does this corpus need RAG at all?" long-context
+  check, and Chroma as a vector store. Each gets numbered rules before it is built.
+  HyDE and Graph-RAG are out of scope (decided 2026-12-07): the agent mode of Q-11
+  covers multi-hop questions by searching again with names found in earlier results.
 
 ## 8. Serving (S)
 

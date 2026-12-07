@@ -172,8 +172,9 @@ print(out["answer"]); print([s["source"] for s in out["sources"] if s["cited"]])
 r.evaluate(n_questions=30)                        # recall@k, MRR, faithfulness
 ```
 
-The rules are SPEC section Q. Not built yet: HyDE and multi-query search, an MCP
-server, ColPali page-image search, Graph-RAG, and a "do you even need RAG?" check.
+The rules are SPEC section Q. Not built yet: multi-query search, an MCP server, ColPali
+page-image search, and a "do you even need RAG?" check. HyDE and Graph-RAG are not
+planned.
 
 ## Python
 
@@ -347,8 +348,8 @@ share one code path. Pointing `ray.init(address=...)` at a cluster scales it out
 - Text embeddings and language models on the distributed tier.
 - **Smarter search:** Optuna or HyperOpt search plus ASHA early stopping.
 - **Clustering** as a plugin pack on the same registry.
-- **RAG follow-ups:** HyDE / multi-query search, an MCP server exposing the index as a
-  tool, ColPali page-image search, a "do you even need RAG?" long-context check,
-  Graph-RAG, Chroma as a vector store.
+- **RAG follow-ups:** multi-query search, an MCP server exposing the index as a tool,
+  ColPali page-image search, a "do you even need RAG?" long-context check, Chroma as a
+  vector store.
 - Model registry / experiment tracking (MLflow), then the no-code UI on top of
   `list_algorithms()` + `train()` + `serve()`.
