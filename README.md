@@ -266,6 +266,21 @@ share one code path. Pointing `ray.init(address=...)` at a cluster scales it out
   GPU build (XGBoost, CatBoost, LightGBM-GPU, cuML for scikit-learn models, TabICL, TabM). If a GPU fit
   fails it retries on the CPU and records why. `MW_DEVICE=cpu` turns GPUs off everywhere.
 
+## Troubleshooting
+
+**Windows: `PermissionError: [Errno 13]` in `...\driver_artifacts\experiment_state-*.json`.**
+Ray Tune rewrites its experiment snapshot while its own background copy (or a virus
+scanner) still has the file open, which Windows does not allow. medley-waters now waits
+for the copy and retries (SPEC T-6). If you still see it, move Ray's temp folder out of
+`AppData\Local\Temp` to a short path before training:
+
+```bat
+set RAY_TMPDIR=D:\raytmp
+mw train ...
+```
+
+(PowerShell: `$env:RAY_TMPDIR = "D:\raytmp"`.)
+
 ## Roadmap (proposed)
 - **Neural tabular on the distributed tier:** TabM with Ray Train `TorchTrainer` for
   multi-GPU; more foundation models as permissive licences appear.
