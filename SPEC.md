@@ -238,6 +238,12 @@ training, prediction, ensembles and serving share it. `feature_engineering=False
   validation split drives early stopping and metrics.
 - **T-5** The model records: algorithm, params, metrics, all trial results, schema,
   device used, library versions.
+- **T-6** Training works the same on Windows, Linux and macOS. Ray Tune's own
+  experiment-state snapshot must not fail because a file is still held open by Ray's
+  background copy or a virus scanner (seen on Windows as `PermissionError [Errno 13]`
+  in `driver_artifacts`): the snapshot waits for the previous copy and retries on a
+  transient lock. Ray's temp folder can be moved with the `RAY_TMPDIR` environment
+  variable.
 
 ## 7a. Validation (V)
 

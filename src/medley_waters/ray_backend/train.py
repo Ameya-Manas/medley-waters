@@ -27,6 +27,7 @@ from sklearn.model_selection import train_test_split
 
 from ..core import REGISTRY, AlgorithmSpec, Estimator, Paradigm
 from ..devices import cluster_gpus, device_policy
+from ._compat import patch_tune_snapshot_race
 from .metrics import DEFAULT_METRIC, METRIC_MODES, evaluate, extra_metrics
 from .model import TrainedModel
 from .validation import (fold_predictions, groups_from, make_splits, oof_columns, resolve_cv,
@@ -343,6 +344,7 @@ def train(
             name=f"mw-{paradigm.value}-{algorithm}", storage_path=storage_path, verbose=verbose,
         ),
     )
+    patch_tune_snapshot_race()  # SPEC T-6: Windows snapshot lock
     results = tuner.fit()
     errors = [r.error for r in results if r.error]
     if len(errors) == len(results):
