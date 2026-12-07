@@ -54,3 +54,41 @@ def format_sources(hits, start: int = 1) -> str:
             where.append(f"section: {meta['heading']}")
         parts.append(f"[{n}] ({', '.join(where)})\n{h.text.strip()}")
     return "\n\n".join(parts)
+
+
+# ---- corrective RAG (Q-22) -------------------------------------------------------------
+GRADE_SYSTEM = """You judge search results for a question. A passage is relevant if it contains information that helps answer the question, even partly.
+Reply with one JSON object and nothing else: {"relevant": [<numbers of the relevant passages>]}. Use {"relevant": []} if none is relevant."""
+
+REQUERY_SYSTEM = ("The search results did not contain what is needed to answer the question. Write one "
+                  "new search query: different keywords, synonyms, or a narrower sub-question. Reply with "
+                  "the query only.")
+
+REPAIR_SYSTEM = """You correct an answer so that every sentence is supported by the numbered sources.
+Rules:
+- Keep sentences that the sources support, with their citations like [1].
+- Fix or remove the sentences listed as unsupported: correct them from the sources, or drop them. Never add facts that are not in the sources.
+- If the sources do not answer part of the question, say so plainly.
+Reply with the corrected answer only."""
+
+# ---- citation and statement checks (Q-23, Q-15) ----------------------------------------
+VERIFY_SYSTEM = """You check statements against sources. For each numbered statement decide whether the sources listed for it state it or directly imply it. A statement with a detail (number, name, date) that the sources do not contain is not supported.
+Reply with one JSON object and nothing else: {"verdicts": [{"id": 1, "supported": true}, {"id": 2, "supported": false}]}, one entry per statement."""
+
+# ---- evaluation (Q-15, Q-19) -------------------------------------------------------------
+QA_SYSTEM = ("You write evaluation questions for a search system. Given a passage, write one specific "
+             "question that the passage answers, as a user who has not seen the passage would ask it, "
+             "and its short correct answer taken from the passage. Do not mention 'the passage'. Reply "
+             'with one JSON object and nothing else: {"question": "...", "answer": "..."}')
+
+RELEVANCE_SYSTEM = ("Write three different questions that the given answer would be a good reply to. "
+                    "Reply with the three questions, one per line, and nothing else.")
+
+CORRECTNESS_SYSTEM = """You grade an answer against a reference answer to the same question.
+Score from 1 to 5:
+5 = says everything the reference says that matters, nothing wrong;
+4 = correct but misses a minor detail;
+3 = partly correct, or misses an important part;
+2 = mostly wrong or mostly missing;
+1 = wrong, or does not answer.
+Extra correct detail is fine. Reply with one JSON object and nothing else: {"score": <1-5>, "reason": "<one short sentence>"}"""

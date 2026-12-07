@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "medley-waters"
-version = "0.7.0"
+version = "0.8.0"
 description = "ML Algo Junction: pick the algorithm that fits your application; train and serve it on Ray."
 requires-python = ">=3.10"
 dependencies = [
@@ -42,10 +42,13 @@ text = ["sentence-transformers>=3.0", "transformers>=4.40", "torch>=2.3"]
 # without it.
 rag = ["sentence-transformers>=3.0", "transformers>=4.56", "torch>=2.3", "faiss-cpu>=1.8",
        "pypdf>=4.0", "python-docx>=1.1", "anthropic>=0.70", "openai>=1.50", "pyyaml"]
-all = ["medley-waters[gpu,explain,text,rag]"]
+# Sending RAG traces to an OpenTelemetry collector or Langfuse (SPEC Q-18). Local traces
+# (mw rag trace) need nothing extra.
+tracing = ["opentelemetry-sdk>=1.25", "opentelemetry-exporter-otlp-proto-http>=1.25"]
+all = ["medley-waters[gpu,explain,text,rag,tracing]"]
 excel = ["openpyxl"]
 cloud = ["s3fs", "gcsfs", "adlfs"]
-dev = ["pytest", "requests", "shap>=0.46", "matplotlib", "pyyaml"]
+dev = ["pytest", "requests", "shap>=0.46", "matplotlib", "pyyaml", "opentelemetry-sdk>=1.25"]
 
 # Third-party algorithm packs register here, e.g. a clustering plugin:
 #   [project.entry-points."medley_waters.algorithms"]

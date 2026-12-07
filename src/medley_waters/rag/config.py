@@ -71,8 +71,13 @@ class RetrievalConfig:
     dense_weight: float = 0.5    # for fusion="weighted"
     candidates: int = 50         # per retriever, before fusion
     top_k: int = 5               # passages given to the LLM
-    reranker: Optional[str] = DEFAULT_RERANKER  # None / "none" turns reranking off
+    # A cross-encoder name, "llm" / "llm:listwise" / "llm:pointwise" (the answering LLM
+    # ranks the passages, Q-24), or None / "none" to turn reranking off.
+    reranker: Optional[str] = DEFAULT_RERANKER
     rerank_candidates: int = 30  # fused passages the reranker scores
+    llm_rerank_candidates: int = 20  # fewer for an LLM reranker: each passage costs prompt tokens
+    llm_rerank_chars: int = 1000     # passage text shown to an LLM reranker
+    llm_rerank_window: int = 10      # listwise: passages per LLM call (sliding window)
 
 
 @dataclass
@@ -92,6 +97,10 @@ class AgentConfig:
     max_steps: int = 4          # searches the agent may run
     max_total_tokens: int = 20000  # generated-token budget across the agent loop
     escalate_below: float = 0.35  # auto: switch to agent when the best passage scores lower
+    # Corrective RAG (Q-22): grade passages, re-search when none help, check the answer
+    # against its sources and repair unsupported sentences. Off by default (more LLM calls).
+    corrective: bool = False
+    max_corrections: int = 1      # re-searches when no passage is relevant, and answer repairs
 
 
 @dataclass
@@ -102,6 +111,38 @@ class CacheConfig:
     memory: bool = True           # short-term conversation memory
     memory_turns: int = 6
     long_term_memory: bool = False  # opt-in: recall relevant past Q&A from earlier sessions
+
+
+@dataclass
+class ContextualConfig:
+    """Contextual retrieval (Q-21): an LLM writes a short context for every chunk, which is
+    prepended to the chunk for BM25, embedding and reranking (the LLM still reads the bare
+    chunk). Off by default: it costs one LLM call per chunk at indexing time."""
+    enabled: bool = False
+    provider: Optional[str] = None  # None: the llm section's provider and model
+    model: Optional[str] = None
+    max_doc_tokens: int = 6000      # document text shown with each chunk (a window around it)
+    max_context_tokens: int = 120
+    skip_rows: bool = True          # CSV/TSV rows are already "column: value" (self-describing)
+    workers: int = 4                # parallel calls for API providers
+
+
+@dataclass
+class CitationsConfig:
+    """Sentence-level citation checks (Q-23)."""
+    verify: bool = False            # check every answer sentence against the sources it cites
+    verifier: str = "llm"           # llm | nli (a small local entailment model, no LLM call)
+    nli_model: str = "cross-encoder/nli-deberta-v3-xsmall"
+    nli_threshold: float = 0.5
+
+
+@dataclass
+class TracingConfig:
+    """Per-answer traces (Q-18)."""
+    enabled: bool = True
+    keep: int = 200                 # newest traces kept in <index>/traces
+    max_text_chars: int = 4000      # prompts and replies longer than this are cut in traces
+    export: str = "none"            # none | otel | langfuse
 
 
 @dataclass
@@ -123,6 +164,9 @@ class RagConfig:
     agent: AgentConfig = field(default_factory=AgentConfig)
     cache: CacheConfig = field(default_factory=CacheConfig)
     indexing: IndexingConfig = field(default_factory=IndexingConfig)
+    contextual: ContextualConfig = field(default_factory=ContextualConfig)
+    citations: CitationsConfig = field(default_factory=CitationsConfig)
+    tracing: TracingConfig = field(default_factory=TracingConfig)
 
     # ---- (de)serialisation -------------------------------------------------------
     def to_dict(self) -> dict[str, Any]:
@@ -174,7 +218,15 @@ class RagConfig:
             (self.store.vector_store, ("auto", "faiss", "numpy"), "store.vector_store"),
             (self.indexing.parallel, ("auto", "on", "off"), "indexing.parallel"),
             (self.embedding.device, ("auto", "gpu", "cpu"), "embedding.device"),
+            (self.citations.verifier, ("llm", "nli"), "citations.verifier"),
+            (self.tracing.export, ("none", "otel", "langfuse"), "tracing.export"),
         ]
+        if self.contextual.provider not in (None, "auto", "ollama", "hf", "anthropic", "openai"):
+            raise ValueError("contextual.provider must be one of (None, 'auto', 'ollama', 'hf', "
+                             f"'anthropic', 'openai'), got {self.contextual.provider!r}")
+        rr = self.retrieval.reranker
+        if isinstance(rr, str) and rr.startswith("llm") and rr not in ("llm", "llm:listwise", "llm:pointwise"):
+            raise ValueError(f"retrieval.reranker {rr!r}: use llm, llm:listwise or llm:pointwise")
         for value, allowed, name in checks:
             if value not in allowed:
                 raise ValueError(f"{name} must be one of {allowed}, got {value!r}")
@@ -191,9 +243,24 @@ class RagConfig:
     # ---- what decides whether an index must be rebuilt ----------------------------
     def index_signature(self) -> dict[str, Any]:
         """Settings that change the stored chunks or vectors (Q-9)."""
-        return {"chunking": dataclasses.asdict(self.chunking),
-                "embedding_model": self.embedding.model if self.retrieval.dense else None,
-                "csv_rows_per_doc": self.documents.csv_rows_per_doc}
+        sig = {"chunking": dataclasses.asdict(self.chunking),
+               "embedding_model": self.embedding.model if self.retrieval.dense else None,
+               "csv_rows_per_doc": self.documents.csv_rows_per_doc}
+        if self.contextual.enabled:  # only when on, so older indexes keep their signature
+            c = self.contextual
+            sig["contextual"] = {"provider": c.provider, "model": c.model, "skip_rows": c.skip_rows,
+                                 "max_doc_tokens": c.max_doc_tokens}
+        return sig
+
+    def contextual_llm_config(self) -> "LLMConfig":
+        """The LLM settings that write chunk contexts (the llm section unless overridden)."""
+        out = copy.deepcopy(self.llm)
+        if self.contextual.provider:
+            out.provider = self.contextual.provider
+            out.model = self.contextual.model
+        elif self.contextual.model:
+            out.model = self.contextual.model
+        return out
 
 
 def load_yaml(path: str | os.PathLike) -> dict[str, Any]:

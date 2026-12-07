@@ -43,6 +43,13 @@ class Chunk:
     meta: dict[str, Any] = field(default_factory=dict)
 
 
+def search_text(chunk: "Chunk") -> str:
+    """What BM25, the embedder and the reranker see: the chunk, after its contextual
+    retrieval context when it has one (Q-21). The answering LLM reads the bare chunk."""
+    ctx = (chunk.meta or {}).get("context")
+    return f"{ctx}\n\n{chunk.text}" if ctx else chunk.text
+
+
 def _split(text: str, separators: list[str], size: int) -> list[str]:
     """Pieces of at most ``size`` tokens, cut at the coarsest separator that works."""
     if count_tokens(text) <= size:

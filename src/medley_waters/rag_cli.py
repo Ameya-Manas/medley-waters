@@ -4,7 +4,9 @@
     mw rag ask "How long do refunds take?"
     mw rag chat                         interactive, with conversation memory
     mw rag search "error E1042"         passages only, no LLM
-    mw rag eval                         recall@k and faithfulness on generated questions
+    mw rag eval --name base             retrieval and answer metrics on generated questions
+    mw rag compare base corrective      two eval runs side by side
+    mw rag trace                        every step of the last answer
     mw rag serve --port 8000            Ray Serve endpoint
     mw rag info | forget | init
 
@@ -36,8 +38,32 @@ def _llm_option(value: str) -> dict[str, Any]:
     return {"llm.provider": provider, "llm.model": model or None}
 
 
+def _set_option(value: str) -> tuple[str, Any]:
+    key, sep, raw = value.partition("=")
+    if not sep or "." not in key:
+        raise argparse.ArgumentTypeError("--set takes SECTION.SETTING=VALUE, e.g. agent.corrective=true")
+    import yaml
+
+    try:
+        parsed = yaml.safe_load(raw) if raw.strip() else None
+    except yaml.YAMLError:
+        parsed = raw
+    return key.strip(), parsed
+
+
+def _contextual_llm(value: str) -> dict[str, Any]:
+    d = _llm_option(value)
+    return {"contextual.provider": None if d["llm.provider"] == "auto" else d["llm.provider"],
+            "contextual.model": d["llm.model"]}
+
+
 def _index_overrides(args) -> dict[str, Any]:
     o: dict[str, Any] = {}
+    if getattr(args, "contextual", False):
+        o["contextual.enabled"] = True
+    if getattr(args, "contextual_llm", None):
+        o["contextual.enabled"] = True
+        o.update(args.contextual_llm)
     if getattr(args, "embedder", None):
         o["embedding.model"] = args.embedder
     if getattr(args, "chunking", None):
@@ -91,6 +117,18 @@ def _query_overrides(args) -> dict[str, Any]:
         o["cache.semantic"] = True
     if getattr(args, "long_term_memory", False):
         o["cache.long_term_memory"] = True
+    if getattr(args, "corrective", False):
+        o["agent.corrective"] = True
+    if getattr(args, "verify", False):
+        o["citations.verify"] = True
+    if getattr(args, "verifier", None):
+        o["citations.verifier"] = args.verifier
+    if getattr(args, "no_trace", False):
+        o["tracing.enabled"] = False
+    if getattr(args, "trace_export", None):
+        o["tracing.export"] = args.trace_export
+    for key, value in getattr(args, "set", None) or []:
+        o[key] = value
     return o
 
 
@@ -129,7 +167,30 @@ def _print_answer(out: dict, show_sources: bool) -> None:
             print(f"  [{s['n']}] {', '.join(where)}")
             if show_sources:
                 print("      " + s["text"][:300].replace("\n", " "))
+    claims = out.get("claims") or []
+    if claims:
+        from .rag.verify import flagged
+
+        bad = flagged({"claims": claims})
+        ver = out.get("verification") or {}
+        share = ver.get("supported_share")
+        print(f"\nCitation check ({ver.get('verifier', 'llm')}): {ver.get('supported', 0)} of "
+              f"{ver.get('checked', 0)} sentences supported by their sources"
+              + (f" ({share:.0%})" if share is not None else ""))
+        for c in claims:
+            if c["status"] == "unsupported" or (c["status"] == "uncited" and c in bad):
+                why = c.get("reason") or ("no citation, and no source supports it" if c["status"] == "uncited"
+                                          else "its sources do not support it")
+                print(f"  [unsupported] {c['sentence']}  ({why})")
+            elif c["status"] == "uncited":
+                print(f"  [no citation] {c['sentence']}")
+    corr = out.get("correction")
     bits = [f"mode: {out.get('mode_used')}"]
+    if corr:
+        bits.append(f"corrective: {corr['dropped']} of {corr['graded']} passages dropped"
+                    + (f", re-searched {len(corr['requeries'])}x" if corr["requeries"] else ""))
+    if out.get("repairs"):
+        bits.append(f"answer repaired {sum(1 for r in out['repairs'] if r.get('kept', True))}x")
     if out.get("escalated"):
         bits.append(f"escalated to agent ({out.get('escalation_reason')})")
     if out.get("mode_used") == "agent":
@@ -140,6 +201,8 @@ def _print_answer(out: dict, show_sources: bool) -> None:
     if str(out.get("llm", "")).startswith("hf:") and "1.5B" in str(out.get("llm")):
         bits.append("tip: Ollama or --llm anthropic/openai give better answers")
     bits.append(f"{out.get('seconds', 0):.1f}s")
+    if out.get("trace_id"):
+        bits.append(f"trace: mw rag trace {out['trace_id']}")
     print("\n" + " | ".join(bits), file=sys.stderr)
 
 
@@ -175,6 +238,14 @@ def cmd_index(args) -> int:
           f"in {time.time() - t0:.1f}s")
     for path, err in rep["failed"].items():
         print(f"  could not read {_rel(path)}: {err}")
+    ctx = rep.get("contexts")
+    if ctx:
+        line = (f"  contextual retrieval: {ctx['generated']} contexts written, {ctx['cached']} reused"
+                + (f", {ctx['failed']} failed" if ctx.get("failed") else ""))
+        if ctx.get("llm"):
+            line += (f" ({ctx['llm']}, {ctx.get('seconds', 0):.0f}s, {ctx.get('input_tokens', 0)} input / "
+                     f"{ctx.get('output_tokens', 0)} output tokens)")
+        print(line)
     print(f'Next: mw rag ask "your question"{"" if args.index == default_index() else f" --index {args.index}"}')
     return 0
 
@@ -226,11 +297,17 @@ def cmd_search(args) -> int:
 
 def cmd_eval(args) -> int:
     rag = _load(args)
+    metrics = None
+    if args.metrics:
+        metrics = [m.strip() for m in args.metrics.split(",") if m.strip()]
+    if args.retrieval_only:
+        metrics = ["retrieval"]
     rep = rag.evaluate(args.questions, answers=not args.retrieval_only, regenerate=args.regenerate,
-                       seed=args.seed, progress=_say(args))
+                       seed=args.seed, progress=_say(args), metrics=metrics, name=args.name,
+                       question_file=args.question_file)
     failed = []
-    if args.min_recall is not None and rep["recall@k"] < args.min_recall:
-        failed.append(f"recall@{rep['k']} {rep['recall@k']:.3f} < {args.min_recall}")
+    if args.min_recall is not None and (rep.get("recall@k") is None or rep["recall@k"] < args.min_recall):
+        failed.append(f"recall@{rep['k']} {rep.get('recall@k')} < {args.min_recall}")
     if args.min_faithfulness is not None:
         f = rep["faithfulness"]
         if f is None or f < args.min_faithfulness:
@@ -241,17 +318,80 @@ def cmd_eval(args) -> int:
         print(json.dumps(out, ensure_ascii=False, default=str))
     else:
         k = rep["k"]
-        print(f"{rep['questions']} questions generated from the documents (by {rep['llm']})")
-        print(f"  recall@1 {rep['recall@1']:.3f}   recall@{k} {rep['recall@k']:.3f}   "
-              f"MRR {rep['mrr']:.3f}   doc recall@{k} {rep[f'doc_recall@{k}']:.3f}")
-        if rep["faithfulness"] is not None:
-            print(f"  faithfulness {rep['faithfulness']:.3f}   answered {rep['answered']:.3f}")
+        print(f"{rep['questions']} questions (by {rep['llm']}), run {rep['name']!r}")
+        if rep.get("recall@k") is not None:
+            print(f"  retrieval   recall@1 {rep['recall@1']:.3f}   recall@{k} {rep['recall@k']:.3f}   "
+                  f"MRR {rep['mrr']:.3f}   doc recall@{k} {rep['doc_recall@k']:.3f}")
+        names = [("context_precision", "context precision"), ("context_recall", "context recall"),
+                 ("faithfulness", "faithfulness"), ("answer_relevance", "answer relevance"),
+                 ("correctness", "correctness (judge)"), ("answered", "answered"),
+                 ("citation_support", "citations supported")]
+        shown = [(label, rep.get(key)) for key, label in names if rep.get(key) is not None]
+        if shown:
+            print("  answers     " + "   ".join(f"{label} {v:.3f}" for label, v in shown))
+            cost = rep.get("cost") or {}
+            print(f"  cost        {cost.get('answer_seconds_mean', 0):.1f}s, "
+                  f"{cost.get('answer_llm_calls_mean', 0):.1f} LLM calls and "
+                  f"{cost.get('answer_output_tokens_mean', 0):.0f} output tokens per answer "
+                  f"(+{cost.get('judge_llm_calls', 0)} judge calls in total)")
         elif not args.retrieval_only:
             print("  answers not scored (needs a generative LLM)")
-        print(f"Details: {_rel(str(Path(args.index) / 'eval_report.json'))}")
+        print(f"Details: {_rel(rep['path'])}   Compare runs: mw rag compare {rep['name']} OTHER_RUN")
         for f in failed:
             print(f"check failed: {f}", file=sys.stderr)
     return 2 if failed else 0
+
+
+def cmd_compare(args) -> int:
+    from .rag.evaluate import compare, load_run, render_comparison
+
+    a = load_run(args.a, args.index)
+    b = load_run(args.b, args.index)
+    c = compare(a, b)
+    if args.json:
+        print(json.dumps(c, ensure_ascii=False, default=str))
+    else:
+        print(render_comparison(c))
+    return 0
+
+
+def cmd_trace(args) -> int:
+    from .rag import trace
+
+    if args.list:
+        files = trace.list_traces(args.index)
+        rows = []
+        for f in files[-args.last:]:
+            try:
+                t = json.loads(f.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            rows.append({"id": t["id"], "seconds": t["seconds"], **{
+                k: t["attrs"].get(k) for k in ("question", "mode_used", "cached")}})
+        if args.json:
+            print(json.dumps(rows, ensure_ascii=False))
+        elif not rows:
+            print("No traces yet: ask a question first")
+        else:
+            for r in rows:
+                q = str(r.get("question") or "")
+                print(f"{r['id']}  {r['seconds']:6.2f}s  {str(r.get('mode_used') or '-'):<10} "
+                      f"{q[:70]}{'...' if len(q) > 70 else ''}")
+        return 0
+    t = trace.load(args.index, args.id)
+    if args.export:
+        n = trace.export(t, args.export)
+        print(f"Sent {n} spans of trace {t['id']} to {args.export}")
+        return 0
+    if args.json:
+        print(json.dumps(t, ensure_ascii=False))
+        return 0
+    print(trace.render(t, full=args.full))
+    s = trace.summarize(t)
+    print(f"\n{s['llm_calls']} LLM calls ({s['input_tokens']} input / {s['output_tokens']} output tokens, "
+          f"{s['llm_seconds']:.2f}s), {s['searches']} searches ({s['search_seconds']:.2f}s)"
+          + ("" if args.full else "   (--full shows prompts, replies and scores)"))
+    return 0
 
 
 def cmd_serve(args) -> int:
@@ -319,7 +459,9 @@ def _add_query_flags(p: argparse.ArgumentParser) -> None:
     g.add_argument("--mode", choices=("auto", "fast", "agent"),
                    help="fast: one search; agent: the LLM searches until it can answer; auto "
                         "(default): fast, switching to agent when retrieval is weak")
-    g.add_argument("--reranker", metavar="NAME|none", help="cross-encoder (default BAAI/bge-reranker-base)")
+    g.add_argument("--reranker", metavar="NAME|llm|none",
+                   help="cross-encoder (default BAAI/bge-reranker-base), llm / llm:listwise / "
+                        "llm:pointwise (the LLM ranks passages), or none")
     g.add_argument("--fusion", choices=("rrf", "weighted"))
     g.add_argument("--top-k", type=int, help="passages given to the LLM (default 5)")
     g.add_argument("--candidates", type=int, help="passages per retriever before fusion (default 50)")
@@ -332,6 +474,18 @@ def _add_query_flags(p: argparse.ArgumentParser) -> None:
                    help="reuse answers to near-identical questions")
     g.add_argument("--long-term-memory", action="store_true",
                    help="recall relevant exchanges from earlier conversations")
+    g.add_argument("--corrective", action="store_true",
+                   help="corrective RAG: grade passages, re-search when none helps, check the answer "
+                        "against its sources and repair unsupported sentences (more LLM calls)")
+    g.add_argument("--verify", action="store_true",
+                   help="check every answer sentence against the sources it cites")
+    g.add_argument("--verifier", choices=("llm", "nli"),
+                   help="citation checker: the LLM (default) or a small local entailment model")
+    g.add_argument("--no-trace", action="store_true", help="don't write a trace of this answer")
+    g.add_argument("--trace-export", choices=("none", "otel", "langfuse"),
+                   help="also send traces to an OpenTelemetry collector or Langfuse")
+    g.add_argument("--set", type=_set_option, action="append", metavar="SECTION.KEY=VALUE",
+                   help="any query-time setting, e.g. --set retrieval.reranker=llm (repeatable)")
 
 
 def add_rag_parser(sub) -> None:
@@ -370,6 +524,11 @@ def add_rag_parser(sub) -> None:
     ix.add_argument("--parallel", choices=("auto", "on", "off"),
                     help="Ray tasks for parsing and Ray actors for embedding (auto: large corpora)")
     ix.add_argument("--device", choices=("auto", "gpu", "cpu"))
+    ix.add_argument("--contextual", action="store_true",
+                    help="contextual retrieval: an LLM writes a short context for every chunk "
+                         "(one LLM call per new chunk)")
+    ix.add_argument("--contextual-llm", type=_contextual_llm, metavar="PROVIDER[:MODEL]",
+                    help="LLM that writes the contexts (default: the answering LLM); implies --contextual")
     ix.add_argument("--json", action="store_true")
     ix.add_argument("-q", "--quiet", action="store_true")
     _add_query_flags(ix)
@@ -392,7 +551,7 @@ def add_rag_parser(sub) -> None:
     se = with_index(rs.add_parser("search", help="show the best passages (no LLM)"))
     se.add_argument("query")
     se.add_argument("--top-k", type=int, default=None)
-    se.add_argument("--reranker", metavar="NAME|none")
+    se.add_argument("--reranker", metavar="NAME|llm|none")
     se.add_argument("--fusion", choices=("rrf", "weighted"))
     se.add_argument("--json", action="store_true")
     se.set_defaults(func=cmd_search)
@@ -405,9 +564,34 @@ def add_rag_parser(sub) -> None:
     ev.add_argument("--min-faithfulness", type=float, help="exit with code 2 if faithfulness is lower")
     ev.add_argument("--seed", type=int, default=0)
     ev.add_argument("--details", action="store_true", help="with --json: include every question")
+    ev.add_argument("--name", help="name of this run, for mw rag compare (default: run-<time>)")
+    ev.add_argument("--metrics", help="comma-separated subset of: retrieval, context_precision, "
+                                      "context_recall, faithfulness, answer_relevance, correctness")
+    ev.add_argument("--question-file", help="use these questions (e.g. another index's "
+                                            "eval_questions.jsonl) so two indexes answer the same ones")
     ev.add_argument("--json", action="store_true")
     _add_query_flags(ev)
     ev.set_defaults(func=cmd_eval)
+
+    cp = with_index(rs.add_parser("compare", help="show two eval runs side by side",
+                                  description="Compare two runs of mw rag eval: each metric, the "
+                                              "difference, per-question wins and the settings that differ. "
+                                              "A run is a name in INDEX/evals or a path to its JSON."))
+    cp.add_argument("a")
+    cp.add_argument("b")
+    cp.add_argument("--json", action="store_true")
+    cp.set_defaults(func=cmd_compare)
+
+    tr = with_index(rs.add_parser("trace", help="show every step of an answer",
+                                  description="Show the trace of an answer: searches with their scores, "
+                                              "LLM calls with prompts and tokens, agent decisions, checks."))
+    tr.add_argument("id", nargs="?", default=None, help="trace id or part of it (default: the last one)")
+    tr.add_argument("--list", action="store_true", help="list recent traces")
+    tr.add_argument("--last", type=int, default=20, help="with --list: how many")
+    tr.add_argument("--full", action="store_true", help="also print prompts, replies and score lists")
+    tr.add_argument("--export", choices=("otel", "langfuse"), help="send this trace to OpenTelemetry or Langfuse")
+    tr.add_argument("--json", action="store_true")
+    tr.set_defaults(func=cmd_trace)
 
     sv = with_index(rs.add_parser("serve", help="serve the index over HTTP with Ray Serve"))
     sv.add_argument("--name", default="rag")

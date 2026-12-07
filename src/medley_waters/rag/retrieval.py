@@ -11,16 +11,28 @@
 ``confidence`` is the best reranker score: a calibrated "is this passage relevant?"
 estimate that ``--mode auto`` uses to decide whether to escalate (Q-11). Without a
 reranker it is None and auto mode relies on the LLM's own judgement.
+
+The reranker can also be the answering LLM itself (``reranker: llm``, Q-24):
+``llm:listwise`` (default for ``llm``) shows the LLM a window of passages and asks for
+them in order of relevance, sliding the window from the bottom of the list to the top
+so good passages bubble up (as in RankGPT); ``llm:pointwise`` asks for a 0-10 relevance
+score per passage, one call each. Listwise orders are not calibrated, so they give no
+confidence; pointwise scores / 10 do.
+
+Every search is recorded in the current trace (Q-18): the BM25 and dense lists, the
+fusion and the reranker's scores, each with its time.
 """
 from __future__ import annotations
 
 import logging
+import re
 import threading
 from dataclasses import dataclass, field
 from typing import Any, Optional
 
 import numpy as np
 
+from . import trace
 from .embedders import resolve_device
 
 log = logging.getLogger("medley_waters")
@@ -44,7 +56,7 @@ class Hit:
     def to_dict(self, max_chars: Optional[int] = None) -> dict[str, Any]:
         text = self.text if max_chars is None or len(self.text) <= max_chars else self.text[:max_chars] + "..."
         return {"chunk_id": self.chunk_id, "source": self.meta.get("source", self.doc_id),
-                **{k: self.meta[k] for k in ("page", "row", "rows", "item", "heading", "title")
+                **{k: self.meta[k] for k in ("page", "row", "rows", "item", "heading", "title", "context")
                    if k in self.meta},
                 "score": round(float(self.score), 4), "text": text,
                 "scores": {k: (None if v is None else round(float(v), 4))
@@ -64,6 +76,8 @@ def _sigmoid(x: np.ndarray) -> np.ndarray:
 
 
 class Reranker:
+    calibrated = True
+
     def __init__(self, name: str, device: str = "auto") -> None:
         self.name = name
         self.device_policy = device
@@ -97,39 +111,145 @@ class Reranker:
         return raw
 
 
+RANK_SYSTEM = ("You rank search results. Given a question and numbered passages, list the passage "
+               "numbers from most to least useful for answering the question, like: [2] > [1] > [3]. "
+               "Include every number once. Reply with the ranking only.")
+POINT_SYSTEM = ("You judge search results. Rate how useful the passage is for answering the question, "
+                "from 0 (unrelated) to 10 (answers it fully). Reply with the number only.")
+
+
+class LLMReranker:
+    """The answering LLM ranks passages (Q-24): listwise windows or pointwise scores."""
+
+    def __init__(self, llm_getter, style: str = "listwise", window: int = 10, max_chars: int = 1000) -> None:
+        self._llm_getter = llm_getter
+        self.style = style
+        self.window = max(2, window)
+        self.max_chars = max_chars
+        self.calibrated = style == "pointwise"
+        self.name = f"llm:{style}"
+
+    @property
+    def llm(self):
+        return self._llm_getter()
+
+    def _clip(self, t: str) -> str:
+        t = " ".join(t.split())
+        return t if len(t) <= self.max_chars else t[: self.max_chars] + " ..."
+
+    def score(self, query: str, texts: list[str]) -> np.ndarray:
+        n = len(texts)
+        if n == 0:
+            return np.zeros(0, dtype=np.float32)
+        if not self.llm.generative:
+            raise ValueError("An LLM reranker needs a generative LLM (not --llm extractive)")
+        if self.style == "pointwise":
+            out = np.zeros(n, dtype=np.float32)
+            for i, t in enumerate(texts):
+                gen = self.llm.generate(POINT_SYSTEM, [{"role": "user", "content":
+                                        f"Question: {query}\n\nPassage:\n{self._clip(t)}\n\nScore (0-10):"}],
+                                        max_tokens=8, purpose="rerank-pointwise")
+                m = re.search(r"\d+(?:\.\d+)?", gen.text)
+                out[i] = min(10.0, float(m.group(0))) / 10.0 if m else 0.0
+            return out
+        # listwise: sliding window from the end to the start, step = half a window
+        order = list(range(n))
+        step = max(1, self.window // 2)
+        end = n
+        while True:
+            start = max(0, end - self.window)
+            order[start:end] = self._rank_window(query, texts, order[start:end])
+            if start == 0:
+                break
+            end -= step
+        scores = np.zeros(n, dtype=np.float32)
+        for rank, i in enumerate(order):
+            scores[i] = 1.0 - rank / n  # a position score, not a probability
+        return scores
+
+    def _rank_window(self, query: str, texts: list[str], ids: list[int]) -> list[int]:
+        if len(ids) < 2:
+            return ids
+        body = "\n\n".join(f"[{k}] {self._clip(texts[i])}" for k, i in enumerate(ids, start=1))
+        gen = self.llm.generate(RANK_SYSTEM, [{"role": "user", "content":
+                                f"Question: {query}\n\nPassages:\n\n{body}\n\nRanking:"}],
+                                max_tokens=8 * len(ids) + 16, purpose="rerank-listwise")
+        picked: list[int] = []
+        for m in re.findall(r"\[?(\d+)\]?", gen.text):
+            k = int(m)
+            if 1 <= k <= len(ids) and ids[k - 1] not in picked:
+                picked.append(ids[k - 1])
+        return picked + [i for i in ids if i not in picked]  # missing ones keep their order
+
+
+def make_reranker(cfg, llm_getter=None):
+    r = cfg.retrieval
+    if not r.reranker:
+        return None
+    if str(r.reranker).startswith("llm"):
+        if llm_getter is None:
+            raise ValueError("The llm reranker needs an LLM; open the index with Rag.load")
+        style = r.reranker.split(":", 1)[1] if ":" in r.reranker else "listwise"
+        return LLMReranker(llm_getter, style, r.llm_rerank_window, r.llm_rerank_chars)
+    return Reranker(r.reranker, cfg.embedding.device)
+
+
+def _top(lst, chunks, n: int = 10) -> list[list]:
+    return [[chunks[i].chunk_id, round(float(s), 4)] for i, s in lst[:n]]
+
+
 class Retriever:
-    def __init__(self, index, config=None) -> None:
+    def __init__(self, index, config=None, llm_getter=None) -> None:
         self.index = index
         self.config = config or index.config
-        r = self.config.retrieval
-        self.reranker = Reranker(r.reranker, self.config.embedding.device) if r.reranker else None
+        self.reranker = make_reranker(self.config, llm_getter)
 
     def search(self, query: str, top_k: Optional[int] = None, exclude: set[str] = frozenset()) -> SearchResult:
+        with trace.span("search", "retriever", query=query, input=query) as sp:
+            res = self._search(query, top_k, exclude)
+            sp.set(confidence=res.confidence, found=len(res.hits),
+                   output=[[h.chunk_id, round(h.score, 4)] for h in res.hits])
+            return res
+
+    def _search(self, query, top_k, exclude) -> SearchResult:
         r = self.config.retrieval
         top_k = top_k or r.top_k
         idx = self.index
         lists: dict[str, list[tuple[int, float]]] = {}
         if r.dense and idx.store is not None and len(idx.store):
-            q = idx.embedder.encode_queries([query])[0]
-            lists["dense"] = idx.store.search(q, r.candidates)
+            with trace.span("dense", "retriever", model=self.config.embedding.model) as sp:
+                q = idx.embedder.encode_queries([query])[0]
+                lists["dense"] = idx.store.search(q, r.candidates)
+                sp.set(candidates={"dense": _top(lists["dense"], idx.chunks)})
         if r.bm25 and idx.bm25 is not None:
-            lists["bm25"] = idx.bm25.search(query, r.candidates)
-        fused = self._fuse(lists)
-        fused = [(i, s) for i, s in fused if idx.chunks[i].chunk_id not in exclude]
+            with trace.span("bm25", "retriever") as sp:
+                lists["bm25"] = idx.bm25.search(query, r.candidates)
+                sp.set(candidates={"bm25": _top(lists["bm25"], idx.chunks)})
+        with trace.span("fuse", "span", method=r.fusion if len(lists) > 1 else "single list") as sp:
+            fused = self._fuse(lists)
+            fused = [(i, s) for i, s in fused if idx.chunks[i].chunk_id not in exclude]
+            sp.set(candidates={"fused": _top(fused, idx.chunks)})
         raw = {name: dict(lst) for name, lst in lists.items()}
         hits = []
-        for i, s in fused[: max(r.rerank_candidates if self.reranker else top_k, top_k)]:
+        llm_rr = isinstance(self.reranker, LLMReranker)
+        pool = (r.llm_rerank_candidates if llm_rr else r.rerank_candidates) if self.reranker else top_k
+        for i, s in fused[: max(pool, top_k)]:
             c = idx.chunks[i]
             hits.append(Hit(c.chunk_id, c.doc_id, c.text, c.meta, score=s, fused=s,
                             dense=raw.get("dense", {}).get(i), bm25=raw.get("bm25", {}).get(i)))
         confidence = None
         if self.reranker and hits:
-            scores = self.reranker.score(query, [self._rerank_text(h) for h in hits])
-            for h, s in zip(hits, scores):
-                h.rerank = float(s)
-                h.score = float(s)
-            hits.sort(key=lambda h: -h.score)
-            confidence = hits[0].score
+            name = getattr(self.reranker, "name", "reranker")
+            with trace.span("rerank", "retriever", reranker=name, scored=len(hits)) as sp:
+                scores = self.reranker.score(query, [self._rerank_text(h) for h in hits])
+                for h, s in zip(hits, scores):
+                    h.rerank = float(s)
+                    h.score = float(s)
+                hits.sort(key=lambda h: -h.score)
+                if getattr(self.reranker, "calibrated", True):
+                    confidence = hits[0].score
+                sp.set(candidates={"reranked": [[h.chunk_id, round(h.score, 4)] for h in hits[:10]]},
+                       confidence=confidence)
         return SearchResult(query, hits[:top_k], confidence)
 
     @staticmethod
@@ -137,6 +257,8 @@ class Retriever:
         head = h.meta.get("heading") or ""
         title = h.meta.get("title") or ""
         prefix = " > ".join(p for p in (title, head) if p and p not in h.text[:200])
+        if h.meta.get("context"):  # contextual retrieval (Q-21)
+            prefix = f"{prefix}\n{h.meta['context']}" if prefix else h.meta["context"]
         return f"{prefix}\n{h.text}" if prefix else h.text
 
     def _fuse(self, lists: dict[str, list[tuple[int, float]]]) -> list[tuple[int, float]]:

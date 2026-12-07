@@ -34,7 +34,7 @@ from typing import Any, Callable, Optional
 import numpy as np
 
 from .bm25 import BM25Index
-from .chunking import Chunk, chunk_document
+from .chunking import Chunk, chunk_document, search_text
 from .config import RagConfig, dump_yaml, load_yaml
 from .embedders import embedder_from_config
 from .loaders import discover, parse_many
@@ -93,6 +93,7 @@ class RagIndex:
         self.manifest: dict[str, Any] = {"files": {}}
         self._store = None
         self._embedder = None
+        self._by_id: Optional[dict[str, Chunk]] = None
 
     # ---- loading ----------------------------------------------------------------
     @classmethod
@@ -122,13 +123,18 @@ class RagIndex:
         if (folder / "vectors.npy").exists():
             self.vectors = np.load(folder / "vectors.npy")
         if cfg.retrieval.bm25:
-            self.bm25 = BM25Index.load(folder) or BM25Index().fit([c.text for c in self.chunks])
+            self.bm25 = BM25Index.load(folder) or BM25Index().fit([search_text(c) for c in self.chunks])
         return self
 
     # ---- accessors -----------------------------------------------------------------
     @property
     def fingerprint(self) -> str:
         return self.manifest.get("fingerprint", "")
+
+    def chunk(self, chunk_id: str) -> Optional[Chunk]:
+        if self._by_id is None:
+            self._by_id = {c.chunk_id: c for c in self.chunks}
+        return self._by_id.get(chunk_id)
 
     @property
     def embedder(self):
@@ -153,6 +159,8 @@ class RagIndex:
             "embedding_model": self.config.embedding.model if self.vectors is not None else None,
             "dimensions": int(self.vectors.shape[1]) if self.vectors is not None and self.vectors.ndim == 2 else None,
             "bm25": self.bm25 is not None,
+            "contextual": self.config.contextual.enabled,
+            "contextualized_chunks": sum(1 for c in self.chunks if c.meta.get("context")),
             "vector_store": (self.store.kind if self.store is not None else None),
             "fingerprint": self.fingerprint,
             "updated": self.manifest.get("updated"),
@@ -163,7 +171,7 @@ class RagIndex:
     # ---- building --------------------------------------------------------------------
     @classmethod
     def build(cls, folder: str | os.PathLike, config: RagConfig,
-              progress: Optional[Callable[[str], None]] = None) -> tuple["RagIndex", dict]:
+              progress: Optional[Callable[[str], None]] = None, llm=None) -> tuple["RagIndex", dict]:
         """Create or incrementally update the index in ``folder``. Returns (index, report)."""
         folder = Path(folder)
         say = progress or (lambda msg: log.info(msg))
@@ -224,33 +232,40 @@ class RagIndex:
 
         # 3. assemble chunks: unchanged documents keep theirs, in their old order
         chunks: list[Chunk] = []
-        reuse_rows: list[int] = []  # old row for each chunk, -1 = needs a vector
-        old_rows: dict[str, int] = {}
-        old_by_text: dict[str, int] = {}
-        if old is not None:
-            same_embedder = (old.config.embedding.model == config.embedding.model
-                             and old.vectors is not None and config.retrieval.dense)
-            for i, c in enumerate(old.chunks):
-                old_rows[c.chunk_id] = i
-                if same_embedder:
-                    old_by_text.setdefault(text_sha(c.text), i)
         keep = set(unchanged)
         if old is not None and same_settings:
             for c in old.chunks:
                 if c.doc_id in keep:
                     chunks.append(c)
-                    reuse_rows.append(old_by_text.get(text_sha(c.text), -1))
         for doc_id in sorted(new_chunks):
-            for c in new_chunks[doc_id]:
-                chunks.append(c)
-                reuse_rows.append(old_by_text.get(text_sha(c.text), -1))
+            chunks.extend(new_chunks[doc_id])
+
+        # 3b. contextual retrieval: an LLM situates each new chunk in its document (Q-21)
+        contexts = None
+        if config.contextual.enabled and chunks:
+            from .contextual import contextualize
+
+            contexts = contextualize(chunks, {k: v["sha"] for k, v in entries.items()}, config,
+                                     folder, say, llm=llm)
+
+        # vectors are reused by the exact text that was embedded (context + chunk)
+        reuse_rows: list[int] = []  # old row for each chunk, -1 = needs a vector
+        old_by_text: dict[str, int] = {}
+        if old is not None:
+            same_embedder = (old.config.embedding.model == config.embedding.model
+                             and old.vectors is not None and config.retrieval.dense)
+            if same_embedder:
+                for i, c in enumerate(old.chunks):
+                    old_by_text.setdefault(text_sha(search_text(c)), i)
+        for c in chunks:
+            reuse_rows.append(old_by_text.get(text_sha(search_text(c)), -1))
         # 4. vectors: reuse what was embedded before, embed the rest
         vectors = None
         n_new = 0
         if config.retrieval.dense and chunks:
             need = [i for i, r in enumerate(reuse_rows) if r < 0]
             n_new = len(need)
-            fresh = cls._embed([chunks[i].text for i in need], config, say) if need else None
+            fresh = cls._embed([search_text(chunks[i]) for i in need], config, say) if need else None
             dim = (fresh.shape[1] if fresh is not None else old.vectors.shape[1])
             vectors = np.zeros((len(chunks), dim), dtype=np.float32)
             for i, r in enumerate(reuse_rows):
@@ -261,7 +276,7 @@ class RagIndex:
         say(f"{len(chunks)} chunks ({n_new} embedded now, {len(chunks) - n_new} reused)")
 
         # 5. keyword index
-        bm25 = BM25Index().fit([c.text for c in chunks]) if config.retrieval.bm25 else None
+        bm25 = BM25Index().fit([search_text(c) for c in chunks]) if config.retrieval.bm25 else None
 
         # 6. write everything, each file atomically, the manifest last
         folder.mkdir(parents=True, exist_ok=True)
@@ -293,6 +308,7 @@ class RagIndex:
                   "reused_vectors": len(chunks) - n_new if vectors is not None else 0,
                   "fingerprint": manifest["fingerprint"],
                   "content_changed": old is None or old.fingerprint != manifest["fingerprint"],
+                  "contexts": contexts,
                   "seconds": round(time.time() - t0, 2)}
         return index, report
 

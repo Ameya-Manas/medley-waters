@@ -457,15 +457,16 @@ def test_evaluation_retrieval_and_faithfulness(docs, tmp_path):
 
     def reply(system, messages):
         if system.startswith("You write evaluation"):
-            return "Question: How long do refunds take?"
-        if system.startswith("You check"):
-            return '{"claims": 2, "supported": 1}'
-        return "Five days [1]."
+            return '{"question": "How long do refunds take?", "answer": "Refunds take 5 business days."}'
+        if system.startswith("You check"):  # one statement per call here: supported
+            return '{"verdicts": [{"id": 1, "supported": true}]}'
+        return "Refunds reach the original payment method within five business days [1]."
 
     rag._llm = ScriptedLLM(reply)
-    rep = rag.evaluate(n_questions=3, regenerate=True)
-    assert rep["faithfulness"] == 0.5 and rep["answered"] == 1.0
+    rep = rag.evaluate(n_questions=3, regenerate=True, metrics=["retrieval", "faithfulness"])
+    assert rep["faithfulness"] == 1.0 and rep["answered"] == 1.0
     assert all(d["question"] == "How long do refunds take?" for d in rep["details"])
+    assert all(d["reference"] == "Refunds take 5 business days." for d in rep["details"])
 
 
 # ---- Q-16 serving ------------------------------------------------------------------------------
