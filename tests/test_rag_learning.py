@@ -305,7 +305,6 @@ def test_citation_statuses(docs, tmp_path):
 
 
 def test_nli_verifier_with_a_stub_model(monkeypatch):
-    from medley_waters.rag import verify as v
 
     class Stub:
         def entailment(self, premises, hypothesis):

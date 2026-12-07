@@ -49,7 +49,7 @@ import numpy as np
 
 from . import trace
 from .chunking import count_tokens
-from .prompts import CORRECTNESS_SYSTEM, GRADE_SYSTEM, QA_SYSTEM, RELEVANCE_SYSTEM, format_sources
+from .prompts import CORRECTNESS_SYSTEM, GRADE_SYSTEM, QA_SYSTEM, RELEVANCE_SYSTEM
 from .storage import atomic_write_text
 from .verify import is_claim, llm_verify, split_sentences, strip_citations
 
