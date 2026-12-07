@@ -7,6 +7,7 @@
     mw algorithms [--task classification]
     mw doctor
     mw rag index ./docs  |  mw rag ask "question"   (retrieval-augmented generation, SPEC Q)
+    mw mcp [--root DIR]  MCP server for AI agents (Claude Desktop/Code, Cursor...; SPEC P)
 
 Everything except DATA and --target has a default. The CLI only parses
 arguments and prints; all work is done by the Python API, so a future UI can
@@ -521,6 +522,27 @@ def cmd_doctor(args) -> int:
     return 0
 
 
+def cmd_mcp(args) -> int:
+    """SPEC P: serve the tools over MCP. stdout belongs to the protocol in stdio mode,
+    so every message here goes to stderr."""
+    from .mcp_server import Workspace, require_mcp, run
+
+    require_mcp()
+    roots = args.root or [os.environ.get("MW_MCP_ROOT") or os.getcwd()]
+    ws = Workspace(roots=[Path(r) for r in roots], allow_remote=args.allow_remote,
+                   models_dir=args.models, rag_index=args.index)
+    transport = "streamable-http" if args.http else "stdio"
+    where = "stdio" if not args.http else f"http://{args.host}:{args.port}{args.path or '/mcp'}"
+    print(f"medley-waters MCP server on {where}; workspace roots: "
+          + ", ".join(str(r) for r in ws.roots), file=sys.stderr)
+    if args.http and args.host not in ("127.0.0.1", "localhost", "::1"):
+        print("warning: listening beyond this machine with no authentication; anyone who can "
+              "reach the port can train models and read files inside the roots", file=sys.stderr)
+    run(ws, transport=transport, host=args.host, port=args.port, max_jobs=args.max_jobs,
+        path=args.path, keep_jobs=args.keep_jobs)
+    return 0
+
+
 # ---- parser --------------------------------------------------------------------
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
@@ -660,6 +682,29 @@ def build_parser() -> argparse.ArgumentParser:
     from .rag_cli import add_rag_parser
 
     add_rag_parser(sub)
+
+    m = sub.add_parser("mcp", help="MCP server so AI agents (Claude, Cursor, VS Code) can use mw",
+                       description="Serve medley-waters tools over the Model Context Protocol. "
+                                   "An MCP client starts this command; it talks over stdin/stdout "
+                                   "unless --http is given.")
+    m.add_argument("--root", action="append", metavar="DIR",
+                   help="folder the agent may read and write (repeatable; default: env "
+                        "MW_MCP_ROOT, else the current folder). Relative paths start at the first")
+    m.add_argument("--models", metavar="DIR", help="where models are saved (default ROOT/mw-models)")
+    m.add_argument("--index", metavar="DIR",
+                   help="default RAG index (default: env MW_RAG_INDEX, else ROOT/mw-rag-index)")
+    m.add_argument("--allow-remote", action="store_true",
+                   help="let tools read remote datasets (s3://, gs://, https://)")
+    m.add_argument("--max-jobs", type=int, default=1,
+                   help="jobs (training, prediction, indexing) that run at once; others queue")
+    m.add_argument("--keep-jobs", action="store_true",
+                   help="let running jobs finish after the server exits (default: stop them)")
+    m.add_argument("--http", action="store_true",
+                   help="serve over Streamable HTTP instead of stdio")
+    m.add_argument("--host", default="127.0.0.1", help="with --http (default: this machine only)")
+    m.add_argument("--port", type=int, default=8765, help="with --http")
+    m.add_argument("--path", help="with --http: URL path (default /mcp)")
+    m.set_defaults(func=cmd_mcp)
 
     for sp in (t, pr, s):
         sp.add_argument("--ray-address", help="connect to an existing Ray cluster (default: start locally)")

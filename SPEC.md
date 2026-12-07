@@ -1,6 +1,6 @@
 # Medley-Waters Specification
 
-Status: v0.13 draft · Scope: Regression, Classification and RAG (section Q). Clustering
+Status: v0.13 draft · Scope: Regression, Classification, RAG (section Q) and an MCP server (section P). Clustering
 must follow the same contracts when it arrives.
 
 Each rule is numbered so tests and pull requests can cite it ("implements D-3").
@@ -176,6 +176,7 @@ training, prediction, ensembles and serving share it. `feature_engineering=False
   | `neural` | nothing since section M put PyTorch in the core; kept so old commands work |
   | `text` | `sentence-transformers`, `transformers`, `torch` (section N). pip's default `torch` on Linux is the CUDA build; a CPU-only machine can install `torch` from the PyTorch CPU index first |
   | `rag` | section Q: `sentence-transformers`, `transformers`, `faiss-cpu`, `pypdf`, `python-docx`, `anthropic`, `openai` |
+  | `mcp` | section P: the MCP Python SDK (`mcp` 2.x) |
   | `all` | everything |
 - **I-3** `python -m medley_waters doctor` prints the detected hardware, the
   installed backends, and the exact `pip install` command that would enable the
@@ -609,8 +610,7 @@ search, the `hashing` embedder and the extractive answerer still work.
   "use_cache"}` and returns the result of Q-11, or `{"search": "..."}` for passages
   only. Bad input returns a JSON error (S-4). A replica requests a GPU only when the
   cluster has one.
-- **Q-17 Not yet built.** Multi-query expansion, an MCP server exposing the index as a
-  tool, ColPali page-image retrieval, a "does this corpus need RAG at all?" long-context
+- **Q-17 Not yet built.** Multi-query expansion, ColPali page-image retrieval, a "does this corpus need RAG at all?" long-context
   check, and Chroma as a vector store. Each gets numbered rules before it is built.
   HyDE and Graph-RAG are out of scope (decided 2026-12-07): the agent mode of Q-11
   covers multi-hop questions by searching again with names found in earlier results.
@@ -697,6 +697,67 @@ search, the `hashing` embedder and the extractive answerer still work.
   a 0-10 score per passage (one call each), which /10 is the score and the confidence.
   An invalid style MUST fail with the valid ones. An LLM reranker needs a generative LLM.
 
+## 7j. MCP server (P)
+
+`mw mcp` serves medley-waters over the Model Context Protocol, so an AI agent (Claude
+Desktop, Claude Code, Cursor, VS Code...) can search and ask the user's documents and
+train, use and explain tabular models. It is a thin layer over the CLI and the Python
+API: it adds no modelling of its own. Code: `medley_waters.mcp_server`; the `mcp` extra
+(MCP Python SDK 2.x).
+
+- **P-1 Tools.** The server exposes `workspace_info`; the RAG tools `rag_search` (passages
+  only, no LLM), `rag_ask` (the pipeline's own cited answer, with the options of
+  Q-11..Q-24: mode, corrective, verify/verifier, reranker, LLM, local-only, session),
+  `rag_index_info` and `rag_index`; the tabular tools `list_algorithms`, `train_model`,
+  `predict`, `explain`, `list_models`, `model_info`; and the job tools `job_status`,
+  `list_jobs`, `cancel_job`. Each has a description written for a model, a JSON schema
+  from its type hints, and annotations (read-only, destructive). Results are JSON.
+- **P-2 Transports.** stdio by default (the client starts `mw mcp` and talks over
+  stdin/stdout; nothing else may write to stdout). `--http` serves Streamable HTTP on
+  `127.0.0.1:8765/mcp`; another `--host` prints a warning, as there is no authentication.
+- **P-3 RAG in process.** RAG tools run in the server process and keep up to three
+  loaded indexes (with their embedder and reranker) between calls. A re-index (the
+  index's manifest changes) is picked up on the next call. Settings that need
+  re-indexing cannot be passed to `rag_ask` (Q-3).
+- **P-4 Workspace.** The server reads and writes only inside its workspace roots
+  (`--root DIR`, repeatable; default env `MW_MCP_ROOT`, else the current folder).
+  Relative paths start at the first root. Every path a tool receives, including the
+  values of path flags in `extra_args`, is resolved (`~`, `..`, symlinks) and MUST be
+  refused when it lands outside every root. For globs the part before the first wildcard
+  is checked and `..` after it is refused. Remote URIs are refused unless the server was
+  started with `--allow-remote`. Models default to `ROOT/mw-models`, predictions to
+  `ROOT/mw-predictions`, the index to `MW_RAG_INDEX` or `ROOT/mw-rag-index`.
+- **P-5 Jobs.** `train_model`, `predict`, `explain` with data and `rag_index` run the
+  matching `mw` command in a child process (`python -m medley_waters ...`, stdin closed,
+  no console window on Windows) and return a job: id, status (`queued`, `running`,
+  `succeeded`, `failed`, `cancelled`, `lost`), the command, the last log lines and, on
+  success, a result read from the command's output (model report, prediction summary,
+  SHAP ranking, index info). The tool waits up to `wait_seconds` (at most 300, sending
+  progress notifications with the latest log line) and otherwise returns the id for
+  `job_status`. A status of `succeeded` always comes with its result. Jobs run one at a
+  time by default (`--max-jobs N`); the rest queue. `cancel_job` kills the job's whole
+  process tree. Job state and logs are kept in `ROOT/.mw-mcp/jobs/`; a job that had not
+  ended when its server stopped is listed as `lost`. Running jobs are stopped when the
+  server exits, unless `--keep-jobs`.
+- **P-6 Tabular results.** `train_model` returns the model folder, task, algorithm,
+  metrics, validation scheme and leaderboard (from `report.json`, L-6). `predict` writes
+  the file of L-8 and returns its path, row count, prediction columns, a summary
+  (counts per class, or mean/quantiles) and a preview. `explain` without data returns
+  the importance saved at training (X-5); with data it returns columns ranked by mean
+  |SHAP| on those rows and, with `row`, that row's contributions, which add up to its
+  prediction with the base value. A model may be named by folder path or by its name
+  under the models folder.
+- **P-7 Untrusted content.** Text from documents and data is data, not instructions.
+  The server's instructions and the RAG tool descriptions say so, and every RAG result
+  carries an `untrusted_content_note`. Tools never execute content they read.
+- **P-8 Errors.** User errors (path outside the roots, missing file or index, unknown
+  job, bad option) come back as a tool error with a one-line reason; other failures as a
+  generic tool error, with the traceback only in the server log (stderr). A failed job
+  reports the `error:` line of its command.
+- **P-9 Local by default.** Nothing leaves the machine except what the user's own
+  settings send: an API LLM for `rag_ask` (`local_only=true` prevents it) and remote
+  datasets with `--allow-remote`.
+
 ## 8. Serving (S)
 
 - **S-1** One Ray Serve deployment serves any `TrainedModel`.
@@ -753,6 +814,9 @@ search, the `hashing` embedder and the extractive answerer still work.
   `MW_RAG_INDEX`, `--index`). `ask` prints the answer, the cited sources (path and
   page/row/section) and one line with the mode used, whether it escalated, and the LLM;
   `--json` prints the full result.
+- **L-11 MCP.** `mw mcp [--root DIR]... [--http [--host] [--port]] [--max-jobs N]
+  [--allow-remote] [--keep-jobs]` serves the tools of section P. It prints one line to
+  stderr saying where it listens and which roots it may use.
 
 ## 10. Out of scope for v0.13
 
