@@ -28,9 +28,13 @@ dependencies = [
 # GPU whenever one is present. "gpu" adds the GPU-only libraries on top.
 boosting = ["xgboost>=2.1", "lightgbm>=4.0", "catboost>=1.2"]
 neural = []  # kept so old install commands work: the neural models are now in the core
+# cuML (RAPIDS GPU scikit-learn equivalents) is Linux only. The floor matters: cuml-cu12
+# releases before 25.10 are only placeholder packages on PyPI that fetch the real wheel from
+# pypi.nvidia.com and have no Python 3.13 wheels, so pip backtracking to them breaks the
+# install (SPEC I-6). From 25.10 on, real wheels for Python 3.10 to 3.13+ are on PyPI.
 gpu = [
   "medley-waters[boosting,neural]",
-  "cuml-cu12>=25.0; platform_system == 'Linux'",  # GPU scikit-learn equivalents (RAPIDS)
+  "cuml-cu12>=25.10; platform_system == 'Linux' and (platform_machine == 'x86_64' or platform_machine == 'aarch64')",
 ]
 explain = ["shap>=0.46", "matplotlib"]  # SHAP explanations (mw train/predict --explain)
 # Text: sentence embeddings for free-text columns and fine-tuned language models (SPEC N).
@@ -47,7 +51,9 @@ rag = ["sentence-transformers>=3.0", "transformers>=4.56", "torch>=2.3", "faiss-
 tracing = ["opentelemetry-sdk>=1.25", "opentelemetry-exporter-otlp-proto-http>=1.25"]
 # MCP server for AI agents (SPEC P): `mw mcp`. SDK 2.x keeps stray output off the stdio wire.
 mcp = ["mcp>=2.0,<3"]
-all = ["medley-waters[gpu,explain,text,rag,tracing,mcp]"]
+# "all" leaves out "gpu": cuML pulls several GB of CUDA libraries and only helps on an NVIDIA
+# machine. Add it there: pip install -e ".[all,gpu]" (SPEC I-6).
+all = ["medley-waters[boosting,explain,text,rag,tracing,mcp]"]
 excel = ["openpyxl"]
 cloud = ["s3fs", "gcsfs", "adlfs"]
 dev = ["pytest", "requests", "shap>=0.46", "matplotlib", "pyyaml", "opentelemetry-sdk>=1.25",

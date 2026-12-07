@@ -172,18 +172,29 @@ training, prediction, ensembles and serving share it. `feature_engineering=False
   | Extra | Adds |
   |---|---|
   | `boosting` | xgboost, lightgbm, catboost (the Linux wheels of xgboost and catboost already contain CUDA support) |
-  | `gpu` | `boosting`, plus `cuml-cu12` (GPU scikit-learn equivalents) and `torch` |
+  | `gpu` | `boosting`, plus `cuml-cu12>=25.10` on Linux x86_64/aarch64 (GPU scikit-learn equivalents); see I-6 |
   | `neural` | nothing since section M put PyTorch in the core; kept so old commands work |
   | `text` | `sentence-transformers`, `transformers`, `torch` (section N). pip's default `torch` on Linux is the CUDA build; a CPU-only machine can install `torch` from the PyTorch CPU index first |
   | `rag` | section Q: `sentence-transformers`, `transformers`, `faiss-cpu`, `pypdf`, `python-docx`, `anthropic`, `openai` |
   | `mcp` | section P: the MCP Python SDK (`mcp` 2.x) |
-  | `all` | everything |
+  | `all` | `boosting`, `explain`, `text`, `rag`, `tracing`, `mcp`: everything except `gpu` (I-6) |
 - **I-3** `python -m medley_waters doctor` prints the detected hardware, the
   installed backends, and the exact `pip install` command that would enable the
   missing GPU backends for this machine.
+  On Linux, when an NVIDIA card is on the PCI bus but no driver is loaded, the hint
+  says to install the driver instead.
 - **I-4** A missing optional dependency MUST never break `import medley_waters`.
   The algorithm shows `available: false`, and training it raises an error that
   contains the install command.
+- **I-5** Every extra, `all` included, MUST install with plain `pip install` on every
+  supported Python (3.10 to 3.13), with no extra package index and no GPU driver.
+- **I-6** cuML. `cuml-cu12` releases before 25.10 are placeholder packages on PyPI
+  that download the real wheel from pypi.nvidia.com at install time and have no
+  Python 3.13 wheels, so a resolver that backtracks to them fails. The `gpu` extra
+  therefore requires `cuml-cu12>=25.10` (real PyPI wheels for 3.10 to 3.13+) and only
+  on Linux x86_64/aarch64. `all` leaves `gpu` out, because cuML pulls several GB of
+  CUDA libraries that only help on an NVIDIA machine; such a machine installs
+  `".[all,gpu]"`. Without cuML, the scikit-learn models run on the CPU (H-4, I-4).
 
 ## 5. Registry and plugins (R)
 

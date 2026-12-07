@@ -147,9 +147,31 @@ def hardware() -> dict[str, Any]:
     }
 
 
+def nvidia_card_without_driver() -> bool:
+    """Linux: an NVIDIA card is on the PCI bus but no driver is loaded (SPEC I-3)."""
+    if not os.path.isdir("/sys/bus/pci/devices") or shutil.which("nvidia-smi"):
+        return False
+    try:
+        for dev in os.listdir("/sys/bus/pci/devices"):
+            base = os.path.join("/sys/bus/pci/devices", dev)
+            with open(os.path.join(base, "vendor")) as f:
+                vendor = f.read().strip()
+            with open(os.path.join(base, "class")) as f:
+                cls = f.read().strip()
+            # 0x10de = NVIDIA; class 0x03xxxx = display controller
+            if vendor == "0x10de" and cls.startswith("0x03"):
+                return not os.path.exists("/proc/driver/nvidia/version")
+    except OSError:
+        return False
+    return False
+
+
 def install_hint(gpus: list | None = None) -> str:
     gpus = local_gpus() if gpus is None else gpus
     if gpus:
         return ('pip install "medley-waters[gpu]"  # CUDA builds of XGBoost/CatBoost, '
-                "cuML and PyTorch")
+                "cuML (Linux) and PyTorch")
+    if nvidia_card_without_driver():
+        return ("an NVIDIA GPU is present but its driver is not installed (nvidia-smi not "
+                "found): install the NVIDIA driver, then run mw doctor again")
     return 'pip install "medley-waters[boosting]"  # no GPU found; CPU builds only'
