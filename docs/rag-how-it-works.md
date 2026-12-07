@@ -50,6 +50,8 @@ mw rag trace --list       # recent traces
 mw rag trace ID --json    # the raw JSON
 ```
 
+An example (shortened):
+
 ```
 Trace 20261207-101501-a3f9c2  9.31s  How long do refunds take?
 |- cache-lookup [span] 1ms  hit=false
@@ -112,13 +114,23 @@ mw rag eval --name corrective --corrective
 mw rag compare base corrective
 ```
 
+Real output, from the measurements below (15 questions, local 1.5B model):
+
 ```
-metric                       base   corrective     B - A
-faithfulness                0.812        0.905    +0.093
-correctness                 0.700        0.717    +0.017
-answer_seconds_mean          9.10        21.40    +12.30
+A = ans_fast   B = ans_corrective   (15 questions in common)
+
+metric                             A             B     B - A
+context_precision              0.967         1.000    +0.033
+faithfulness                   0.857         0.786    -0.071
+correctness                    1.000         0.900    -0.100
+answered                       1.000         0.933    -0.067
+
+answer_seconds_mean                10.80         22.59    +11.79
+answer_llm_calls_mean               1.00          3.60     +2.60
+
 per question:  A better / B better / same
-  faithfulness          1 /   4 /  10
+  correctness            2 /   0 /  13
+
 settings that differ:
   agent.corrective: False -> True
 ```
@@ -253,7 +265,88 @@ mw rag compare xenc llm-rerank
 
 ## Measured on a small corpus
 
-MEASUREMENTS
+Setup (2026-12-07): 8 Wikipedia articles about places (Warsaw, Newcastle upon Tyne,
+Fresno, Jacksonville, Southern California, Victoria (Australia), Kenya, the Amazon
+rainforest), 14 paragraphs each, from the SQuAD v1.1 validation set; 100-token chunks
+(193 chunks); **112 human-written SQuAD questions**, one per paragraph, each mapped to
+the chunk that holds its answer. Defaults otherwise (bge-small embedder, BM25, RRF,
+bge-reranker-base). LLM: Qwen2.5-1.5B-Instruct on a 4-core CPU (about 3 tokens/s), also
+the judge; contexts by Qwen2.5-0.5B-Instruct. This is a small, easy corpus and a very
+small model: read the numbers as a worked example of *how to measure*, not as verdicts
+on the techniques.
+
+**Retrieval** (`recall@5` = the right chunk is among the 5 given to the LLM):
+
+| setup | recall@1 | recall@5 | MRR |
+|---|---|---|---|
+| BM25 only | 0.768 | 0.938 | 0.833 |
+| dense only | 0.714 | 0.955 | 0.815 |
+| hybrid (RRF), no reranker | 0.786 | 0.955 | 0.861 |
+| hybrid + cross-encoder reranker (default) | **0.884** | **0.973** | **0.923** |
+
+Hybrid beats either retriever alone, and the reranker adds 10 points at rank 1.
+
+**Contextual retrieval** (same questions, second index, 193 contexts written in 25
+minutes, 364k input and 9k output tokens):
+
+| setup | without contexts: recall@1 / @5 | with contexts: recall@1 / @5 |
+|---|---|---|
+| dense only | 0.714 / 0.955 | 0.670 / 0.893 |
+| BM25 only | 0.768 / 0.938 | 0.741 / 0.911 |
+| hybrid, no reranker | 0.786 / 0.955 | 0.741 / 0.929 |
+| hybrid, recall@20 | 0.982 at 20 | 0.991 at 20 |
+| hybrid + reranker (default) | 0.884 / 0.973 | **0.893 / 0.982** |
+
+Mixed. With the reranker it helped a little (one more question in the top 5); without it,
+it hurt. Why: here the question almost always names the place, and the right *document*
+was already found 99% of the time (document recall@5 0.991). The hard part is picking
+the right chunk *within* a document, and the 0.5B model's contexts mostly repeat the
+document's headline facts ("The Amazon rainforest spans 7,000,000 square kilometers..."),
+which makes chunks of the same document look more alike. Contextual retrieval pays off
+when chunks lose *which document* they belong to (many similar reports, contracts,
+quarterly filings) and with a stronger context writer. `mw rag compare` shows it per
+question: 20 questions better without, 13 better with, 79 the same (dense only).
+
+**LLM reranking** (20 questions, Qwen 1.5B, listwise over 20 candidates):
+
+| reranker | recall@1 | recall@5 | MRR | seconds per question |
+|---|---|---|---|---|
+| cross-encoder bge-reranker-base | **0.95** | **1.00** | **0.963** | 3 |
+| LLM listwise, Qwen2.5-1.5B | 0.55 | 0.90 | 0.713 | 52 |
+
+A 1.5B model is a poor ranker: it put the right passage first only 11 times in 20.
+Listwise ranking needs a strong model (RankGPT used GPT-3.5/4); try it with Ollama 7-8B
+or an API model before drawing conclusions.
+
+**Answers** (15 questions, fast mode, judged by the same 1.5B model):
+
+| setup | faithfulness | correctness | answered | answer relevance | s / answer | LLM calls / answer |
+|---|---|---|---|---|---|---|
+| fast | **0.857** | **1.000** | **1.000** | **0.797** | 10.8 | 1.0 |
+| fast + `--corrective` | 0.786 | 0.900 | 0.933 | 0.689 | 22.6 | 3.6 |
+
+With a 1.5B model as grader, corrective RAG made things slightly worse at twice the time:
+the grader once threw away the passage that held the answer (so the answer became "I
+couldn't find this"), and once kept a passage about Newcastle for a question about a
+Warsaw castle. The self-checks are only as good as the model doing the checking.
+
+**Citation check with the NLI model** (`--verify --verifier nli`, no extra LLM call, under
+a second per answer): of 15 checked sentences, 6 were supported by their cited source, 6
+had no citation (the 1.5B model often forgets them; all 6 were supported by some
+source), and 3 were flagged unsupported. One flag was a real hallucination the LLM judge
+missed: "The Saxon Garden in Polish is known as the Szańskiej Hala" (the source says
+*Ogród Saski*); the judge still scored that answer correct. A small specialised checker
+can beat a small general judge.
+
+**What to take from this.** (1) Measure on your own documents: the same technique helped
+in one setup and hurt in another. (2) Retrieval quality was already high here, so the
+answer side (model size) is the bottleneck. (3) Every LLM-powered technique here
+(contexts, grading, repair, LLM reranking, LLM judging) scales with the model; re-run
+these comparisons with Ollama 7-8B or Claude and watch which numbers move.
+
+Reproduce: index the articles, write the question file, then for example
+`mw rag eval --name base --metrics retrieval --question-file questions.jsonl` and
+`mw rag compare base other`.
 
 ---
 
