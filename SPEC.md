@@ -1,7 +1,7 @@
 # Medley-Waters Specification
 
-Status: v0.12 draft · Scope: Regression and Classification (Clustering and RAG must
-follow the same contracts when they arrive).
+Status: v0.13 draft · Scope: Regression, Classification and RAG (section Q). Clustering
+must follow the same contracts when it arrives.
 
 Each rule is numbered so tests and pull requests can cite it ("implements D-3").
 **MUST** is a hard rule, checked by tests. **SHOULD** is the default behaviour,
@@ -175,6 +175,7 @@ training, prediction, ensembles and serving share it. `feature_engineering=False
   | `gpu` | `boosting`, plus `cuml-cu12` (GPU scikit-learn equivalents) and `torch` |
   | `neural` | nothing since section M put PyTorch in the core; kept so old commands work |
   | `text` | `sentence-transformers`, `transformers`, `torch` (section N). pip's default `torch` on Linux is the CUDA build; a CPU-only machine can install `torch` from the PyTorch CPU index first |
+  | `rag` | section Q: `sentence-transformers`, `transformers`, `faiss-cpu`, `pypdf`, `python-docx`, `anthropic`, `openai` |
   | `all` | everything |
 - **I-3** `python -m medley_waters doctor` prints the detected hardware, the
   installed backends, and the exact `pip install` command that would enable the
@@ -191,8 +192,8 @@ training, prediction, ensembles and serving share it. `feature_engineering=False
   `native_multilabel`, `gpu`.
 - **R-2** `(paradigm, name)` is unique.
 - **R-3** External packs register through the entry-point group
-  `medley_waters.algorithms`, whose hook receives the registry. Clustering and RAG
-  ship this way.
+  `medley_waters.algorithms`, whose hook receives the registry. Clustering ships this
+  way; RAG is a pipeline with its own module (section Q).
 - **R-4** A new paradigm adds its metrics, its default metric, and (if needed) its
   serving payload. No other module changes.
 
@@ -498,6 +499,121 @@ C). They are part of the core install (I-1) and compete in auto mode by default.
   (downloaded once), so a saved model stays small. Both load on a GPU only where one is
   available (S-3).
 
+## 7i. Retrieval-augmented generation (Q)
+
+RAG answers questions from a user's documents: it finds the passages that matter and has
+a language model write an answer that cites them. It is a pipeline, not a trained
+estimator, so it lives in `medley_waters.rag` and `mw rag`, outside the algorithm
+registry (R). Heavy dependencies are in the `rag` extra (I-2); without it, keyword
+search, the `hashing` embedder and the extractive answerer still work.
+
+- **Q-1 Configuration.** Every stage is configurable and every setting has a default
+  (`RagConfig`: `documents`, `chunking`, `embedding`, `store`, `retrieval`, `llm`,
+  `agent`, `cache`, `indexing`). Three levels give the same settings: zero config
+  (`mw rag index ./docs`, `mw rag ask "..."`), command-line flags, and a full `rag.yaml`
+  (`mw rag init` writes one with every default). Flags override the file, which
+  overrides the defaults. Unknown sections, settings or values MUST fail with the list
+  of valid ones.
+- **Q-2 Defaults only.** Auto mode uses the defaults; it does not search over pipeline
+  setups. `mw rag eval` (Q-15) is how a user compares setups.
+- **Q-3 Stored settings.** The index folder keeps the configuration it was built with
+  (`config.yaml`) and the document paths as absolute paths, so `ask`, `serve` and a
+  later `index` need no flags. Query-time settings (retrieval, LLM, agent, cache) MAY be
+  overridden per run; settings that change chunks or vectors (chunking, embedding model)
+  MUST NOT be, and say to re-index instead.
+- **Q-4 Documents.** Inputs are files, folders (recursive) and globs. Formats: PDF
+  (per page), DOCX (headings and tables kept), HTML (scripts and styles dropped),
+  Markdown, text, CSV/TSV (one document per `csv_rows_per_doc` rows, as `column: value`
+  lines), JSON and JSON Lines (one per record). Unknown extensions and the `exclude`
+  patterns (`.git`, `node_modules`, the index itself...) are skipped. A file that fails
+  to parse is reported (`failed`) and the rest are indexed. Each chunk keeps its source,
+  title, heading, and page/row/item so citations can point at them.
+- **Q-5 Chunking.** Sizes are counted in tokens estimated as words plus punctuation (no
+  tokenizer download). `recursive` (default, 500 tokens, 50 overlap) splits on
+  paragraphs, then lines, sentences, clauses and words, only as far as needed, and packs
+  neighbours up to the size with overlap; `fixed` uses word windows; `page` keeps a page
+  or row whole unless it is over the size; `none` never splits. No chunk crosses a page
+  or row. A chunk MUST NOT exceed `chunk_size` unless a single word does.
+- **Q-6 Dense retrieval.** `embedding.model` is any sentence-transformers model (default
+  `BAAI/bge-small-en-v1.5`, with the query instruction that family expects),
+  `openai:<model>`, or `hashing` (no model; lexical). Vectors are L2-normalised and
+  searched exactly by inner product, with FAISS when installed and NumPy otherwise.
+  Embedding, reranking and a local LLM use a GPU when the process has one, under the
+  device policy of H-2 (`--device`, `MW_DEVICE`).
+- **Q-7 Keyword retrieval.** BM25 (Okapi, k1 = 1.5, b = 0.75) on lower-cased word
+  tokens, on by default (`--no-bm25`). At least one of BM25 and dense MUST be on.
+- **Q-8 Ray indexing.** With `indexing.parallel` `on`, or `auto` once a corpus reaches
+  `min_files_for_ray` files / `min_chunks_for_ray` chunks, parsing and chunking run as
+  Ray tasks over batches of files and embedding runs as a Ray Data actor pool, one model
+  per actor, with one GPU per actor when the cluster has GPUs. Results MUST be the same
+  as the in-process path.
+- **Q-9 Incremental indexing.** Re-indexing reads a file only when its size or
+  modification time changed, and re-parses it only when its content hash changed.
+  Unchanged documents keep their chunks, and any chunk whose text was embedded before
+  (same model) reuses its vector. Deleted documents drop out. Changing a setting that
+  affects chunks re-chunks everything but still reuses vectors of identical chunk texts.
+  The index `fingerprint` (document hashes plus index settings) changes exactly when the
+  content does. Every file is written atomically, the manifest last.
+- **Q-10 Hybrid search.** Each retriever returns `candidates` (50) chunks; `rrf`
+  (default; score = sum of 1/(60 + rank)) or `weighted` (min-max scaled, `dense_weight`)
+  fusion merges them; a cross-encoder (`retrieval.reranker`, default
+  `BAAI/bge-reranker-base`, `none` to turn off) rescores the best `rerank_candidates`
+  (30) in 0..1, and the best `top_k` (5) go to the LLM. The best reranker score is the
+  search's `confidence` (None without a reranker).
+- **Q-11 Answering modes and LLMs.** `fast` runs one search and one LLM call. `agent` lets
+  the LLM loop: it starts from a search on the question, then each turn replies with a
+  JSON action, `search` (new query) or `answer`; new passages are numbered on from the
+  earlier ones and passages already shown are not repeated. The loop is capped by
+  `agent.max_steps` searches (4) and `agent.max_total_tokens` generated tokens (20,000);
+  at a cap the LLM is told to answer from what it has. `auto` (default) runs `fast`, and
+  escalates to `agent`, seeded with the first search, when the confidence is below
+  `agent.escalate_below` (0.35), when the first search finds nothing, or when the LLM
+  replies `INSUFFICIENT:`. Answers cite sources inline as `[n]`; the result lists every
+  passage given to the LLM with `cited` true/false, plus `mode_used`, `escalated`,
+  `escalation_reason`, `steps` (each search, its confidence and new passages) and
+  `tokens`. When nothing relevant is found the answer says so instead of guessing.
+  LLM providers: `ollama` and `hf` (local, no key), `anthropic` (Claude, default
+  `claude-opus-5-5`) and `openai` (or any OpenAI-compatible `base_url`), and
+  `extractive` (no LLM: the best matching sentences, with citations). `auto` picks a
+  running Ollama server, else Claude or OpenAI when their key is set and `allow_api`
+  (`--local-only` turns that off), else a local Hugging Face model
+  (`Qwen/Qwen2.5-1.5B-Instruct` on a CPU, `-3B-` on a GPU), else extractive. Agent mode
+  needs a generative LLM; with `extractive` it answers from the best passages and says
+  so.
+- **Q-12 Answer cache.** On by default: the same question (normalised for case, spaces
+  and end punctuation) with the same settings and LLM on the same index fingerprint
+  returns the stored answer, marked `cached: "exact"`. Opt-in semantic cache
+  (`--semantic-cache`) reuses the answer of a question whose embedding has cosine >=
+  `semantic_threshold` (0.95). Answers cached for other fingerprints are dropped when an
+  index opens, so changed documents MUST never return stale answers.
+- **Q-13 Memory.** Short-term conversation memory is on by default: the last
+  `memory_turns` (6) exchanges of a `session` are shown to the LLM, and a question that
+  looks like a follow-up (a pronoun or reference, or four words or fewer) is first
+  rewritten into a standalone question, which is what is searched and cached.
+  `mw rag forget` clears a session. Opt-in long-term memory recalls the most similar
+  exchanges of other sessions as background notes, never as citable sources. Memory and
+  cache live in `cache.sqlite` in the index folder.
+- **Q-14 Portability.** Paths, file writes (temporary file then `os.replace`, retried
+  briefly when Windows holds a file) and SQLite storage MUST work the same on Windows,
+  macOS and Linux.
+- **Q-15 Evaluation.** `mw rag eval` generates test questions from a sample of chunks
+  spread across documents (by the LLM; with `extractive`, a sentence of the chunk), saves
+  them in `eval_questions.jsonl` and reuses them until the fingerprint changes. It
+  reports `recall@1`, `recall@k`, MRR and document recall@k, and with a generative LLM
+  `faithfulness` (share of the answer's claims that an LLM judge finds supported by its
+  sources) and `answered`. `--min-recall` and `--min-faithfulness` make it a check: the
+  command exits with code 2 when a score is below its bar.
+- **Q-16 Serving.** `mw rag serve` deploys the index on Ray Serve. `GET /<name>` returns
+  the index info; `POST /<name>` takes `{"question", "mode", "session", "top_k",
+  "use_cache"}` and returns the result of Q-11, or `{"search": "..."}` for passages
+  only. Bad input returns a JSON error (S-4). A replica requests a GPU only when the
+  cluster has one.
+- **Q-17 Not yet built.** Multi-query expansion, an MCP server exposing the index as a
+  tool, ColPali page-image retrieval, a "does this corpus need RAG at all?" long-context
+  check, and Chroma as a vector store. Each gets numbered rules before it is built.
+  HyDE and Graph-RAG are out of scope (decided 2026-12-07): the agent mode of Q-11
+  covers multi-hop questions by searching again with names found in earlier results.
+
 ## 8. Serving (S)
 
 - **S-1** One Ray Serve deployment serves any `TrainedModel`.
@@ -547,11 +663,19 @@ C). They are part of the core install (I-1) and compete in auto mode by default.
   algorithms and hardware. Each accepts `--json`.
 - **L-9 Clusters.** `--ray-address` connects `train`, `predict` and `serve` to an
   existing Ray cluster. Without it, a local Ray instance is started.
+- **L-10 RAG.** `mw rag index [DOCS...]`, `mw rag ask "QUESTION"`, `mw rag chat`,
+  `mw rag search "QUERY"`, `mw rag eval`, `mw rag serve`, `mw rag info`,
+  `mw rag forget` and `mw rag init` (section Q). Every one works with no option but the
+  documents or the question; the index folder defaults to `./mw-rag-index` (env
+  `MW_RAG_INDEX`, `--index`). `ask` prints the answer, the cited sources (path and
+  page/row/section) and one line with the mode used, whether it escalated, and the LLM;
+  `--json` prints the full result.
 
-## 10. Out of scope for v0.12
+## 10. Out of scope for v0.13
 
 A graphical UI (planned after the CLI), neural tabular models on the distributed tier, TabPFN
 (its current weights are non-commercial and need a sign-in token),
 text features and language models on the distributed tier (N-9), Optuna search and ASHA,
-experiment tracking, multi-output regression, multi-label on the distributed tier.
+experiment tracking, multi-output regression, multi-label on the distributed tier, and the
+RAG items listed in Q-17.
 Each will be added as a numbered rule before it is built.

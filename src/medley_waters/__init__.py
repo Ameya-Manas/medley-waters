@@ -19,8 +19,9 @@ from .core import (REGISTRY, AlgorithmSpec, Estimator, GpuSupport, Paradigm, Skl
 from .devices import hardware
 from .ray_backend import ModelDeployment, auto_train, TrainedModel, TuneOptions, compare, shutdown, train
 from .ray_backend import serve_model as serve
+from . import rag  # noqa: E402  (retrieval-augmented generation, SPEC Q; models load lazily)
 
-__version__ = "0.5.0"
+__version__ = "0.7.0"
 
 
 def list_algorithms(
@@ -39,5 +40,5 @@ load = TrainedModel.load
 __all__ = [
     "AlgorithmSpec", "Estimator", "GpuSupport", "hardware", "ModelDeployment", "Paradigm", "REGISTRY",
     "SklearnStyleEstimator", "TrainedModel", "auto_train", "TuneOptions", "compare", "get_algorithm",
-    "list_algorithms", "load", "register", "serve", "shutdown", "train",
+    "list_algorithms", "load", "rag", "register", "serve", "shutdown", "train",
 ]

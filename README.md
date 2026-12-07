@@ -19,6 +19,7 @@ mw train data.csv --target churned --tune-threshold           # tune the decisio
 mw train tweets.csv --target target --metric f1 --text-model   # + a fine-tuned language model (text)
 mw serve mw-models/<model> --port 8000
 mw info mw-models/<model>   |   mw algorithms   |   mw doctor
+mw rag index ./docs   &&   mw rag ask "How long do refunds take?"   # ask your documents (RAG)
 ```
 
 Only the dataset and the target are required. By default `mw train` uses 5-fold
@@ -115,6 +116,66 @@ Example (Kaggle House Prices, scored on RMSE of log price):
 mw train train.csv --task regression --target SalePrice --drop Id --metric rmsle --tune 70
 ```
 
+## Ask your documents (RAG)
+
+`mw rag` answers questions from your own files with citations. Install the extra once:
+`pip install -e ".[rag]"`.
+
+```bash
+mw rag index ./docs                          # PDF, DOCX, HTML, Markdown, text, CSV, JSON
+mw rag ask "How long do refunds take?"       # answer + cited sources
+mw rag chat                                  # follow-up questions remember the conversation
+mw rag search "error E1042"                  # just the best passages, no LLM
+mw rag eval --min-recall 0.8                 # score the setup on questions generated from your docs
+mw rag serve --port 8000                     # HTTP endpoint on Ray Serve
+```
+
+Re-running `mw rag index` only processes files that changed (new, edited or deleted),
+and cached answers are dropped when the documents change.
+
+How a question is answered:
+
+- **Hybrid search.** Keyword search (BM25) finds exact names, codes and numbers;
+  vector search (`BAAI/bge-small-en-v1.5`) finds passages that mean the same thing in
+  other words. The two lists are merged (reciprocal rank fusion) and a reranker
+  (`BAAI/bge-reranker-base`) reads each candidate with the question to pick the best 5.
+- **Modes.** `--mode fast` does one search and one answer. `--mode agent` lets the LLM
+  search several times (new words, narrower sub-questions) before answering.
+  `--mode auto` (default) starts fast and switches to agent when the best passage looks
+  weak or the LLM says the passages are not enough. The last line of `mw rag ask` says
+  which mode ran and why.
+- **Any LLM.** `--llm auto` (default) uses Ollama if it is running, else Claude or
+  OpenAI if `ANTHROPIC_API_KEY` / `OPENAI_API_KEY` is set, else a small local
+  Hugging Face model (`Qwen/Qwen2.5-1.5B-Instruct` on a CPU). Choose yourself with
+  `--llm ollama:llama3.1:8b`, `--llm anthropic`, `--llm openai:gpt-5-mini`,
+  `--llm hf:Qwen/Qwen2.5-3B-Instruct`, or `--llm extractive` (no LLM). `--local-only`
+  keeps documents on your machine. For good answers on a CPU, Ollama with a 3B-8B model
+  or an API model works much better than the built-in 1.5B model.
+- **Caches and memory.** Repeated questions come from the answer cache; `chat` and
+  `ask --session NAME` remember the last 6 exchanges and rewrite follow-ups like "and
+  when does it close?" into a full question. `--semantic-cache` and
+  `--long-term-memory` are opt-in. `mw rag forget` clears a conversation.
+
+Every stage can be changed. Flags cover the common ones (`--embedder`, `--chunk-size`,
+`--chunk-overlap`, `--chunking`, `--no-bm25`, `--reranker NAME|none`, `--fusion`,
+`--top-k`, `--max-steps`, `--escalate-below`, `--device`); `mw rag init` writes a
+`rag.yaml` with every setting at its default, and `mw rag index --config rag.yaml`
+uses it. The index folder (`./mw-rag-index`, or `--index DIR`) keeps the settings, so
+`ask`, `chat` and `serve` need no flags.
+
+```python
+from medley_waters import rag
+
+r = rag.index("./docs")                          # or rag.load("mw-rag-index")
+out = r.ask("How long do refunds take?")
+print(out["answer"]); print([s["source"] for s in out["sources"] if s["cited"]])
+r.evaluate(n_questions=30)                        # recall@k, MRR, faithfulness
+```
+
+The rules are SPEC section Q. Not built yet: multi-query search, an MCP server, ColPali
+page-image search, and a "do you even need RAG?" check. HyDE and Graph-RAG are not
+planned.
+
 ## Python
 
 ```python
@@ -147,7 +208,7 @@ Full install (every optional feature) from a fresh clone:
 ```bash
 # CPU machine: the CPU build of PyTorch first (Linux), then everything except cuML
 pip install torch --index-url https://download.pytorch.org/whl/cpu
-pip install -e ".[boosting,explain,text,excel,cloud,dev]"
+pip install -e ".[boosting,explain,text,rag,excel,cloud,dev]"
 
 # NVIDIA GPU machine (Linux): "all" = boosting, cuML, PyTorch, SHAP and text
 pip install -e ".[all,excel,cloud,dev]"
@@ -158,10 +219,11 @@ pip install -e ".[all,excel,cloud,dev]"
 | `boosting` | XGBoost, LightGBM, CatBoost |
 | `explain` | SHAP explanations (`--explain`) |
 | `text` | sentence embeddings and fine-tuned language models (`--text-model`) |
+| `rag` | `mw rag`: embeddings, reranker, local LLM, FAISS, PDF/DOCX reading, Claude and OpenAI SDKs |
 | `excel` | reading `.xlsx` files |
 | `cloud` | `s3://`, `gs://`, `abfs://` data |
 | `gpu` | `boosting` + cuML + PyTorch (NVIDIA GPUs, Linux) |
-| `all` | `gpu` + `explain` + `text` |
+| `all` | `gpu` + `explain` + `text` + `rag` |
 | `dev` | pytest and test helpers |
 
 ```bash
@@ -175,7 +237,7 @@ pytest tests
 ```
 src/medley_waters/
   core/
-    paradigms.py      Paradigm enum: regression, classification (+ clustering, rag reserved)
+    paradigms.py      Paradigm enum: regression, classification (+ clustering reserved)
     base.py           Estimator interface: fit / predict / predict_proba / save / load
     registry.py       AlgorithmSpec + Registry, plugin entry points
   algorithms/
@@ -192,6 +254,18 @@ src/medley_waters/
     io.py             load a dataset from a file, folder, glob or URI
   devices.py          GPU detection, device policy (auto/gpu/cpu), install hints
   cli.py              the `mw` command (thin layer over the Python API)
+  rag_cli.py          the `mw rag` commands
+  rag/                retrieval-augmented generation (SPEC Q)
+    config.py         RagConfig: every stage's settings, rag.yaml
+    loaders.py        PDF, DOCX, HTML, Markdown, text, CSV, JSON -> sections
+    chunking.py       recursive / fixed / page chunking, token estimates
+    index.py          incremental index; Ray tasks for parsing, Ray Data for embedding
+    embedders.py, bm25.py, store.py, retrieval.py   hybrid search + RRF + reranker
+    llm.py            Ollama, Hugging Face, Claude, OpenAI, extractive
+    pipeline.py       Rag: fast / agent / auto answering, caches, memory
+    memory.py         answer cache and conversation memory (SQLite)
+    evaluate.py       generated questions, recall@k, faithfulness
+    serve.py          Ray Serve deployment
   ray_backend/
     auto.py           auto_train(): compare a shortlist, tune and refit the winner
     train.py          train() and compare(): every fit is a Ray Tune trial
@@ -215,10 +289,11 @@ default params, a Ray Tune search space, and optional dependencies. `describe()`
 returns plain JSON, which is exactly what a future no-code UI will render as a
 picker and a hyper-parameter form.
 
-Clustering and RAG slot in the same way. A package (internal or third-party)
+Clustering slots in the same way. A package (internal or third-party)
 exposes `register(registry)` under the `medley_waters.algorithms` entry point
 and its algorithms appear in `mw.list_algorithms()`. New paradigms also add
-their metrics in `metrics.py` and, for RAG, a different serving payload.
+their metrics in `metrics.py`. RAG is a pipeline rather than a trained estimator,
+so it has its own module (`medley_waters.rag`) and serving payload.
 
 ### 3. Training on Ray
 ```
@@ -287,6 +362,9 @@ mw train ...
 - **Distributed LightGBM** and hyperparameter search on the distributed tier.
 - Text embeddings and language models on the distributed tier.
 - **Smarter search:** Optuna or HyperOpt search plus ASHA early stopping.
-- **Clustering**, then **RAG**, as plugin packs on the same registry.
+- **Clustering** as a plugin pack on the same registry.
+- **RAG follow-ups:** multi-query search, an MCP server exposing the index as a tool,
+  ColPali page-image search, a "do you even need RAG?" long-context check, Chroma as a
+  vector store.
 - Model registry / experiment tracking (MLflow), then the no-code UI on top of
   `list_algorithms()` + `train()` + `serve()`.

@@ -6,6 +6,7 @@
     mw info   MODEL
     mw algorithms [--task classification]
     mw doctor
+    mw rag index ./docs  |  mw rag ask "question"   (retrieval-augmented generation, SPEC Q)
 
 Everything except DATA and --target has a default. The CLI only parses
 arguments and prints; all work is done by the Python API, so a future UI can
@@ -656,6 +657,10 @@ def build_parser() -> argparse.ArgumentParser:
     d.add_argument("--json", action="store_true")
     d.set_defaults(func=cmd_doctor)
 
+    from .rag_cli import add_rag_parser
+
+    add_rag_parser(sub)
+
     for sp in (t, pr, s):
         sp.add_argument("--ray-address", help="connect to an existing Ray cluster (default: start locally)")
         sp.add_argument("-v", "--verbose", action="store_true", help="show Ray logs")
@@ -667,6 +672,8 @@ def main(argv: Optional[list[str]] = None) -> int:
     args = build_parser().parse_args(argv)
     _quiet_ray()
     try:
+        if args.command == "rag" and args.rag_command == "serve":
+            _init_ray(None, False)
         if args.command in ("train", "predict", "serve") and (args.command != "predict" or args.ray_address):
             _init_ray(args.ray_address, args.verbose)
         return args.func(args)
