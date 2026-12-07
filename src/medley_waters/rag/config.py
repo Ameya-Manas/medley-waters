@@ -41,8 +41,10 @@ class ChunkingConfig:
     strategy: str = "recursive"  # recursive | fixed | page | none
     chunk_size: int = 500        # tokens (words and punctuation marks, see Q-5)
     chunk_overlap: int = 50
-    separators: list[str] = field(default_factory=lambda: ["\n\n", "\n", ". ", "? ", "! ", "; ",
-                                                           ", ", " "])
+    # Markdown headings first (also produced for HTML and DOCX headings), then paragraphs,
+    # lines, sentences, clauses and words.
+    separators: list[str] = field(default_factory=lambda: ["\n# ", "\n## ", "\n### ", "\n\n", "\n",
+                                                           ". ", "? ", "! ", "; ", ", ", " "])
 
 
 @dataclass

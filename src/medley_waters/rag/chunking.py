@@ -51,7 +51,11 @@ def _split(text: str, separators: list[str], size: int) -> list[str]:
         if sep not in text:
             continue
         parts = text.split(sep)
-        pieces = [p + sep for p in parts[:-1]] + [parts[-1]]
+        if sep.startswith("\n#"):  # keep the heading with the text below it
+            pieces = [parts[0]] + [sep.lstrip("\n") + p for p in parts[1:]]
+            pieces = [p + "\n" if i < len(pieces) - 1 else p for i, p in enumerate(pieces)]
+        else:
+            pieces = [p + sep for p in parts[:-1]] + [parts[-1]]
         out: list[str] = []
         for piece in pieces:
             if not piece.strip():

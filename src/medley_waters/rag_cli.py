@@ -137,6 +137,8 @@ def _print_answer(out: dict, show_sources: bool) -> None:
     if out.get("cached"):
         bits.append(f"cached ({out['cached']})")
     bits.append(f"llm: {out.get('llm')}")
+    if str(out.get("llm", "")).startswith("hf:") and "1.5B" in str(out.get("llm")):
+        bits.append("tip: Ollama or --llm anthropic/openai give better answers")
     bits.append(f"{out.get('seconds', 0):.1f}s")
     print("\n" + " | ".join(bits), file=sys.stderr)
 
