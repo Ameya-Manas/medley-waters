@@ -20,6 +20,7 @@ mw train tweets.csv --target target --metric f1 --text-model   # + a fine-tuned 
 mw serve mw-models/<model> --port 8000
 mw info mw-models/<model>   |   mw algorithms   |   mw doctor
 mw rag index ./docs   &&   mw rag ask "How long do refunds take?"   # ask your documents (RAG)
+mw mcp --root .                                    # let Claude / Cursor / VS Code use all of this (MCP)
 ```
 
 Only the dataset and the target are required. By default `mw train` uses 5-fold
@@ -190,6 +191,61 @@ measurable with `mw rag eval` + `mw rag compare`:
 The rules are SPEC section Q. HyDE and Graph-RAG are not planned. Optional next steps
 are in the [RAG roadmap](#rag-roadmap-optional-next-steps).
 
+## Use it from Claude or another AI agent (MCP)
+
+`mw mcp` is an [MCP](https://modelcontextprotocol.io) server: Claude Desktop, Claude
+Code, Cursor or VS Code can then train models, predict, explain them, and search or ask
+your documents, all on your machine. Install the extra once: `pip install -e ".[mcp]"`
+(with `rag` for the document tools).
+
+| Tool | What the agent can do |
+|---|---|
+| `rag_search` | best passages from your documents with their sources (the agent writes the answer) |
+| `rag_ask` | medley-waters' own cited answer, with `mode`, `corrective`, `verify`, `reranker`, `llm`, `local_only` |
+| `rag_index`, `rag_index_info` | build or update an index; describe it |
+| `train_model` | `mw train` as a background job; returns a job id at once |
+| `job_status`, `list_jobs`, `cancel_job` | follow a job (last log lines, result), or stop it |
+| `predict`, `explain` | predictions file + summary; SHAP ranking and one row's contributions |
+| `list_models`, `model_info`, `list_algorithms`, `workspace_info` | what is there |
+
+The server only touches files inside its **workspace roots** (`--root`, repeatable).
+Training can take longer than a client waits for one call, so it runs as a job in its own
+process and the agent checks on it with `job_status`.
+
+**Claude Desktop on Windows.** Edit `%APPDATA%\Claude\claude_desktop_config.json`
+(Settings > Developer > Edit Config) and restart Claude Desktop. Use the `mw.exe` of your
+virtual environment (`where mw` with the venv active prints it):
+
+```json
+{
+  "mcpServers": {
+    "medley-waters": {
+      "command": "D:\\Learn\\Medley-Waters\\.venv\\Scripts\\mw.exe",
+      "args": ["mcp", "--root", "D:\\Learn\\Medley-Waters"],
+      "env": { "RAY_TMPDIR": "D:\\raytmp" }
+    }
+  }
+}
+```
+
+**Claude Code** (PowerShell or any shell; options go before the name, `--scope user`
+makes it available in every project):
+
+```bash
+claude mcp add --scope user --transport stdio medley-waters -- D:\Learn\Medley-Waters\.venv\Scripts\mw.exe mcp --root D:\Learn\Medley-Waters
+claude mcp list        # shows medley-waters as connected
+```
+
+The server takes a few seconds to start (it imports Ray and PyTorch); if a client gives
+up first, raise its startup timeout (Claude Code: `MCP_TIMEOUT=30000`).
+
+Then ask, for example: *"Train a model on data\train.csv to predict SalePrice, then
+predict data\test.csv and tell me which columns matter most."* or *"Search my documents
+for the refund policy."* Other clients take the same command and arguments. To serve
+over HTTP instead: `mw mcp --http --port 8765` (URL `http://127.0.0.1:8765/mcp`).
+`npx @modelcontextprotocol/inspector mw mcp` opens a web page where you can call each
+tool by hand. How it works, step by step: [docs/mcp-how-it-works.md](docs/mcp-how-it-works.md).
+
 ## Python
 
 ```python
@@ -222,10 +278,10 @@ Full install (every optional feature) from a fresh clone:
 ```bash
 # CPU machine: the CPU build of PyTorch first (Linux), then everything except cuML
 pip install torch --index-url https://download.pytorch.org/whl/cpu
-pip install -e ".[boosting,explain,text,rag,excel,cloud,dev]"
+pip install -e ".[boosting,explain,text,rag,mcp,excel,cloud,dev]"
 
 # NVIDIA GPU machine (Linux): "all" = boosting, cuML, PyTorch, SHAP and text
-pip install -e ".[all,excel,cloud,dev]"
+pip install -e ".[all,excel,cloud,dev]"   # "all" includes rag and mcp
 ```
 
 | Extra | Adds |
@@ -234,10 +290,11 @@ pip install -e ".[all,excel,cloud,dev]"
 | `explain` | SHAP explanations (`--explain`) |
 | `text` | sentence embeddings and fine-tuned language models (`--text-model`) |
 | `rag` | `mw rag`: embeddings, reranker, local LLM, FAISS, PDF/DOCX reading, Claude and OpenAI SDKs |
+| `mcp` | `mw mcp`: the MCP server for AI agents |
 | `excel` | reading `.xlsx` files |
 | `cloud` | `s3://`, `gs://`, `abfs://` data |
 | `gpu` | `boosting` + cuML + PyTorch (NVIDIA GPUs, Linux) |
-| `all` | `gpu` + `explain` + `text` + `rag` |
+| `all` | `gpu` + `explain` + `text` + `rag` + `tracing` + `mcp` |
 | `dev` | pytest and test helpers |
 
 ```bash
@@ -269,6 +326,10 @@ src/medley_waters/
   devices.py          GPU detection, device policy (auto/gpu/cpu), install hints
   cli.py              the `mw` command (thin layer over the Python API)
   rag_cli.py          the `mw rag` commands
+  mcp_server/         `mw mcp`: MCP server for AI agents (SPEC P)
+    server.py         the tools (RAG in process, tabular work as jobs)
+    jobs.py           background jobs: child processes, logs, cancel
+    paths.py          workspace roots: which paths a tool may touch
   rag/                retrieval-augmented generation (SPEC Q)
     config.py         RagConfig: every stage's settings, rag.yaml
     loaders.py        PDF, DOCX, HTML, Markdown, text, CSV, JSON -> sections
@@ -385,9 +446,6 @@ mw train ...
 
 Planned next:
 
-- **MCP server** (right after the learning bundle): expose RAG search and answers, and
-  also `train`, `predict` and `explain`, as tools any MCP client (Claude Code, Claude
-  Desktop, IDEs) can call.
 - **ColBERT late-interaction retrieval and ColPali page-image search**, together in one
   PR: ColBERT keeps one vector per token and scores a passage by matching each query
   token to its best document token (more precise than one vector per chunk); ColPali

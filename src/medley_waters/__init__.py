@@ -21,7 +21,7 @@ from .ray_backend import ModelDeployment, auto_train, TrainedModel, TuneOptions,
 from .ray_backend import serve_model as serve
 from . import rag  # noqa: E402  (retrieval-augmented generation, SPEC Q; models load lazily)
 
-__version__ = "0.8.0"
+__version__ = "0.9.0"
 
 
 def list_algorithms(
