@@ -126,6 +126,12 @@ def backends() -> dict[str, dict[str, Any]]:
     # SPEC N: text embeddings and fine-tuned language models ("text" extra)
     out["sentence_transformers"] = {"installed": has("sentence_transformers")}
     out["transformers"] = {"installed": has("transformers")}
+    # SPEC Q: retrieval-augmented generation ("rag" extra)
+    out["faiss"] = {"installed": has("faiss")}
+    out["pypdf"] = {"installed": has("pypdf")}
+    out["python_docx"] = {"installed": has("docx")}
+    out["anthropic"] = {"installed": has("anthropic")}
+    out["openai"] = {"installed": has("openai")}
     return out
 
 

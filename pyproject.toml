@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "medley-waters"
-version = "0.6.0"
+version = "0.7.0"
 description = "ML Algo Junction: pick the algorithm that fits your application; train and serve it on Ray."
 requires-python = ">=3.10"
 dependencies = [
@@ -37,10 +37,15 @@ explain = ["shap>=0.46", "matplotlib"]  # SHAP explanations (mw train/predict --
 # torch comes from pip's default index (CUDA build on Linux); for a CPU-only machine
 # install torch from https://download.pytorch.org/whl/cpu first (see README).
 text = ["sentence-transformers>=3.0", "transformers>=4.40", "torch>=2.3"]
-all = ["medley-waters[gpu,explain,text]"]
+# Retrieval-augmented generation (SPEC Q): embeddings, reranker, local LLM, FAISS, PDF/DOCX
+# parsing, and the Claude and OpenAI SDKs. Keyword search and the extractive answerer work
+# without it.
+rag = ["sentence-transformers>=3.0", "transformers>=4.56", "torch>=2.3", "faiss-cpu>=1.8",
+       "pypdf>=4.0", "python-docx>=1.1", "anthropic>=0.70", "openai>=1.50", "pyyaml"]
+all = ["medley-waters[gpu,explain,text,rag]"]
 excel = ["openpyxl"]
 cloud = ["s3fs", "gcsfs", "adlfs"]
-dev = ["pytest", "requests", "shap>=0.46", "matplotlib"]
+dev = ["pytest", "requests", "shap>=0.46", "matplotlib", "pyyaml"]
 
 # Third-party algorithm packs register here, e.g. a clustering plugin:
 #   [project.entry-points."medley_waters.algorithms"]
