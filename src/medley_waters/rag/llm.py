@@ -52,6 +52,9 @@ class LLM:
     provider = ""
     model = ""
     generative = True
+    # Providers that can cache a long, repeated prompt prefix take ``cached_prefix`` in
+    # generate(); for the others TracedLLM puts it at the start of the first user message.
+    supports_cached_prefix = False
 
     @property
     def name(self) -> str:
@@ -172,6 +175,7 @@ class HFLLM(LLM):
 # ---- Claude (Anthropic SDK) ----------------------------------------------------------
 class AnthropicLLM(LLM):
     provider = "anthropic"
+    supports_cached_prefix = True
 
     def __init__(self, model: Optional[str]) -> None:
         try:
@@ -181,9 +185,15 @@ class AnthropicLLM(LLM):
         self.model = model or DEFAULT_MODELS["anthropic"]
         self.client = anthropic.Anthropic()
 
-    def generate(self, system, messages, max_tokens=1024):
+    def generate(self, system, messages, max_tokens=1024, cached_prefix: Optional[str] = None):
         # Thinking is adaptive by default on current models. The server-side fallback
         # re-runs a refused request on a fallback model inside the same call.
+        if cached_prefix:  # e.g. the whole document when contextualizing its chunks (Q-21):
+            # cached once, then read at a tenth of the price for every other chunk
+            first = messages[0]
+            messages = [{"role": first["role"], "content": [
+                {"type": "text", "text": cached_prefix, "cache_control": {"type": "ephemeral"}},
+                {"type": "text", "text": first["content"]}]}] + list(messages[1:])
         response = self.client.beta.messages.create(
             model=self.model,
             max_tokens=max(max_tokens, 4096),
@@ -260,3 +270,57 @@ def make_llm(cfg, device: str = "auto") -> LLM:
     if provider == "openai":
         return OpenAILLM(cfg.model, cfg.base_url, cfg.temperature)
     return ExtractiveLLM()
+
+
+# ---- tracing wrapper --------------------------------------------------------------------
+class TracedLLM(LLM):
+    """Wraps any LLM: records each call in the current trace (Q-18) and keeps running
+    totals (calls, tokens, seconds) that evaluation uses to report cost."""
+
+    def __init__(self, inner: LLM) -> None:
+        self.inner = inner
+        self.calls = 0
+        self.input_tokens = 0
+        self.output_tokens = 0
+        self.seconds = 0.0
+
+    provider = property(lambda self: self.inner.provider)
+    model = property(lambda self: self.inner.model)
+    generative = property(lambda self: self.inner.generative)
+    name = property(lambda self: self.inner.name)
+
+    def usage(self) -> dict[str, Any]:
+        return {"calls": self.calls, "input_tokens": self.input_tokens,
+                "output_tokens": self.output_tokens, "seconds": round(self.seconds, 3)}
+
+    def generate(self, system, messages, max_tokens=1024, purpose: str = "llm",
+                 cached_prefix: Optional[str] = None) -> Generation:
+        import time
+
+        from . import trace
+
+        if cached_prefix and not getattr(self.inner, "supports_cached_prefix", False):
+            first = messages[0]
+            messages = [{"role": first["role"], "content": f"{cached_prefix}\n\n{first['content']}"}] \
+                + list(messages[1:])
+            cached_prefix = None
+        with trace.span(f"llm:{purpose}", "generation", provider=self.inner.provider,
+                        model=self.inner.model, system=system,
+                        messages=(([{"role": "user", "content": "[cached prefix] " + cached_prefix}]
+                                   if cached_prefix else []) + list(messages))) as sp:
+            t0 = time.time()
+            if cached_prefix:
+                gen = self.inner.generate(system, messages, max_tokens, cached_prefix=cached_prefix)
+            else:
+                gen = self.inner.generate(system, messages, max_tokens)
+            dt = time.time() - t0
+            sp.set(reply=gen.text, input_tokens=gen.input_tokens, output_tokens=gen.output_tokens)
+        self.calls += 1
+        self.input_tokens += gen.input_tokens
+        self.output_tokens += gen.output_tokens
+        self.seconds += dt
+        return gen
+
+
+def traced(llm: LLM) -> TracedLLM:
+    return llm if isinstance(llm, TracedLLM) else TracedLLM(llm)

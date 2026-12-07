@@ -126,7 +126,9 @@ mw rag index ./docs                          # PDF, DOCX, HTML, Markdown, text, 
 mw rag ask "How long do refunds take?"       # answer + cited sources
 mw rag chat                                  # follow-up questions remember the conversation
 mw rag search "error E1042"                  # just the best passages, no LLM
-mw rag eval --min-recall 0.8                 # score the setup on questions generated from your docs
+mw rag eval --name base                      # score the setup on questions generated from your docs
+mw rag compare base other                    # two eval runs side by side
+mw rag trace                                 # every step of the last answer
 mw rag serve --port 8000                     # HTTP endpoint on Ray Serve
 ```
 
@@ -172,9 +174,21 @@ print(out["answer"]); print([s["source"] for s in out["sources"] if s["cited"]])
 r.evaluate(n_questions=30)                        # recall@k, MRR, faithfulness
 ```
 
-The rules are SPEC section Q. Not built yet: multi-query search, an MCP server, ColPali
-page-image search, and a "do you even need RAG?" check. HyDE and Graph-RAG are not
-planned.
+**Learn how it works, and measure it.** Each technique below is opt-in (except tracing),
+explained step by step in [docs/rag-how-it-works.md](docs/rag-how-it-works.md), and
+measurable with `mw rag eval` + `mw rag compare`:
+
+| technique | flag | what it does | costs |
+|---|---|---|---|
+| Tracing (on by default) | `mw rag trace` | records every step of an answer: queries, BM25/dense/fused/reranked scores, prompts, replies, tokens, agent decisions; optional OpenTelemetry or Langfuse export (`--trace-export`) | nothing noticeable |
+| Richer evals | `mw rag eval --name X` | context precision and recall, faithfulness, answer relevance, LLM-as-judge correctness, cost per answer; `mw rag compare A B` | judge calls at eval time |
+| Contextual retrieval | `index --contextual` | an LLM writes a short "what this chunk is about" for each chunk before BM25 and embedding | 1 LLM call per chunk, at indexing |
+| Corrective RAG | `--corrective` | grades passages, re-searches when none helps, checks the answer and repairs unsupported sentences | 2-4x LLM calls |
+| Sentence-level citations | `--verify [--verifier nli]` | checks each sentence against the sources it cites, flags unsupported ones | 1 LLM call (or a small local NLI model) |
+| LLM reranking | `--reranker llm` or `llm:pointwise` | the LLM ranks the passages instead of the cross-encoder | ~3 (listwise) or 20 (pointwise) LLM calls per search |
+
+The rules are SPEC section Q. HyDE and Graph-RAG are not planned. Optional next steps
+are in the [RAG roadmap](#rag-roadmap-optional-next-steps).
 
 ## Python
 
@@ -363,8 +377,41 @@ mw train ...
 - Text embeddings and language models on the distributed tier.
 - **Smarter search:** Optuna or HyperOpt search plus ASHA early stopping.
 - **Clustering** as a plugin pack on the same registry.
-- **RAG follow-ups:** multi-query search, an MCP server exposing the index as a tool,
-  ColPali page-image search, a "do you even need RAG?" long-context check, Chroma as a
-  vector store.
+- **RAG:** see the [RAG roadmap](#rag-roadmap-optional-next-steps) below.
 - Model registry / experiment tracking (MLflow), then the no-code UI on top of
   `list_algorithms()` + `train()` + `serve()`.
+
+### RAG roadmap (optional next steps)
+
+Planned next:
+
+- **MCP server** (right after the learning bundle): expose RAG search and answers, and
+  also `train`, `predict` and `explain`, as tools any MCP client (Claude Code, Claude
+  Desktop, IDEs) can call.
+- **ColBERT late-interaction retrieval and ColPali page-image search**, together in one
+  PR: ColBERT keeps one vector per token and scores a passage by matching each query
+  token to its best document token (more precise than one vector per chunk); ColPali
+  does the same over page *images*, so tables, charts and scanned PDFs are searchable
+  without text extraction.
+
+Further options, each to be measured with `mw rag eval` before it becomes a default:
+
+- **Late chunking:** embed the whole document with a long-context embedder first, then
+  pool token vectors per chunk, so every chunk vector "knows" its document.
+- **Parent-child chunks:** search small chunks for precision, give the LLM their larger
+  parent section for context.
+- **SPLADE:** learned sparse retrieval (keyword search with learned term weights and
+  expansion), as a third retriever or a BM25 replacement.
+- **Query decomposition:** split a multi-part question into sub-questions up front,
+  search each, answer once.
+- **Metadata filtering:** restrict a search by source, folder, date, page or custom tags.
+- **Deep-research mode:** a longer agent loop that plans, searches many times, and writes
+  a cited report instead of a short answer.
+- **Abstention:** a calibrated "I don't know" when retrieval and checks say the answer
+  is not in the documents, with a measured abstention rate.
+- **Prompt-injection guard:** detect and neutralise instructions hidden inside documents
+  before they reach the LLM.
+- **Per-user access control:** documents carry permissions and each search only sees what
+  the asking user may read.
+- Also still open: multi-query search, a "do you even need RAG?" long-context check,
+  Chroma as a vector store.

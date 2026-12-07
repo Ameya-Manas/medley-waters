@@ -509,7 +509,8 @@ search, the `hashing` embedder and the extractive answerer still work.
 
 - **Q-1 Configuration.** Every stage is configurable and every setting has a default
   (`RagConfig`: `documents`, `chunking`, `embedding`, `store`, `retrieval`, `llm`,
-  `agent`, `cache`, `indexing`). Three levels give the same settings: zero config
+  `agent`, `cache`, `indexing`, `contextual`, `citations`, `tracing`). A `config.yaml`
+  written before a section existed loads with that section's defaults. Three levels give the same settings: zero config
   (`mw rag index ./docs`, `mw rag ask "..."`), command-line flags, and a full `rag.yaml`
   (`mw rag init` writes one with every default). Flags override the file, which
   overrides the defaults. Unknown sections, settings or values MUST fail with the list
@@ -613,6 +614,88 @@ search, the `hashing` embedder and the extractive answerer still work.
   check, and Chroma as a vector store. Each gets numbered rules before it is built.
   HyDE and Graph-RAG are out of scope (decided 2026-12-07): the agent mode of Q-11
   covers multi-hop questions by searching again with names found in earlier results.
+  The README roadmap lists further options (ColBERT, late chunking, parent-child chunks,
+  SPLADE, query decomposition, metadata filters, deep research, abstention, a
+  prompt-injection guard, per-user access control).
+- **Q-18 Tracing.** On by default (`tracing.enabled`): every `ask` writes one trace,
+  `<index>/traces/<id>.json` (id = time + random hex, no `:` so it is a valid Windows
+  file name), and returns its `trace_id`. A trace is a tree of spans with a kind
+  (`chain`, `retriever`, `generation`, `agent`, `evaluator`, `event`, `span`), start,
+  seconds and attributes. It MUST record the cache lookup, the follow-up rewrite, every
+  search (with child spans `dense`, `bm25`, `fuse` and `rerank`, each with its top
+  candidates and scores), every LLM call (purpose, provider, model, system prompt,
+  messages, reply, input and output tokens), the agent's decisions and escalations, and
+  the checks of Q-22 and Q-23. Text longer than `tracing.max_text_chars` (4,000) is cut.
+  Only the newest `tracing.keep` (200) traces are kept. Saving or exporting a trace MUST
+  NOT make an answer fail. `mw rag trace [ID]` prints the tree (`--full` adds prompts,
+  replies and score lists; `--list`; `--json`). `tracing.export` `otel` sends the spans to
+  an OpenTelemetry collector configured by the standard `OTEL_EXPORTER_OTLP_*`
+  variables, `langfuse` to Langfuse's OTLP endpoint (`LANGFUSE_HOST`,
+  `LANGFUSE_PUBLIC_KEY`, `LANGFUSE_SECRET_KEY`); LLM spans carry the GenAI attributes
+  (`gen_ai.request.model`, `gen_ai.usage.input_tokens`, `gen_ai.usage.output_tokens`)
+  and `langfuse.observation.type`. Export needs the `tracing` extra; local traces need
+  nothing. Evaluation runs are not traced.
+- **Q-19 Evaluation metrics.** Generated test questions carry a reference answer.
+  Besides the retrieval metrics of Q-15, `mw rag eval` runs each question through the
+  configured `ask` pipeline (no cache, no memory) and an LLM judge scores:
+  `context_precision` (average precision of the judge's relevant/not labels over the
+  passages, in rank order), `context_recall` (share of the reference answer's sentences
+  supported by the passages), `faithfulness` (share of the answer's sentences supported
+  by the passages), `answer_relevance` (mean cosine similarity between the question and
+  three questions the judge writes for the answer; 0 for a refusal) and `correctness`
+  (judge score 1-5 against the reference, scaled to 0..1). It also reports `answered`,
+  `citation_support` (when Q-23 is on) and the pipeline's cost per answer (seconds, LLM
+  calls, input and output tokens; judge calls apart). `--metrics` picks a subset,
+  `--question-file` reuses another index's questions, and an unknown metric MUST fail
+  with the list of valid ones.
+- **Q-20 Comparing runs.** Every eval run is saved as `<index>/evals/<name>.json`
+  (`--name`, default `run-<time>`) with its settings (retrieval, LLM, agent, citations
+  and the index signature). `mw rag compare A B` shows each metric for A and B and the
+  difference, the cost per answer, per-question wins/losses/ties (by question and source
+  chunk), and every setting that differs between the runs.
+- **Q-21 Contextual retrieval.** Off by default (`contextual.enabled`, `--contextual`): it
+  costs one LLM call per chunk at indexing time. When on, an LLM (the `llm` section's,
+  or `contextual.provider`/`model`, `--contextual-llm`) reads the document (a window of
+  `max_doc_tokens`, 6,000, around the chunk that always keeps the opening) and the
+  chunk, with the prompt published with the technique, and writes a context of at most
+  `max_context_tokens` (120). The context is stored in the chunk's `meta.context` and
+  put in front of the chunk for BM25, the embedder and the reranker; the answering LLM
+  reads the bare chunk. CSV/TSV rows are skipped (`skip_rows`). Contexts are cached in
+  `contexts.json`, keyed by LLM, document content and chunk, so re-indexing only writes
+  contexts for new or changed chunks; vectors are reused by the exact embedded text. The
+  contextual settings are part of the index signature (Q-3, Q-9) only when on, so older
+  indexes keep theirs. With Claude the document is a cached prompt prefix.
+- **Q-22 Corrective RAG.** Off by default (`agent.corrective`, `--corrective`). When on:
+  the LLM grades the passages of each search and only those it judges relevant reach
+  the answer (in fast mode) or the agent (in agent mode, with a note of how many were
+  left out); when no passage of the first search is relevant it writes a new query and
+  searches again, up to `agent.max_corrections` (1) times, and then auto mode escalates
+  to the agent while fast mode answers that nothing was found; the reranker-confidence
+  escalation of Q-11 is replaced by the grading. After answering, the answer is checked
+  as in Q-23, and when sentences are flagged the LLM rewrites the answer keeping only
+  what the sources support, up to `max_corrections` times; a rewrite with more flagged
+  sentences than the original is rejected. The result carries `correction` (passages
+  graded and dropped, new queries) and `repairs` (the answer before, the flagged
+  sentences).
+- **Q-23 Sentence-level citations.** Off by default (`citations.verify`, `--verify`; on
+  whenever Q-22 is). The answer is split into sentences, each keeping the `[n]`
+  citations that follow it (`[1, 2]` and `[1][2]` both count). Sentences of fewer than
+  three words and "not found" replies are not checked. Each claim is checked against
+  the sources it cites, or against all sources when it cites none, by the LLM
+  (`citations.verifier: llm`, one call for up to 12 sentences) or a local NLI
+  cross-encoder (`nli`, default `cross-encoder/nli-deberta-v3-xsmall`, entailment >=
+  `nli_threshold` 0.5, the passage read in windows of three sentences). Status:
+  `supported`, `unsupported` (also for a citation of a source that was not given) or
+  `uncited` (with `supported_by_any`). The result carries `claims` and `verification`
+  (counts and `supported_share`); `mw rag ask` prints unsupported sentences.
+- **Q-24 LLM reranking.** `retrieval.reranker` may be `llm` (= `llm:listwise`) or
+  `llm:pointwise`: the answering LLM reranks the best `llm_rerank_candidates` (20) fused
+  passages, each shown up to `llm_rerank_chars` (1,000). Listwise ranks windows of
+  `llm_rerank_window` (10) passages, sliding from the end of the list to the start by
+  half a window, and a passage the reply leaves out keeps its place; its scores are
+  positions, not probabilities, so the search's `confidence` is None. Pointwise asks for
+  a 0-10 score per passage (one call each), which /10 is the score and the confidence.
+  An invalid style MUST fail with the valid ones. An LLM reranker needs a generative LLM.
 
 ## 8. Serving (S)
 
