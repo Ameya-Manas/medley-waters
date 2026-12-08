@@ -202,6 +202,10 @@ def test_q27_colbert_index_is_incremental_and_versioned(docs, tmp_path, stanford
     assert rag2.last_report["colbert"]["encoded"] == 0
     assert rag2.index.manifest["stores"]["colbert"] == first
     (docs / "faq.md").write_text("# Shipping\n\nExpress shipping takes 1 day.\n", encoding="utf-8")
+    del rag, rag2  # open indexes memory-map the old vectors; Windows cannot delete them then
+    import gc
+
+    gc.collect()
     rag3 = Rag.build(None, tmp_path / "idx")
     rep3 = rag3.last_report["colbert"]
     assert rep3["encoded"] == 1 and rep3["reused"] == len(rag3.index.chunks) - 1

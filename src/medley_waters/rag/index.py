@@ -373,6 +373,11 @@ class RagIndex:
             bm25.save(folder)
         dump_yaml(config, folder / "config.yaml")
         atomic_write_json(folder / "manifest.json", manifest)
+        if old is not None:  # let go of the old memory maps so that Windows can delete them
+            old.colbert = old.page_store = None
+            import gc
+
+            gc.collect()
         cls._drop_old_stores(folder, set(stores.values()))
 
         index = cls.load(folder)
