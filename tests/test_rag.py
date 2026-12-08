@@ -514,6 +514,7 @@ def test_atomic_writes_leave_no_temp_files(docs, tmp_path):
 
 
 # ---- real default models (downloads bge-small and bge-reranker-base once) -----------------------
+@pytest.mark.network
 def test_real_models(docs, tmp_path):
     pytest.importorskip("sentence_transformers")
     try:

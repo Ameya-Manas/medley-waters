@@ -85,6 +85,7 @@ def test_m3_tabm_stops_within_budget():
 
 
 # ---- M-2 TabICL --------------------------------------------------------------------------
+@pytest.mark.network
 @pytest.mark.parametrize("task", ["regression", "multiclass"])
 def test_m2_tabicl_fit_predict_roundtrip(task, tmp_path):
     _tabicl_weights_or_skip(task)
@@ -144,6 +145,7 @@ def test_m4_auto_train_includes_neural_models(monkeypatch):
     assert not any(str(a).startswith("tab") for a in board_off["algorithm"])
 
 
+@pytest.mark.network
 def test_m2_nothing_to_tune_runs_one_trial():
     _tabicl_weights_or_skip("regression")
     X, y = make_regression(80, 3, noise=5, random_state=0)

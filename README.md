@@ -312,7 +312,11 @@ GPU notes (Linux, NVIDIA):
 python examples/quickstart.py
 python examples/mixed_data.py
 pytest tests
+pytest tests -m "not network"   # skip the tests that download Hugging Face models
 ```
+
+GitHub Actions runs the tests on Windows and Linux for every pull request
+(`.github/workflows/tests.yml`, SPEC section CI).
 
 ## Architecture
 

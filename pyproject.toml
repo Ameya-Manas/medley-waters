@@ -69,3 +69,8 @@ medley-waters = "medley_waters.cli:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.pytest.ini_options]
+# SPEC CI-2: tests that download models from Hugging Face. Pull-request CI skips them
+# (pytest -m "not network"); pushes to main, the weekly run and manual runs include them.
+markers = ["network: downloads models from Hugging Face (skipped in pull-request CI)"]
