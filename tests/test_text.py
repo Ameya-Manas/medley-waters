@@ -221,6 +221,13 @@ def test_n7_language_model_takes_a_whole_node():
     from medley_waters.ray_backend.train import refit_resources, trial_cpus
 
     lm = REGISTRY.get("classification", "text_transformer")
+    # Earlier tests' workers can take a moment to hand their CPUs back (seen on Windows CI),
+    # so wait for an idle node rather than compare two readings of a moving value.
+    import time
+
+    deadline = time.monotonic() + 30
+    while ray.available_resources().get("CPU", 0) < 4 and time.monotonic() < deadline:
+        time.sleep(0.2)
     free = int(ray.available_resources().get("CPU", 0))
     assert trial_cpus(lm) == max(1, min(4, free))  # every free CPU of the node, at most 4 here
     assert trial_cpus(REGISTRY.get("classification", "logistic_regression")) == 1
