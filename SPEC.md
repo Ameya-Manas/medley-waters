@@ -210,6 +210,9 @@ training, prediction, ensembles and serving share it. `feature_engineering=False
 - **CI-3** CI installs PyTorch from the PyTorch CPU index first, then
   `pip install -e ".[all,dev]"`, so it also checks that every CPU extra installs (I-5).
 - **CI-4** Run the same subset locally with `pytest -m "not network"`.
+- **CI-5** Each test module starts from a fresh Ray: `tests/conftest.py` shuts Ray down
+  after every module, so Serve replicas, jobs or actors left by one module never hold the
+  CPUs a later module needs (a Ray Data job waits for free CPUs forever).
 
 ## 5. Registry and plugins (R)
 
