@@ -19,6 +19,13 @@ so good passages bubble up (as in RankGPT); ``llm:pointwise`` asks for a 0-10 re
 score per passage, one call each. Listwise orders are not calibrated, so they give no
 confidence; pointwise scores / 10 do.
 
+Late interaction (Q-25..Q-31): when the index has ColBERT token vectors, ColBERT is a
+third retriever in the fusion (``retrieval.colbert``), and ``reranker: colbert`` rescores
+the fused candidates by MaxSim. When the index has ColPali page vectors,
+``retrieval.source`` decides whether a search returns text chunks, page images or both;
+pages are scored by MaxSim against their patch vectors and are not fused or reranked
+with text (they are different units: a page holds many chunks).
+
 Every search is recorded in the current trace (Q-18): the BM25 and dense lists, the
 fusion and the reranker's scores, each with its time.
 """
@@ -52,16 +59,25 @@ class Hit:
     bm25: Optional[float] = None
     fused: Optional[float] = None
     rerank: Optional[float] = None
+    colbert: Optional[float] = None
+    colpali: Optional[float] = None  # page hits (Q-30)
+
+    @property
+    def is_page(self) -> bool:
+        return self.meta.get("kind") == "page"
 
     def to_dict(self, max_chars: Optional[int] = None) -> dict[str, Any]:
         text = self.text if max_chars is None or len(self.text) <= max_chars else self.text[:max_chars] + "..."
         return {"chunk_id": self.chunk_id, "source": self.meta.get("source", self.doc_id),
-                **{k: self.meta[k] for k in ("page", "row", "rows", "item", "heading", "title", "context")
+                **{k: self.meta[k] for k in ("page", "row", "rows", "item", "heading", "title", "context", "kind",
+                                             "image")
                    if k in self.meta},
                 "score": round(float(self.score), 4), "text": text,
                 "scores": {k: (None if v is None else round(float(v), 4))
-                           for k, v in (("dense", self.dense), ("bm25", self.bm25),
-                                        ("fused", self.fused), ("rerank", self.rerank))}}
+                           for k, v in (("dense", self.dense), ("bm25", self.bm25), ("colbert", self.colbert),
+                                        ("colpali", self.colpali),
+                                        ("fused", self.fused), ("rerank", self.rerank))
+                           if v is not None or k in ("dense", "bm25", "fused", "rerank")}}
 
 
 @dataclass
@@ -182,10 +198,15 @@ class LLMReranker:
         return picked + [i for i in ids if i not in picked]  # missing ones keep their order
 
 
-def make_reranker(cfg, llm_getter=None):
+def make_reranker(cfg, llm_getter=None, index=None):
     r = cfg.retrieval
     if not r.reranker:
         return None
+    if str(r.reranker).startswith("colbert"):
+        from .late_interaction import ColBERTReranker
+
+        model = r.reranker.split(":", 1)[1] if ":" in r.reranker else None
+        return ColBERTReranker(cfg, index, model)
     if str(r.reranker).startswith("llm"):
         if llm_getter is None:
             raise ValueError("The llm reranker needs an LLM; open the index with Rag.load")
@@ -202,11 +223,27 @@ class Retriever:
     def __init__(self, index, config=None, llm_getter=None) -> None:
         self.index = index
         self.config = config or index.config
-        self.reranker = make_reranker(self.config, llm_getter)
+        self.reranker = make_reranker(self.config, llm_getter, index)
+
+    @property
+    def source(self) -> str:
+        """text, pages or both (Q-31): auto means both when the index has page vectors."""
+        s = self.config.retrieval.source
+        has_pages = self.index.page_store is not None and len(self.index.pages) > 0
+        if s == "auto":
+            return "both" if has_pages else "text"
+        if s in ("pages", "both") and not has_pages:
+            raise ValueError("This index has no page images. Build it with --visual (ColPali) "
+                             "or use --source text")
+        return s
 
     def search(self, query: str, top_k: Optional[int] = None, exclude: set[str] = frozenset()) -> SearchResult:
         with trace.span("search", "retriever", query=query, input=query) as sp:
-            res = self._search(query, top_k, exclude)
+            source = self.source
+            res = (self._search(query, top_k, exclude) if source != "pages"
+                   else SearchResult(query, [], None))
+            if source in ("pages", "both"):
+                res.hits.extend(self.search_pages(query, self.config.retrieval.page_top_k, exclude))
             sp.set(confidence=res.confidence, found=len(res.hits),
                    output=[[h.chunk_id, round(h.score, 4)] for h in res.hits])
             return res
@@ -225,6 +262,17 @@ class Retriever:
             with trace.span("bm25", "retriever") as sp:
                 lists["bm25"] = idx.bm25.search(query, r.candidates)
                 sp.set(candidates={"bm25": _top(lists["bm25"], idx.chunks)})
+        if r.colbert and idx.colbert is not None and len(idx.colbert):
+            from .late_interaction import encoder_from_config, search_mode
+
+            c = self.config.colbert
+            mode = search_mode(self.config, idx.colbert)
+            with trace.span("colbert", "retriever", model=c.model, search=mode) as sp:
+                q = encoder_from_config(self.config).encode_queries([query])[0]
+                lists["colbert"] = idx.colbert.search(q, r.candidates, mode, c.nprobe, c.centroid_candidates)
+                sp.set(candidates={"colbert": _top(lists["colbert"], idx.chunks)}, query_tokens=len(q))
+        if not lists:
+            return SearchResult(query, [], None)
         with trace.span("fuse", "span", method=r.fusion if len(lists) > 1 else "single list") as sp:
             fused = self._fuse(lists)
             fused = [(i, s) for i, s in fused if idx.chunks[i].chunk_id not in exclude]
@@ -236,12 +284,15 @@ class Retriever:
         for i, s in fused[: max(pool, top_k)]:
             c = idx.chunks[i]
             hits.append(Hit(c.chunk_id, c.doc_id, c.text, c.meta, score=s, fused=s,
-                            dense=raw.get("dense", {}).get(i), bm25=raw.get("bm25", {}).get(i)))
+                            dense=raw.get("dense", {}).get(i), bm25=raw.get("bm25", {}).get(i),
+                            colbert=raw.get("colbert", {}).get(i)))
         confidence = None
         if self.reranker and hits:
             name = getattr(self.reranker, "name", "reranker")
             with trace.span("rerank", "retriever", reranker=name, scored=len(hits)) as sp:
-                scores = self.reranker.score(query, [self._rerank_text(h) for h in hits])
+                texts = [self._rerank_text(h) for h in hits]
+                scores = (self.reranker.score_hits(query, hits, texts) if hasattr(self.reranker, "score_hits")
+                          else self.reranker.score(query, texts))
                 for h, s in zip(hits, scores):
                     h.rerank = float(s)
                     h.score = float(s)
@@ -251,6 +302,28 @@ class Retriever:
                 sp.set(candidates={"reranked": [[h.chunk_id, round(h.score, 4)] for h in hits[:10]]},
                        confidence=confidence)
         return SearchResult(query, hits[:top_k], confidence)
+
+    def search_pages(self, query: str, top: int, exclude: set[str] = frozenset()) -> list[Hit]:
+        """ColPali (Q-30): the pages whose patch vectors best match the query tokens."""
+        idx = self.index
+        if idx.page_store is None or not len(idx.pages):
+            return []
+        from .visual import get_encoder
+
+        v = self.config.visual
+        with trace.span("pages", "retriever", model=v.model) as sp:
+            q = get_encoder(v.model, v.device, v.batch_size).encode_queries([query])[0]
+            skip = {i for i, p in enumerate(idx.pages) if p["page_id"] in exclude} if exclude else None
+            found = idx.page_store.search(q, top, "exact", exclude=skip)
+            sp.set(candidates={"pages": [[idx.pages[i]["page_id"], round(s, 4)] for i, s in found]},
+                   query_tokens=len(q))
+        hits = []
+        for i, s in found:
+            p = idx.pages[i]
+            meta = {"source": p["source"], "title": p["title"], "page": p["page"], "kind": "page",
+                    "image": str((idx.folder / p["image"]).resolve())}
+            hits.append(Hit(p["page_id"], p["doc_id"], p.get("text") or "", meta, score=s, colpali=s))
+        return hits
 
     @staticmethod
     def _rerank_text(h: Hit) -> str:
@@ -271,7 +344,7 @@ class Retriever:
                 for rank, (i, _) in enumerate(lst):
                     scores[i] = scores.get(i, 0.0) + 1.0 / (r.rrf_k + rank + 1)
         else:
-            weights = {"dense": r.dense_weight, "bm25": 1.0 - r.dense_weight}
+            weights = {"dense": r.dense_weight, "bm25": 1.0 - r.dense_weight, "colbert": r.colbert_weight}
             for name, lst in lists.items():
                 if not lst:
                     continue

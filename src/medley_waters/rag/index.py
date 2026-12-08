@@ -7,6 +7,8 @@ An index is a folder (default ``mw-rag-index``)::
     chunks.jsonl     one chunk per line, row order = vector order
     vectors.npy      dense vectors (float32, normalised); absent when dense retrieval is off
     bm25.npz, bm25_vocab.json   keyword index; absent when BM25 is off
+    colbert-<id>_tokens.npy, _offsets.npy (_centroids, _codes)   ColBERT token vectors (Q-27)
+    pages.jsonl, pages-<id>_tokens.npy, _offsets.npy, pages/*.jpg   ColPali pages (Q-30)
     cache.sqlite     answer cache and conversation memory (Q-12, Q-13)
 
 Indexing is incremental: a file whose size and modification time are unchanged is not
@@ -94,6 +96,10 @@ class RagIndex:
         self._store = None
         self._embedder = None
         self._by_id: Optional[dict[str, Chunk]] = None
+        self._row: Optional[dict[str, int]] = None
+        self.colbert = None          # MultiVectorStore of chunk token vectors (Q-27)
+        self.pages: list[dict] = []  # ColPali page records (Q-30)
+        self.page_store = None       # MultiVectorStore of page patch vectors
 
     # ---- loading ----------------------------------------------------------------
     @classmethod
@@ -124,6 +130,15 @@ class RagIndex:
             self.vectors = np.load(folder / "vectors.npy")
         if cfg.retrieval.bm25:
             self.bm25 = BM25Index.load(folder) or BM25Index().fit([search_text(c) for c in self.chunks])
+        from .late_interaction import MultiVectorStore
+
+        stores = self.manifest.get("stores", {})
+        if cfg.colbert.enabled and stores.get("colbert"):
+            self.colbert = MultiVectorStore.load(folder, stores["colbert"])
+        if cfg.visual.enabled and stores.get("pages") and (folder / "pages.jsonl").exists():
+            with open(folder / "pages.jsonl", encoding="utf-8") as fh:
+                self.pages = [json.loads(line) for line in fh if line.strip()]
+            self.page_store = MultiVectorStore.load(folder, stores["pages"])
         return self
 
     # ---- accessors -----------------------------------------------------------------
@@ -135,6 +150,11 @@ class RagIndex:
         if self._by_id is None:
             self._by_id = {c.chunk_id: c for c in self.chunks}
         return self._by_id.get(chunk_id)
+
+    def chunk_row(self, chunk_id: str) -> Optional[int]:
+        if self._row is None:
+            self._row = {c.chunk_id: i for i, c in enumerate(self.chunks)}
+        return self._row.get(chunk_id)
 
     @property
     def embedder(self):
@@ -160,6 +180,14 @@ class RagIndex:
             "dimensions": int(self.vectors.shape[1]) if self.vectors is not None and self.vectors.ndim == 2 else None,
             "bm25": self.bm25 is not None,
             "contextual": self.config.contextual.enabled,
+            "colbert": ({"model": self.config.colbert.model, "tokens": self.colbert.n_tokens,
+                         "dim": int(self.colbert.tokens.shape[1]) if self.colbert.n_tokens else None,
+                         "centroids": None if self.colbert.centroids is None else len(self.colbert.centroids)}
+                        if self.colbert is not None else None),
+            "pages": ({"model": self.config.visual.model, "pages": len(self.pages),
+                       "documents": len({p["doc_id"] for p in self.pages}),
+                       "vectors": self.page_store.n_tokens if self.page_store is not None else 0}
+                      if self.config.visual.enabled else None),
             "contextualized_chunks": sum(1 for c in self.chunks if c.meta.get("context")),
             "vector_store": (self.store.kind if self.store is not None else None),
             "fingerprint": self.fingerprint,
@@ -184,9 +212,15 @@ class RagIndex:
                 log.warning("Rebuilding the index in %s: %s", folder, exc)
         if not config.documents.paths:
             raise ValueError("No documents given. Pass files or folders, e.g. mw rag index ./docs")
+        if config.visual.enabled:  # "auto" becomes a concrete model, stored with the index
+            from .visual import resolve_model
+
+            config.visual.model = resolve_model(config.visual.model, config.visual.device)
         files = discover(config.documents.paths, config.documents.extensions,
                          config.documents.exclude, config.documents.recursive)
-        if not files:
+        visual_files = (discover(config.documents.paths, config.visual.extensions, config.documents.exclude,
+                                 config.documents.recursive) if config.visual.enabled else [])
+        if not files and not visual_files:
             raise ValueError(f"No supported documents found in {', '.join(config.documents.paths)} "
                              f"(types: {', '.join(config.documents.extensions)})")
         same_settings = old is not None and old.config.index_signature() == config.index_signature() \
@@ -278,14 +312,52 @@ class RagIndex:
         # 5. keyword index
         bm25 = BM25Index().fit([search_text(c) for c in chunks]) if config.retrieval.bm25 else None
 
+        # 5b. ColBERT token vectors (Q-27), reused by text like the dense vectors
+        colbert, colbert_report = None, None
+        if config.colbert.enabled:
+            colbert, colbert_report = cls._build_colbert(chunks, config, old, say)
+
+        # 5c. ColPali page images (Q-30)
+        pages, page_store, pages_report = [], None, None
+        if config.visual.enabled:
+            from .visual import build_pages
+
+            same_visual = (old is not None and old.page_store is not None
+                           and old.config.index_signature().get("visual") == config.index_signature().get("visual"))
+            pages, page_store, pages_report = build_pages(
+                visual_files, config, folder, old.pages if same_visual else None,
+                old.page_store if same_visual else None, say)
+
         # 6. write everything, each file atomically, the manifest last
         folder.mkdir(parents=True, exist_ok=True)
         sig = config.index_signature()
         h = hashlib.sha256(json.dumps(sig, sort_keys=True).encode())
         for k in sorted(entries):
             h.update(f"{k}:{entries[k]['sha']}".encode())
+        for doc_id, sha in sorted({(p["doc_id"], p["sha"]) for p in pages}):
+            h.update(f"page:{doc_id}:{sha}".encode())
+        fingerprint = h.hexdigest()[:20]
+        if pages_report:
+            failed.update(pages_report["failed"])
+        # Multi-vector stores get a new file name per content version: a reader that has the
+        # old files memory-mapped (Windows locks those) never blocks writing the new ones.
+        stores = {}
+        def saved(prefix: str, store) -> bool:  # same content version already on disk
+            need = ["_tokens", "_offsets"] + (["_centroids", "_codes"] if store.centroids is not None else [])
+            return all((folder / f"{prefix}{n}.npy").exists() for n in need)
+
+        if colbert is not None:
+            stores["colbert"] = f"colbert-{fingerprint[:10]}"
+            if not saved(stores["colbert"], colbert):
+                colbert.save(folder, stores["colbert"])
+        if page_store is not None:
+            stores["pages"] = f"pages-{fingerprint[:10]}"
+            if not saved(stores["pages"], page_store):
+                page_store.save(folder, stores["pages"])
+            atomic_write_text(folder / "pages.jsonl",
+                              "".join(json.dumps(p, ensure_ascii=False) + "\n" for p in pages))
         manifest = {"format": FORMAT_VERSION, "signature": sig, "files": entries,
-                    "fingerprint": h.hexdigest()[:20], "failed": failed,
+                    "fingerprint": fingerprint, "failed": failed, "stores": stores,
                     "updated": time.strftime("%Y-%m-%dT%H:%M:%S")}
         atomic_write_text(folder / "chunks.jsonl",
                           "".join(json.dumps(asdict(c), ensure_ascii=False) + "\n" for c in chunks))
@@ -301,6 +373,7 @@ class RagIndex:
             bm25.save(folder)
         dump_yaml(config, folder / "config.yaml")
         atomic_write_json(folder / "manifest.json", manifest)
+        cls._drop_old_stores(folder, set(stores.values()))
 
         index = cls.load(folder)
         report = {"documents": len(entries), "changed": len(changed), "unchanged": len(unchanged),
@@ -308,9 +381,54 @@ class RagIndex:
                   "reused_vectors": len(chunks) - n_new if vectors is not None else 0,
                   "fingerprint": manifest["fingerprint"],
                   "content_changed": old is None or old.fingerprint != manifest["fingerprint"],
-                  "contexts": contexts,
+                  "contexts": contexts, "colbert": colbert_report, "pages": pages_report,
                   "seconds": round(time.time() - t0, 2)}
         return index, report
+
+    @staticmethod
+    def _drop_old_stores(folder: Path, keep: set[str]) -> None:
+        for f in list(folder.glob("colbert-*.npy")) + list(folder.glob("pages-*.npy")):
+            if f.name.rsplit("_", 1)[0] not in keep:
+                try:
+                    f.unlink()
+                except OSError:  # still memory-mapped by a reader (Windows): next time
+                    pass
+
+    @classmethod
+    def _build_colbert(cls, chunks: list[Chunk], config: RagConfig, old, say):
+        """Token vectors for every chunk; chunks whose text was encoded before (same model
+        and window) reuse them (Q-9, Q-27)."""
+        from .late_interaction import MultiVectorStore, encode_documents_ray, encoder_from_config
+
+        c = config.colbert
+        reuse: dict[str, int] = {}
+        if (old is not None and old.colbert is not None and old.config.colbert.model == c.model
+                and old.config.colbert.document_length == c.document_length):
+            for i, ch in enumerate(old.chunks):
+                reuse.setdefault(text_sha(search_text(ch)), i)
+        rows = [reuse.get(text_sha(search_text(ch)), -1) for ch in chunks]
+        need = [i for i, r in enumerate(rows) if r < 0]
+        fresh: list = []
+        if need:
+            texts = [search_text(chunks[i]) for i in need]
+            if _use_ray(config, len(texts), config.indexing.min_chunks_for_ray):
+                _ensure_ray()
+                fresh = encode_documents_ray(texts, config, say)
+            else:
+                say(f"ColBERT: encoding {len(texts)} chunks with {c.model}")
+                fresh = encoder_from_config(config).encode_documents(texts)
+        new_iter = iter(fresh)
+        items = [old.colbert.item(r) if r >= 0 else next(new_iter) for r in rows]
+        dim = items[0].shape[1] if items else None
+        store = MultiVectorStore.from_items(items, dim)
+        if c.search == "centroid" or (c.search == "auto" and store.n_tokens > c.exact_max_tokens):
+            say(f"ColBERT: clustering {store.n_tokens} token vectors for centroid search")
+            store.train_centroids()
+        report = {"model": c.model, "encoded": len(need), "reused": len(chunks) - len(need),
+                  "tokens": store.n_tokens,
+                  "tokens_per_chunk": round(store.n_tokens / max(1, len(chunks)), 1),
+                  "centroids": None if store.centroids is None else len(store.centroids)}
+        return store, report
 
     # ---- parallel steps -------------------------------------------------------------
     @staticmethod

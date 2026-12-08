@@ -21,6 +21,10 @@ Optional steps (each measured by ``mw rag eval``):
 - ``citations.verify`` (Q-23): each sentence is checked against the sources it cites and
   unsupported ones are flagged in ``result["claims"]``.
 
+Page images (ColPali, Q-30..Q-32): when a search returns pages, the answer is written by
+a model that can see them (``vision_llm``), with each page given as an image; a model that
+cannot see images gets the page's text layer instead, and the result says so.
+
 Every answer is traced (Q-18): ``result["trace_id"]`` names the file in
 ``<index>/traces`` that ``mw rag trace`` shows.
 """
@@ -40,7 +44,7 @@ from . import trace
 from .chunking import tokenize
 from .config import DEFAULT_INDEX_DIR, RagConfig, load_yaml
 from .index import RagIndex
-from .llm import LLM, TracedLLM, make_llm, traced
+from .llm import LLM, TracedLLM, make_llm, traced, vision_llm
 from .memory import Memory
 from .prompts import (AGENT_SYSTEM, ANSWER_REMINDER, ANSWER_SYSTEM, FORCE_ANSWER, GRADE_SYSTEM,
                       INSUFFICIENT, REPAIR_SYSTEM, REQUERY_SYSTEM, REWRITE_SYSTEM, format_sources)
@@ -130,6 +134,7 @@ class Rag:
         self._llm = llm
         self._traced: Optional[TracedLLM] = None
         self._nli: Optional[NLIVerifier] = None
+        self._vision: Any = False  # False: not chosen yet; None: no model can see images
         self.retriever = Retriever(index, self.config, llm_getter=lambda: self.llm)
         self.memory = Memory(index.folder / "cache.sqlite")
         self.last_report: Optional[dict] = None
@@ -205,6 +210,45 @@ class Rag:
             self._traced = traced(self._llm)
         return self._traced
 
+    @property
+    def vision(self) -> Optional[TracedLLM]:
+        """The model that reads page images (Q-32), or None when none can."""
+        if self._vision is False:
+            v = vision_llm(self.config.llm, self.llm.inner, self.config.visual.device)
+            self._vision = None if v is None else (self.llm if v is self.llm.inner else traced(v))
+        return self._vision
+
+    def _reader(self, hits: list[Hit]) -> tuple[TracedLLM, bool]:
+        """(LLM that writes the answer, whether it is shown page images)."""
+        if any(h.is_page for h in hits) and self.llm.generative and self.vision is not None:
+            return self.vision, True
+        return self.llm, False
+
+    @staticmethod
+    def _source_content(prefix: str, hits: list[Hit], suffix: str, images: bool, start: int = 1):
+        """Message content with the numbered sources; page hits become images when ``images``."""
+        if not images or not any(h.is_page for h in hits):
+            return prefix + format_sources(hits, start=start) + suffix
+        blocks: list[dict] = []
+
+        def text(t: str) -> None:
+            if blocks and blocks[-1]["type"] == "text":
+                blocks[-1]["text"] += t
+            else:
+                blocks.append({"type": "text", "text": t})
+
+        text(prefix)
+        for n, h in enumerate(hits, start=start):
+            if n > start:
+                text("\n\n")
+            if h.is_page:
+                text(f"[{n}] ({h.meta.get('title') or h.doc_id}, page {h.meta.get('page')}): page image:")
+                blocks.append({"type": "image", "path": h.meta["image"]})
+            else:
+                text(format_sources([h], start=n))
+        text(suffix)
+        return blocks
+
     def info(self) -> dict[str, Any]:
         out = self.index.info()
         out.update({"retrieval": {k: v for k, v in vars(self.config.retrieval).items()},
@@ -236,6 +280,7 @@ class Rag:
     def _settings_key(self, mode: str, top_k: int) -> str:
         c = self.config
         return json.dumps({"mode": mode, "llm": self.llm.name, "top_k": top_k,
+                           "vision_model": c.llm.vision_model,
                            "retrieval": vars(c.retrieval), "agent": vars(c.agent),
                            "citations": vars(c.citations)},
                           sort_keys=True, default=str)
@@ -332,6 +377,14 @@ class Rag:
 
         # 4. checks: sentence-level citation verification, and repair when corrective
         hits = result.pop("_hits", [])
+        if any(h.is_page for h in hits) and llm.generative:  # Q-32: say how pages were read
+            v = self.vision
+            result["pages_read_as"] = "images" if v is not None else "text"
+            if v is not None:
+                result["vision_llm"] = v.name
+            else:
+                result["note"] = (f"{llm.name} cannot see images, so it read the pages' text layer. "
+                                  "Use Claude, OpenAI, an Ollama vision model or set llm.vision_model.")
         if hits and (cfg.citations.verify or cfg.agent.corrective):
             self._check_answer(result, question, hits)
         result.update({"question": question, "query": query, "mode": mode, "llm": llm.name,
@@ -487,10 +540,12 @@ class Rag:
 
     # fast ----------------------------------------------------------------------------------
     def _fast_answer(self, question, hits, history, notes) -> tuple[str, int]:
-        content = (f"Sources:\n\n{format_sources(hits)}\n\nQuestion: {question}"
-                   + self._notes_text(notes) + f"\n\n{ANSWER_REMINDER}")
+        reader, images = self._reader(hits)
+        content = self._source_content("Sources:\n\n", hits, f"\n\nQuestion: {question}"
+                                       + self._notes_text(notes) + f"\n\n{ANSWER_REMINDER}", images)
         msgs = self._history_messages(history) + [{"role": "user", "content": content}]
-        gen = self.llm.generate(ANSWER_SYSTEM, msgs, self.config.llm.max_tokens, purpose="answer")
+        gen = reader.generate(ANSWER_SYSTEM, msgs, self.config.llm.max_tokens,
+                              purpose="answer-from-pages" if images else "answer")
         return gen.text.strip(), gen.output_tokens
 
     def _fast_then_maybe_agent(self, question, query, history, notes, top_k, mode) -> dict:
@@ -552,7 +607,9 @@ class Rag:
 
     def _agent_loop(self, question, history, notes, top_k, seed, reason, prior_tokens) -> dict:
         a = self.config.agent
-        llm = self.llm
+        # with page images in play, the model that can see them runs the loop
+        pages = self.retriever.source in ("pages", "both")
+        llm, images = (self.vision, True) if pages and self.vision is not None else (self.llm, False)
         sources: list[Hit] = []
         seen: set[str] = set()
         steps: list[dict] = []
@@ -567,8 +624,8 @@ class Rag:
             steps.append({"step": 1, "query": seed.query, "confidence": seed.confidence,
                           "found": len(seed_hits)})
             if seed_hits:
-                intro += (f"\n\nA first search for {seed.query!r} found these sources; they may not "
-                          f"be enough:\n\n{format_sources(seed_hits)}")
+                intro = self._source_content(intro + f"\n\nA first search for {seed.query!r} found these "
+                                             "sources; they may not be enough:\n\n", seed_hits, "", images)
             else:
                 intro += f"\n\nA first search for {seed.query!r} found nothing relevant."
         msgs = self._history_messages(history) + [{"role": "user", "content": intro}]
@@ -612,9 +669,10 @@ class Rag:
             if new:
                 start = len(sources) + 1
                 sources.extend(new)
-                body = f"Results for {query!r}:\n\n{format_sources(new, start=start)}"
-                if dropped:
-                    body += f"\n\n({dropped} other passages were judged irrelevant and left out.)"
+                body = self._source_content(
+                    f"Results for {query!r}:\n\n", new,
+                    f"\n\n({dropped} other passages were judged irrelevant and left out.)" if dropped else "",
+                    images, start=start)
             else:
                 body = (f"No new relevant passages found for {query!r}." if dropped
                         else f"No new passages found for {query!r}.")
@@ -622,6 +680,8 @@ class Rag:
         if _is_insufficient(answer) or not answer:
             answer = f"{NOT_FOUND} {answer.strip()[len(INSUFFICIENT):].strip() if answer else ''}".strip()
         best = max((h.score for h in sources if h.rerank is not None), default=None)
+        if images and any(h.is_page for h in sources):
+            trace.event("pages-as-images", model=llm.name)
         return {"answer": answer, "sources": self._sources(sources, answer), "mode_used": "agent",
                 "escalated": reason is not None, "escalation_reason": reason, "confidence": best,
                 "steps": steps, "tokens": tokens, "_hits": list(sources)}

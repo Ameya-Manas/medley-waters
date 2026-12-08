@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "medley-waters"
-version = "0.9.0"
+version = "0.10.0"
 description = "ML Algo Junction: pick the algorithm that fits your application; train and serve it on Ray."
 requires-python = ">=3.10"
 dependencies = [
@@ -46,18 +46,24 @@ text = ["sentence-transformers>=3.0", "transformers>=4.40", "torch>=2.3"]
 # without it.
 rag = ["sentence-transformers>=3.0", "transformers>=4.56", "torch>=2.3", "faiss-cpu>=1.8",
        "pypdf>=4.0", "python-docx>=1.1", "anthropic>=0.70", "openai>=1.50", "pyyaml"]
+# ColPali page-image retrieval for mw rag (SPEC Q-30): colpali-engine loads the ColPali-family
+# models, pypdfium2 renders PDF pages (wheels for Windows, macOS and Linux, no system
+# packages). Local vision answers (Qwen3-VL) use transformers from the "rag" extra.
+# ColBERT (Q-25) needs nothing beyond "rag". Not in "all": embedding page images is slow
+# without a GPU. Install with pip install -e ".[all,visual]".
+visual = ["medley-waters[rag]", "colpali-engine>=0.3.18,<0.4", "pypdfium2>=4.30", "pillow>=10.0"]
 # Sending RAG traces to an OpenTelemetry collector or Langfuse (SPEC Q-18). Local traces
 # (mw rag trace) need nothing extra.
 tracing = ["opentelemetry-sdk>=1.25", "opentelemetry-exporter-otlp-proto-http>=1.25"]
 # MCP server for AI agents (SPEC P): `mw mcp`. SDK 2.x keeps stray output off the stdio wire.
 mcp = ["mcp>=2.0,<3"]
-# "all" leaves out "gpu": cuML pulls several GB of CUDA libraries and only helps on an NVIDIA
+# "all" leaves out "gpu" and "visual": cuML pulls several GB of CUDA libraries and only helps on an NVIDIA
 # machine. Add it there: pip install -e ".[all,gpu]" (SPEC I-6).
 all = ["medley-waters[boosting,explain,text,rag,tracing,mcp]"]
 excel = ["openpyxl"]
 cloud = ["s3fs", "gcsfs", "adlfs"]
 dev = ["pytest", "requests", "shap>=0.46", "matplotlib", "pyyaml", "opentelemetry-sdk>=1.25",
-       "mcp>=2.0,<3"]
+       "mcp>=2.0,<3", "pypdfium2>=4.30", "pillow>=10.0"]
 
 # Third-party algorithm packs register here, e.g. a clustering plugin:
 #   [project.entry-points."medley_waters.algorithms"]

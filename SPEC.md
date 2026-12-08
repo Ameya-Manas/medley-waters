@@ -177,7 +177,8 @@ training, prediction, ensembles and serving share it. `feature_engineering=False
   | `text` | `sentence-transformers`, `transformers`, `torch` (section N). pip's default `torch` on Linux is the CUDA build; a CPU-only machine can install `torch` from the PyTorch CPU index first |
   | `rag` | section Q: `sentence-transformers`, `transformers`, `faiss-cpu`, `pypdf`, `python-docx`, `anthropic`, `openai` |
   | `mcp` | section P: the MCP Python SDK (`mcp` 2.x) |
-  | `all` | `boosting`, `explain`, `text`, `rag`, `tracing`, `mcp`: everything except `gpu` (I-6) |
+  | `visual` | Q-30: `rag`, plus `colpali-engine` (ColPali-family models) and `pypdfium2` (PDF page rendering). ColBERT (Q-25) needs only `rag` |
+  | `all` | `boosting`, `explain`, `text`, `rag`, `tracing`, `mcp`: everything except `gpu` (I-6) and `visual` (slow without a GPU; install `".[all,visual]"`) |
 - **I-3** `python -m medley_waters doctor` prints the detected hardware, the
   installed backends, and the exact `pip install` command that would enable the
   missing GPU backends for this machine.
@@ -641,11 +642,11 @@ search, the `hashing` embedder and the extractive answerer still work.
   "use_cache"}` and returns the result of Q-11, or `{"search": "..."}` for passages
   only. Bad input returns a JSON error (S-4). A replica requests a GPU only when the
   cluster has one.
-- **Q-17 Not yet built.** Multi-query expansion, ColPali page-image retrieval, a "does this corpus need RAG at all?" long-context
+- **Q-17 Not yet built.** Multi-query expansion, a "does this corpus need RAG at all?" long-context
   check, and Chroma as a vector store. Each gets numbered rules before it is built.
   HyDE and Graph-RAG are out of scope (decided 2026-12-07): the agent mode of Q-11
   covers multi-hop questions by searching again with names found in earlier results.
-  The README roadmap lists further options (ColBERT, late chunking, parent-child chunks,
+  The README roadmap lists further options (late chunking, parent-child chunks,
   SPLADE, query decomposition, metadata filters, deep research, abstention, a
   prompt-injection guard, per-user access control).
 - **Q-18 Tracing.** On by default (`tracing.enabled`): every `ask` writes one trace,
@@ -728,6 +729,98 @@ search, the `hashing` embedder and the extractive answerer still work.
   a 0-10 score per passage (one call each), which /10 is the score and the confidence.
   An invalid style MUST fail with the valid ones. An LLM reranker needs a generative LLM.
 
+- **Q-25 Late interaction.** ColBERT (Q-26..Q-29) and ColPali (Q-30..Q-33) keep one
+  vector per token or image patch instead of one per chunk, and score an item by MaxSim:
+  for each query vector, the highest dot product with any of the item's vectors, summed
+  over the query vectors. Both are off by default and store their vectors in a
+  `MultiVectorStore`: all vectors of all items stacked in one float16 matrix plus an
+  offsets array, files named `<kind>-<fingerprint>_tokens.npy` / `_offsets.npy` and
+  listed in the manifest's `stores`, so a new content version gets new files and a
+  reader that has the old ones memory-mapped (Windows locks them) never blocks a
+  re-index; files of older versions are deleted when they are no longer locked. Exact
+  MaxSim MUST equal the brute-force formula (within float16 rounding); an item with no
+  vectors never ranks.
+- **Q-26 ColBERT encoder.** `colbert.model` is any ColBERT checkpoint in the PyLate
+  layout (`modules.json`, `config_sentence_transformers.json`, `N_Dense` projection
+  layers, residual ones included) or the Stanford layout (`artifact.metadata`,
+  `linear.weight`); the default is `answerdotai/answerai-colbert-small-v1` (33M
+  parameters, 96 dimensions). The encoder runs on `transformers` alone and MUST give the
+  same vectors as PyLate: the query or document marker right after `[CLS]`; queries
+  padded with `[MASK]` to `query_length` (default the checkpoint's) and every padded
+  vector kept when the checkpoint uses query expansion; punctuation tokens dropped from
+  documents; vectors L2-normalised. A chunk longer than `document_length` is encoded in
+  consecutive windows and all their vectors are kept (instead of being truncated). A
+  model without a projection layer MUST fail with the names of ColBERT checkpoints.
+- **Q-27 ColBERT indexing.** `colbert.enabled` (`mw rag index --colbert`,
+  `--colbert-model`) stores the token vectors of every chunk (of `search_text`, so a
+  contextual context is included). It is incremental like Q-9: a chunk whose text was
+  encoded before with the same model and window reuses its vectors. Encoding follows the
+  Ray rule of Q-8 (a Ray Data actor pool from `min_chunks_for_ray` chunks), with the same
+  result as in process. The model and window are part of the index signature only when
+  on. When the store has more than `exact_max_tokens` (2,000,000) vectors, or
+  `colbert.search` is `centroid`, k-means centroids (2^floor(log2(16 sqrt(n))), as in
+  PLAID) and each vector's nearest centroid are stored too.
+- **Q-28 ColBERT search and reranking.** When the index has ColBERT vectors,
+  `retrieval.colbert` (default true; `--no-colbert` per run) adds a third list of
+  `candidates` chunks to the fusion of Q-10 (`colbert_weight` for weighted fusion).
+  `colbert.search`: `exact` scores every chunk; `centroid` first takes the chunks owning
+  a vector in the `nprobe` (4) nearest centroids of any query vector, ranks them by
+  MaxSim on centroids, and scores the best `centroid_candidates` (256) exactly; `auto`
+  uses centroid search when the centroids exist. `retrieval.reranker: colbert` (or
+  `colbert:<model>`) rescores the fused candidates by MaxSim, with the stored vectors
+  when the index has them for that model, else by encoding the candidates. MaxSim sums
+  are not probabilities, so a ColBERT reranker gives no `confidence` (auto mode then
+  relies on the LLM, as with `llm:listwise`). Each ColBERT search is a `colbert` span
+  in the trace (Q-18).
+- **Q-29 What ColBERT costs.** Index size grows by about (tokens per chunk) x
+  (dimensions) x 2 bytes per chunk; `mw rag index` and `mw rag info` report the token
+  count. The benchmark of Q-34 reports size and query time next to quality.
+- **Q-30 ColPali pages.** `visual.enabled` (`mw rag index --visual`, `--visual-model`;
+  the `visual` extra) renders every PDF page (pypdfium2, `dpi` 110) and takes every
+  image file (`visual.extensions`: .pdf .png .jpg .jpeg .webp) as a page, scales it to
+  at most `max_image_side` (1536) pixels, stores it as JPEG in `<index>/pages/`, keeps
+  the PDF's text layer, and embeds the image with a ColPali-family model (one vector per
+  patch). `visual.model` `auto` resolves when indexing to `vidore/colqwen2.5-v0.2` with a
+  GPU and `ModernVBERT/colmodernvbert` without, and the resolved name is stored. The
+  model class is chosen from the name (colqwen2.5, colqwen2, colqwen3, colqwen3.5,
+  colpali, colsmol/colidefics, modernvbert, colgemma); another name MUST fail with that
+  list. A file that cannot be rendered is reported in `failed`, like Q-4.
+- **Q-31 Sources.** `retrieval.source` (`--source`): `text` (chunks, Q-10), `pages`
+  (the `page_top_k` (3) best pages by MaxSim; with `pages` alone, `--top-k` and the MCP
+  `top_k` set this number), or `both` (the text results followed by
+  the page results); `auto` (default) is `both` when the index has pages and `text`
+  otherwise. Asking for pages from an index without them MUST fail with a hint to
+  index with `--visual`. Pages are not fused or reranked with chunks (different units).
+  A page result has `kind: "page"`, its `page`, `image` (absolute path) and its text
+  layer as `text`; page search is a `pages` span in the trace. In `mw rag eval`, a page
+  result counts as finding a question's source chunk when it is that chunk's page.
+- **Q-32 Answers from pages.** Message content may be a list of text and image blocks;
+  each provider sends images in its own format (base64 for Claude and OpenAI, `images`
+  for Ollama, PIL images for a local model). When the sources include pages, the answer
+  (and the agent loop, when the source includes pages) is written by the vision model:
+  `llm.vision_model` (`--vision-model`) for the provider when set; else the answering
+  LLM when it can see images (Claude, OpenAI's own API, an Ollama model with the
+  `vision` capability); else, for a local Hugging Face LLM, `Qwen/Qwen3-VL-2B-Instruct`
+  on a CPU or `-4B-` on a GPU. Each page is shown as `[n] (file, page p)` followed by its
+  image. Without a vision model the pages' text layer is used and the result says so in
+  `note`; images MUST never be sent to a model that cannot see them. The result carries
+  `pages_read_as` (`images` or `text`) and `vision_llm`. Grading, citation checks and
+  the extractive answerer read the text layer.
+- **Q-33 Incremental pages.** A file whose content hash is unchanged keeps its page
+  images and vectors; new or changed files are rendered and embedded (in batches of 64
+  pages, so rendered pages do not pile up in memory); images of removed files are
+  deleted. Page files count in the index fingerprint (so cached answers are dropped when
+  they change). The visual model and rendering settings are part of the index signature
+  only when on.
+- **Q-34 Benchmark.** `benchmarks/late_interaction.py` runs the real pipeline on public
+  data with human relevance labels and reports nDCG@10, recall@1/5/10, MRR@10, seconds
+  per query and index size for BM25, dense, hybrid, hybrid + cross-encoder (the default),
+  ColBERT alone, in the fusion, as a reranker, and with centroid search, on BEIR SciFact;
+  and for text retrieval on the PDFs' text layer against ColPali page images on ViDoRe v3
+  (chunks mapped to their page, repeats dropped, so both are scored per page). The
+  measured numbers are in `docs/colbert-how-it-works.md` and
+  `docs/colpali-how-it-works.md`.
+
 ## 7j. MCP server (P)
 
 `mw mcp` serves medley-waters over the Model Context Protocol, so an AI agent (Claude
@@ -739,7 +832,9 @@ API: it adds no modelling of its own. Code: `medley_waters.mcp_server`; the `mcp
 - **P-1 Tools.** The server exposes `workspace_info`; the RAG tools `rag_search` (passages
   only, no LLM), `rag_ask` (the pipeline's own cited answer, with the options of
   Q-11..Q-24: mode, corrective, verify/verifier, reranker, LLM, local-only, session),
-  `rag_index_info` and `rag_index`; the tabular tools `list_algorithms`, `train_model`,
+  `rag_index_info` and `rag_index` (with `colbert`, `visual` and their model options,
+  Q-27, Q-30; `rag_search` and `rag_ask` take `source` and `colbert`, `rag_ask` also
+  `vision_model`, and page results carry the path of their image); the tabular tools `list_algorithms`, `train_model`,
   `predict`, `explain`, `list_models`, `model_info`; and the job tools `job_status`,
   `list_jobs`, `cancel_job`. Each has a description written for a model, a JSON schema
   from its type hints, and annotations (read-only, destructive). Results are JSON.

@@ -13,6 +13,7 @@ see and measure the other four.
 - [4. Corrective RAG and self-checking](#4-corrective-rag-and-self-checking-q-22)
 - [5. Sentence-level citations](#5-sentence-level-citations-q-23)
 - [6. LLM reranking](#6-llm-reranking-q-24)
+- [7. Late interaction: ColBERT and ColPali](#7-late-interaction-colbert-and-colpali-q-25-q-34)
 - [Measured on a small corpus](#measured-on-a-small-corpus)
 - [A learning path](#a-learning-path)
 
@@ -260,6 +261,20 @@ mw rag eval --name xenc --metrics retrieval
 mw rag eval --name llm-rerank --metrics retrieval --reranker llm
 mw rag compare xenc llm-rerank
 ```
+
+---
+
+## 7. Late interaction: ColBERT and ColPali (Q-25..Q-34)
+
+Two more retrievers, each with its own page because each is a technique to study:
+
+- [ColBERT](colbert-how-it-works.md) (`mw rag index --colbert`): one vector per token,
+  matched token by token (MaxSim); a third retriever in the fusion, or a reranker.
+- [ColPali](colpali-how-it-works.md) (`mw rag index --visual`): the same over page images,
+  so tables, charts and scans are searchable; a vision model reads the pages it finds.
+
+Both pages end with numbers measured on public benchmarks with human relevance labels
+(BEIR SciFact and ViDoRe v3), produced by `benchmarks/late_interaction.py`.
 
 ---
 
