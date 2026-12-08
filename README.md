@@ -269,7 +269,7 @@ build first (Windows and macOS get the small CPU build by default):
 ```bash
 pip install torch --index-url https://download.pytorch.org/whl/cpu   # CPU-only Linux
 pip install -e ".[boosting,dev]"    # CPU machine
-pip install -e ".[gpu,dev]"         # NVIDIA GPU machine (adds cuML and PyTorch)
+pip install -e ".[gpu,dev]"         # NVIDIA GPU machine on Linux (adds cuML)
 python -m medley_waters doctor      # shows GPUs found and what to install
 ```
 
@@ -280,9 +280,20 @@ Full install (every optional feature) from a fresh clone:
 pip install torch --index-url https://download.pytorch.org/whl/cpu
 pip install -e ".[boosting,explain,text,rag,mcp,excel,cloud,dev]"
 
-# NVIDIA GPU machine (Linux): "all" = boosting, cuML, PyTorch, SHAP and text
-pip install -e ".[all,excel,cloud,dev]"   # "all" includes rag and mcp
+# NVIDIA GPU machine (Linux): add "gpu" for cuML; "all" covers everything else
+pip install -e ".[all,gpu,excel,cloud,dev]"
 ```
+
+GPU notes (Linux, NVIDIA):
+
+- Install the NVIDIA driver first and check that `nvidia-smi` works. Without it nothing
+  can use the GPU; `mw doctor` tells you when a card is present but the driver is not.
+- cuML comes from PyPI (`cuml-cu12>=25.10`, Python 3.10 to 3.13), so no extra index is
+  needed. If pip still cannot find a wheel (an unusual platform or an older pip), install
+  it from NVIDIA's index:
+  `pip install --extra-index-url https://pypi.nvidia.com -e ".[all,gpu]"`.
+- Without cuML everything still works: the scikit-learn models run on the CPU, and
+  XGBoost, CatBoost, LightGBM and the neural models still use the GPU.
 
 | Extra | Adds |
 |---|---|
@@ -293,8 +304,8 @@ pip install -e ".[all,excel,cloud,dev]"   # "all" includes rag and mcp
 | `mcp` | `mw mcp`: the MCP server for AI agents |
 | `excel` | reading `.xlsx` files |
 | `cloud` | `s3://`, `gs://`, `abfs://` data |
-| `gpu` | `boosting` + cuML + PyTorch (NVIDIA GPUs, Linux) |
-| `all` | `gpu` + `explain` + `text` + `rag` + `tracing` + `mcp` |
+| `gpu` | `boosting` + cuML (NVIDIA GPUs, Linux; not in `all`) |
+| `all` | `boosting` + `explain` + `text` + `rag` + `tracing` + `mcp` |
 | `dev` | pytest and test helpers |
 
 ```bash
