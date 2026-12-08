@@ -1,13 +1,16 @@
 # SPEC section CI: run the test suite on Windows and Linux (CPU only; runners have no GPU).
 name: tests
 
-# Private repo, so minutes are metered (SPEC CI-1): no rerun after a merge, since the
-# pull request already ran the same code on both OSes.
+# Manual only (SPEC CI-1): the repo is private, so Actions minutes are metered (about
+# $0.40 per run for both OSes). Start a run from the Actions tab ("tests" > "Run workflow")
+# or with: gh workflow run tests.yml --ref <branch>
 on:
-  pull_request:
-  schedule:
-    - cron: "17 3 * * 1"  # weekly, Monday 03:17 UTC: catches breakage from new dependency releases
   workflow_dispatch:
+    inputs:
+      network:
+        description: "Also run the tests that download Hugging Face models"
+        type: boolean
+        default: false
 
 concurrency:
   group: tests-${{ github.ref }}
@@ -51,17 +54,17 @@ jobs:
 
       # CI-2: model downloads (Hugging Face) are cached between runs.
       - name: Cache Hugging Face models
-        if: github.event_name != 'pull_request'
+        if: inputs.network
         uses: actions/cache@v4
         with:
           path: ~/.cache/huggingface
           key: hf-${{ runner.os }}-${{ hashFiles('pyproject.toml') }}
           restore-keys: hf-${{ runner.os }}-
 
-      - name: Tests (pull request, no model downloads)
-        if: github.event_name == 'pull_request'
+      - name: Tests (no model downloads)
+        if: ${{ !inputs.network }}
         run: python -m pytest -m "not network" -ra --durations=25
 
       - name: Tests (full, with model downloads)
-        if: github.event_name != 'pull_request'
+        if: inputs.network
         run: python -m pytest -ra --durations=25
