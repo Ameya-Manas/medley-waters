@@ -1,0 +1,537 @@
+"""Training, selecting, saving and using a recommender (SPEC U-6 .. U-16).
+
+    from medley_waters.recommend import train_recommender, load_recommender
+
+    rec = train_recommender("ratings.csv", items="movies.csv")   # auto: compare, pick, refit
+    rec.recommend(user="42", k=10)          # DataFrame: user, rank, item, score
+    rec.recommend(items=["1193", "661"])    # for an anonymous history
+    rec.similar("1193")                     # items like this one
+    rec.save("mw-models/movies-recommender")
+
+Candidates are trained and evaluated as parallel Ray tasks on the training part of the
+split; the best by the selection metric is refitted on all interactions in a Ray task.
+"""
+from __future__ import annotations
+
+import json
+import logging
+import os
+import time
+from pathlib import Path
+from typing import Any, Iterable, Optional
+
+import numpy as np
+import pandas as pd
+import scipy.sparse as sp
+
+from .cold import (ITEM_TEXT, ColdItems, ItemContent, UserFeatures, build_item_content,
+                   feature_id_column, neighbour_popularity)
+from .data import Interactions, load_interactions, read_table, split_interactions
+from .evaluate import EvalContext, evaluate, parse_metric, score_histories, top_k
+from .models import ALGORITHMS, MODELS, RecModel, make_model, sample_params
+
+log = logging.getLogger("medley_waters")
+
+MARKER = "recommender.json"
+MAX_EVAL_USERS = 10_000
+MAX_COLD_EVAL_USERS = 2_000
+
+
+def list_recommenders() -> list[dict[str, Any]]:
+    return [{"key": k, **v} for k, v in ALGORITHMS.items()]
+
+
+def _say(verbose: bool, msg: str) -> None:
+    if verbose:
+        print(msg, flush=True)
+
+
+def _batch_rows(n_items: int) -> int:
+    return int(max(1, min(1024, 2**24 // max(1, n_items))))
+
+
+def _times_matrix(inter: Interactions, mask: np.ndarray) -> Optional[sp.csr_matrix]:
+    if inter.times is None:
+        return None
+    t = inter.times[mask]
+    # keep exact seconds: csr would sum duplicates, but pairs are unique after aggregation
+    M = sp.csr_matrix((t, (inter.users[mask], inter.items[mask])), shape=(inter.n_users, inter.n_items))
+    M.sort_indices()
+    return M
+
+
+def _fit_eval_task(name: str, params: dict, X, times, ctx: Optional[EvalContext], device: Optional[str],
+                   seed: int, threads: int) -> dict[str, Any]:
+    import torch
+
+    torch.set_num_threads(max(1, threads))
+    out: dict[str, Any] = {"algorithm": name, "params": params}
+    try:
+        model = make_model(name, params).fit(X, times, device=device, seed=seed)
+        t0 = time.perf_counter()
+        out["metrics"] = evaluate(model, ctx) if ctx is not None else {}
+        out["eval_seconds"] = round(time.perf_counter() - t0, 3)
+        out.update(fit_seconds=round(model.fit_seconds, 3), device_used=model.device_used)
+    except Exception as exc:  # one failing candidate must not sink the comparison
+        out["error"] = f"{type(exc).__name__}: {exc}"
+    return out
+
+
+def _fit_task(name: str, params: dict, X, times, device: Optional[str], seed: int, threads: int) -> RecModel:
+    import torch
+
+    torch.set_num_threads(max(1, threads))
+    return make_model(name, params).fit(X, times, device=device, seed=seed)
+
+
+def _resources(name: str) -> dict[str, Any]:
+    from ..devices import cluster_gpus
+
+    gpu = ALGORITHMS[name]["gpu"] and cluster_gpus() >= 1
+    return {"num_cpus": 1, "num_gpus": 1 if gpu else 0}
+
+
+def _ensure_ray() -> None:
+    import ray
+
+    if not ray.is_initialized():
+        ray.init(ignore_reinit_error=True, include_dashboard=False, log_to_driver=False,
+                 logging_level=logging.ERROR)
+
+
+def train_recommender(
+    interactions: Any, *, items: Any = None, users: Any = None,
+    user_col: Optional[str] = None, item_col: Optional[str] = None, rating_col: Optional[str] = None,
+    time_col: Optional[str] = None, item_id_col: Optional[str] = None, user_id_col: Optional[str] = None,
+    feedback: str = "auto", positive_threshold: Optional[float] = None,
+    algorithm: str = "auto", candidates: Optional[Iterable[str]] = None,
+    params: Optional[dict[str, Any]] = None, k: int = 10, metric: str = "ndcg@10",
+    split: str = "auto", test_size: float = 0.2, tune: int = 0, item_text: str = "auto",
+    cold_weight: float = 1.0, max_eval_users: int = MAX_EVAL_USERS, device: Optional[str] = None,
+    seed: int = 0, verbose: bool = False, data_name: Optional[str] = None,
+) -> "Recommender":
+    """Train a recommender from an interactions table (path or DataFrame). Every option
+    has a default (A-3): only ``interactions`` is required."""
+    import ray
+
+    if item_text not in ITEM_TEXT:
+        raise ValueError(f"item_text must be one of {ITEM_TEXT}, got {item_text!r}")
+    sel_name, sel_k = parse_metric(metric, k)
+    metric = f"{sel_name}@{sel_k}"
+    k_eval = max(k, sel_k)
+    t_start = time.perf_counter()
+
+    # ---- data ---------------------------------------------------------------------------
+    raw = read_table(interactions)
+    items_df = read_table(items) if items is not None else None
+    users_df = read_table(users) if users is not None else None
+    # item and user files keep their ids exactly as written too (D-4)
+    from .data import _ids
+
+    probe_cols = None
+    extra_items = None
+    if items_df is not None:
+        from .data import detect_columns
+
+        probe_cols = detect_columns(raw, user_col, item_col, None if rating_col in ("none", "") else rating_col,
+                                    None if time_col in ("none", "") else time_col)
+        item_id_col = feature_id_column(items_df, probe_cols.item, "item", item_id_col)
+        items_df = items_df.copy()
+        items_df[item_id_col] = _ids(items, items_df, item_id_col).to_numpy(dtype=object) \
+            if not isinstance(items, pd.DataFrame) else items_df[item_id_col]
+        extra_items = items_df[item_id_col]
+    inter = load_interactions(interactions, frame=raw,
+                              user_col=user_col, item_col=item_col, value_col=rating_col, time_col=time_col,
+                              feedback=feedback, positive_threshold=positive_threshold,
+                              extra_items=extra_items)
+    _say(verbose, f"Read {inter.rows:,} rows: {inter.n_users:,} users, {inter.n_items:,} items, "
+                  f"{len(inter.users):,} user-item pairs ({inter.feedback['feedback']} feedback: "
+                  f"{inter.feedback['reason']})")
+    code_of_item = {str(v): i for i, v in enumerate(inter.item_ids)}
+    code_of_user = {str(v): i for i, v in enumerate(inter.user_ids)}
+    content: Optional[ItemContent] = None
+    if items_df is not None:
+        content = build_item_content(items_df, item_id_col, code_of_item, inter.n_items, item_text)
+        if content is not None:
+            _say(verbose, f"Item file: {content.describe()['items_described']:,} items described "
+                          f"({content.method}{', ' + content.model if content.model else ''})")
+    ufeats: Optional[UserFeatures] = None
+    if users_df is not None:
+        user_id_col = feature_id_column(users_df, inter.columns.user, "user", user_id_col)
+        users_df = users_df.copy()
+        if not isinstance(users, pd.DataFrame):
+            users_df[user_id_col] = _ids(users, users_df, user_id_col).to_numpy(dtype=object)
+        ufeats = UserFeatures(users_df, user_id_col)
+
+    # ---- candidates -----------------------------------------------------------------------
+    n_items = inter.n_items
+    if algorithm != "auto":
+        names = [algorithm]
+    elif candidates:
+        names = list(candidates)
+    else:
+        names = [n for n, a in ALGORITHMS.items()
+                 if not (a.get("needs_time") and inter.times is None)
+                 and not (a.get("max_items") and n_items > a["max_items"])]
+    for n in names:
+        if n not in MODELS:
+            raise ValueError(f"Unknown recommendation algorithm {n!r}; options: {sorted(MODELS)}")
+        if ALGORITHMS[n].get("needs_time") and inter.times is None:
+            raise ValueError(f"{n} needs a time column")
+    configs: list[tuple[str, dict]] = []
+    for n in names:
+        base = dict((params or {}) if algorithm != "auto" else {})
+        for p in sample_params(n, tune, seed):
+            configs.append((n, {**base, **p}))
+
+    # ---- split and evaluate ----------------------------------------------------------------
+    spl = split_interactions(inter, split=split, test_size=test_size, seed=seed)
+    # Models learn from the liked pairs (U-2: every implicit pair; ratings at or above the
+    # threshold). Every training pair, liked or not, counts as seen and is never recommended.
+    tr = spl.train & inter.relevant
+    X_tr = inter.matrix(tr)
+    seen_tr = inter.matrix(spl.train)
+    T_tr = _times_matrix(inter, tr)
+    warm_tr = np.asarray((X_tr > 0).sum(axis=0)).ravel() > 0
+    cold_tr = ColdItems(content, warm_tr, weight=cold_weight) if content is not None else None
+    allowed_tr = warm_tr.copy()
+    if cold_tr is not None:
+        allowed_tr[cold_tr.items] = True
+    rel = spl.test & inter.relevant
+    truth = sp.csr_matrix((np.ones(int(rel.sum()), np.float32), (inter.users[rel], inter.items[rel])),
+                          shape=(inter.n_users, inter.n_items))
+    has_hist = np.diff(X_tr.indptr) > 0
+    has_rel = np.diff(truth.indptr) > 0
+    eval_users = np.where(has_hist & has_rel)[0]
+    cold_users = np.where(~has_hist & has_rel)[0]
+    rng = np.random.default_rng(seed)
+    if len(eval_users) > max_eval_users:
+        eval_users = np.sort(rng.choice(eval_users, max_eval_users, replace=False))
+    ctx = EvalContext(H=X_tr, users=eval_users, truth=truth, allowed=allowed_tr, cold_items=~warm_tr,
+                      k=k_eval, cold=cold_tr, batch=_batch_rows(n_items), seen=seen_tr) if len(eval_users) else None
+    if ctx is None and len(configs) > 1:
+        raise ValueError("Not enough data to compare algorithms: no user has both a training history "
+                         "and a relevant test interaction. Pick one with --algorithm, or give more data")
+    if ctx is not None:
+        _say(verbose, f"Split: {spl.scheme}; evaluating {len(configs)} configuration(s) on "
+                      f"{len(eval_users):,} users ({metric})")
+
+    _ensure_ray()
+    cpus = int(ray.cluster_resources().get("CPU", os.cpu_count() or 1))
+    threads = max(1, cpus // max(1, min(len(configs), cpus)))
+    X_ref, T_ref, ctx_ref = ray.put(X_tr), ray.put(T_tr), ray.put(ctx)
+    task = ray.remote(_fit_eval_task)
+    futures = [task.options(**_resources(n)).remote(n, p, X_ref, T_ref, ctx_ref, device, seed, threads)
+               for n, p in configs]
+    results = ray.get(futures)
+    ok = [r for r in results if "error" not in r]
+    if not ok:
+        raise RuntimeError("Every algorithm failed: " + "; ".join(f"{r['algorithm']}: {r['error']}" for r in results))
+    for r in results:
+        if "error" in r:
+            log.warning("%s failed: %s", r["algorithm"], r["error"])
+    best = max(ok, key=lambda r: (r["metrics"].get(metric, -1.0), -configs.index((r["algorithm"], r["params"]))))
+
+    # cold users: what a user with no history gets (popularity, or neighbours by user file)
+    cold_user_metrics: dict[str, Any] = {}
+    if len(cold_users) and ctx is not None:
+        cu = cold_users if len(cold_users) <= MAX_COLD_EVAL_USERS else \
+            np.sort(rng.choice(cold_users, MAX_COLD_EVAL_USERS, replace=False))
+        pop = make_model("popularity").fit(X_tr).pop
+        S = np.tile(pop, (len(cu), 1))
+        S[:, ~warm_tr] = -np.inf
+        from .evaluate import ranking_metrics
+
+        cold_user_metrics["popularity"] = ranking_metrics(top_k(S, k_eval)[0], truth[cu], k_eval,
+                                                          int(warm_tr.sum()))
+        if ufeats is not None:
+            S2 = np.empty_like(S)
+            for j, u in enumerate(cu):
+                v = neighbour_popularity(ufeats, str(inter.user_ids[u]), X_tr, code_of_user)
+                S2[j] = v if v is not None else pop
+            S2[:, ~warm_tr] = -np.inf
+            cold_user_metrics["similar_users"] = ranking_metrics(top_k(S2, k_eval)[0], truth[cu], k_eval,
+                                                                 int(warm_tr.sum()))
+        cold_user_metrics["users"] = int(len(cu))
+
+    # ---- refit the winner on everything --------------------------------------------------------
+    _say(verbose, f"Best: {best['algorithm']} {best['params'] or ''} {metric}="
+                  f"{best['metrics'].get(metric, float('nan')):.4f}; refitting on all interactions")
+    X_all = inter.matrix(inter.relevant)
+    T_all = _times_matrix(inter, inter.relevant)
+    fit = ray.remote(_fit_task).options(**_resources(best["algorithm"]))
+    model: RecModel = ray.get(fit.remote(best["algorithm"], best["params"], X_all, T_all, device, seed,
+                                         max(1, cpus)))
+    leaderboard = sorted(
+        [{"algorithm": r["algorithm"], "params": r["params"], **r.get("metrics", {}),
+          "fit_seconds": r.get("fit_seconds"), "device_used": r.get("device_used"),
+          **({"error": r["error"]} if "error" in r else {})} for r in results],
+        key=lambda r: -(r.get(metric) if r.get(metric) is not None else -1.0))
+    rec = Recommender(model=model, inter=inter, content=content, user_features=ufeats,
+                      cold_weight=cold_weight, items_df=items_df, item_id_col=item_id_col)
+    # U-13: a user file is used for new users only when it measured better than popularity
+    if ufeats is not None and cold_user_metrics.get("similar_users"):
+        better = cold_user_metrics["similar_users"].get(metric, 0) > cold_user_metrics["popularity"].get(metric, 0)
+        rec.cold_user_strategy = "similar_users" if better else "popular"
+        cold_user_metrics["chosen"] = rec.cold_user_strategy
+    rec.report = {
+        "paradigm": "recommendation", "task": "recommendation", "algorithm": best["algorithm"],
+        "params": model.params, "metric": metric, "k": k,
+        "metrics": best.get("metrics", {}),
+        "baseline": next((r["metrics"] for r in ok if r["algorithm"] == "popularity" and not r["params"]), None),
+        "validation": {"scheme": spl.scheme, **spl.detail, **(ctx.describe() if ctx else {}),
+                       "cold_users_in_test": int(len(cold_users))},
+        "cold_users": cold_user_metrics or None,
+        "data": {**inter.summary(), "source": data_name or (str(interactions) if not isinstance(interactions, pd.DataFrame) else "DataFrame")},
+        "item_content": content.describe() if content is not None else None,
+        "user_features": ufeats.describe() if ufeats is not None else None,
+        "leaderboard": leaderboard, "device_used": model.device_used,
+        "train_seconds": round(time.perf_counter() - t_start, 2),
+        "target": inter.columns.item,
+    }
+    return rec
+
+
+class Recommender:
+    """A trained recommender plus everything needed to use it: id mappings, histories
+    (to leave out seen items), cold-start content and the report."""
+
+    def __init__(self, model: RecModel, inter: Interactions, content: Optional[ItemContent] = None,
+                 user_features: Optional[UserFeatures] = None, cold_weight: float = 1.0,
+                 items_df: Optional[pd.DataFrame] = None, item_id_col: Optional[str] = None) -> None:
+        self.model = model
+        self.X = inter.matrix(inter.relevant)   # liked pairs: the histories models score
+        self.seen = inter.matrix()              # every pair: left out of recommendations
+        self.user_ids = inter.user_ids
+        self.item_ids = inter.item_ids
+        self.columns = inter.columns
+        self.feedback = inter.feedback
+        self.user_code = {str(v): i for i, v in enumerate(self.user_ids)}
+        self.item_code = {str(v): i for i, v in enumerate(self.item_ids)}
+        self.content = content
+        self.user_features = user_features
+        warm = np.asarray((self.X > 0).sum(axis=0)).ravel() > 0
+        self.cold = ColdItems(content, warm, weight=cold_weight) if content is not None else None
+        self.allowed = warm.copy()
+        if self.cold is not None:
+            self.allowed[self.cold.items] = True
+        self.popularity = make_model("popularity").fit(self.X).pop
+        self.item_info: Optional[pd.DataFrame] = None
+        if items_df is not None and item_id_col:
+            info = items_df.drop_duplicates(subset=[item_id_col], keep="last").copy()
+            info["_code"] = info[item_id_col].map(lambda v: self.item_code.get(str(v), -1))
+            info = info[info["_code"] >= 0].set_index("_code").drop(columns=[item_id_col])
+            self.item_info = info
+        self.report: dict[str, Any] = {}
+        self.cold_user_strategy = "similar_users" if user_features is not None else "popular"
+
+    # ---- lookups ------------------------------------------------------------------------
+    @property
+    def user_col(self) -> str:
+        return self.columns.user
+
+    @property
+    def item_col(self) -> str:
+        return self.columns.item
+
+    def _item_codes(self, items: Iterable[Any], strict: bool = True) -> list[int]:
+        codes, missing = [], []
+        for it in items:
+            c = self.item_code.get(str(it))
+            (codes.append(c) if c is not None else missing.append(it))
+        if missing and strict and not codes:
+            raise KeyError(f"Unknown item(s): {missing[:5]}")
+        return codes
+
+    def display_columns(self) -> list[str]:
+        """Item file columns worth showing next to recommendations (titles, names)."""
+        if self.item_info is None:
+            return []
+        cols = list(self.item_info.columns)
+        named = [c for c in cols if any(w in str(c).lower() for w in ("title", "name"))]
+        return named[:1] or [c for c in cols if self.item_info[c].dtype == object][:1]
+
+    # ---- recommending -------------------------------------------------------------------
+    def _scores_for(self, user: Any = None, items: Optional[Iterable[Any]] = None) -> tuple[np.ndarray, str, sp.csr_matrix]:
+        n = len(self.item_ids)
+        if items is not None:
+            codes = self._item_codes(items)
+            H = sp.csr_matrix((np.ones(len(codes), np.float32), (np.zeros(len(codes), int), codes)), shape=(1, n))
+            S = score_histories(self.model, H, None, allowed=self.allowed, cold=self.cold)
+            return S[0], "history", H
+        code = self.user_code.get(str(user))
+        if code is not None and self.X[code].nnz:
+            H = self.X[code]
+            return score_histories(self.model, H, np.array([code]), allowed=self.allowed, cold=self.cold)[0], \
+                "history", H
+        empty = sp.csr_matrix((1, n), dtype=np.float32)
+        if self.user_features is not None and getattr(self, "cold_user_strategy", "") == "similar_users":
+            v = neighbour_popularity(self.user_features, str(user), self.X, self.user_code)
+            if v is not None:
+                v = v.copy()
+                v[~self.allowed] = -np.inf
+                v[self.cold.items if self.cold is not None else []] = -np.inf
+                return v, "similar_users", empty
+        v = self.popularity.copy()
+        v[~(np.asarray((self.X > 0).sum(axis=0)).ravel() > 0)] = -np.inf
+        return v, "popular", empty
+
+    def recommend(self, user: Any = None, *, items: Optional[Iterable[Any]] = None, k: int = 10,
+                  exclude_seen: bool = True, with_columns: Optional[list[str]] = None) -> pd.DataFrame:
+        """Top-k items for a user id, or for an anonymous history given as ``items``.
+        Columns: <user column> (when a user is given), rank, <item column>, score."""
+        if user is None and items is None:
+            raise ValueError("Give a user or a list of items")
+        S, how, H = self._scores_for(user, items)
+        if exclude_seen:
+            code = self.user_code.get(str(user)) if items is None else None
+            seen = self.seen[code].indices if code is not None else H.indices
+            S[seen] = -np.inf
+        idx, vals = top_k(S[None, :], k)
+        keep = np.isfinite(vals[0])
+        idx, vals = idx[0][keep], vals[0][keep]
+        out = pd.DataFrame({"rank": np.arange(1, len(idx) + 1), self.item_col: self.item_ids[idx],
+                            "score": vals.astype(float)})
+        if user is not None:
+            out.insert(0, self.user_col, self._user_value(user))
+        out.attrs["source"] = how
+        return self._with_info(out, idx, with_columns)
+
+    def _user_value(self, user: Any) -> Any:
+        code = self.user_code.get(str(user))
+        return self.user_ids[code] if code is not None else user
+
+    def _with_info(self, out: pd.DataFrame, idx: np.ndarray, cols: Optional[list[str]]) -> pd.DataFrame:
+        if not cols or self.item_info is None:
+            return out
+        bad = [c for c in cols if c not in self.item_info.columns]
+        if bad:
+            raise KeyError(f"Unknown item column(s) {bad}; item file columns: {list(self.item_info.columns)}")
+        info = self.item_info.reindex(idx)[cols].reset_index(drop=True)
+        for c in cols:
+            out[c] = info[c].to_numpy()
+        return out
+
+    def recommend_many(self, users: Iterable[Any], k: int = 10, exclude_seen: bool = True,
+                       with_columns: Optional[list[str]] = None) -> pd.DataFrame:
+        """Long table for many users: <user column>, rank, <item column>, score."""
+        users = list(users)
+        frames = []
+        known = [(u, self.user_code.get(str(u))) for u in users]
+        warm = [(u, c) for u, c in known if c is not None and self.X[c].nnz]
+        bs = _batch_rows(len(self.item_ids))
+        for s in range(0, len(warm), bs):
+            chunk = warm[s:s + bs]
+            codes = np.array([c for _, c in chunk])
+            H = self.X[codes]
+            S = score_histories(self.model, H, codes, allowed=self.allowed, cold=self.cold,
+                                exclude=self.seen[codes] if exclude_seen else None)
+            idx, vals = top_k(S, k)
+            for j, (u, c) in enumerate(chunk):
+                ok = np.isfinite(vals[j])
+                frames.append(pd.DataFrame({self.user_col: self.user_ids[c], "rank": np.arange(1, ok.sum() + 1),
+                                            self.item_col: self.item_ids[idx[j][ok]],
+                                            "score": vals[j][ok].astype(float), "_idx": idx[j][ok]}))
+        for u, c in known:
+            if c is None or not self.X[c].nnz:
+                df = self.recommend(u, k=k, exclude_seen=exclude_seen)
+                df["_idx"] = [self.item_code[str(v)] for v in df[self.item_col]]
+                frames.append(df)
+        if not frames:
+            return pd.DataFrame(columns=[self.user_col, "rank", self.item_col, "score"])
+        out = pd.concat(frames, ignore_index=True)
+        # keep the order the users were asked in
+        order = {str(u): i for i, u in enumerate(users)}
+        out = out.iloc[np.lexsort((out["rank"].to_numpy(), out[self.user_col].map(lambda v: order.get(str(v), 0)).to_numpy()))]
+        idx = out.pop("_idx").to_numpy()
+        return self._with_info(out.reset_index(drop=True), idx, with_columns)
+
+    def similar(self, item: Any, k: int = 10, with_columns: Optional[list[str]] = None) -> pd.DataFrame:
+        """Items most like ``item``: by the model's item vectors (factors, EASE weights),
+        else by co-occurrence (users who had both); items with no events by content."""
+        code = self.item_code.get(str(item))
+        if code is None:
+            raise KeyError(f"Unknown item {item!r}")
+        n = len(self.item_ids)
+        warm = np.asarray((self.X > 0).sum(axis=0)).ravel() > 0
+        if warm[code]:
+            V = self.model.item_vectors()
+            if V is not None and getattr(self.model, "name", "") != "ease":
+                Vn = V / np.maximum(np.linalg.norm(V, axis=1, keepdims=True), 1e-9)
+                s = Vn @ Vn[code]
+            else:
+                Xc = (self.X > 0).astype(np.float32).tocsc()
+                co = np.asarray((Xc[:, code].T @ Xc).todense()).ravel()
+                norms = np.sqrt(np.asarray(Xc.sum(axis=0)).ravel())
+                s = co / (norms * norms[code] + 1e-9)
+            how = "behaviour"
+            s = s.astype(np.float32)
+            s[~warm] = -np.inf
+        elif self.content is not None and self.content.has[code]:
+            s = self.content.sims(np.array([code]))[0]
+            how = "content"
+        else:
+            raise ValueError(f"Item {item!r} has no interactions and no description in the item file")
+        s[code] = -np.inf
+        idx, vals = top_k(s[None, :], k)
+        ok = np.isfinite(vals[0])
+        idx = idx[0][ok]
+        out = pd.DataFrame({"similar_to": self.item_ids[code], "rank": np.arange(1, len(idx) + 1),
+                            self.item_col: self.item_ids[idx], "score": vals[0][ok].astype(float)})
+        out.attrs["source"] = how
+        return self._with_info(out, idx, with_columns)
+
+    # ---- describing, saving ------------------------------------------------------------------
+    def info(self) -> dict[str, Any]:
+        r = self.report or {}
+        return {"paradigm": "recommendation", "algorithm": getattr(self.model, "name", None),
+                "params": getattr(self.model, "params", {}), "metric": r.get("metric"),
+                "metrics": r.get("metrics", {}), "baseline": r.get("baseline"),
+                "validation": r.get("validation"), "cold_users": r.get("cold_users"),
+                "data": r.get("data"), "item_content": r.get("item_content"),
+                "user_features": r.get("user_features"), "device_used": getattr(self.model, "device_used", "cpu"),
+                "columns": self.columns.describe(), "feedback": self.feedback,
+                "users": int(len(self.user_ids)), "items": int(len(self.item_ids)),
+                "new_users_get": getattr(self, "cold_user_strategy", "popular")}
+
+    def save(self, path: str | Path) -> Path:
+        import cloudpickle
+
+        from .. import __version__
+
+        path = Path(path)
+        path.mkdir(parents=True, exist_ok=True)
+        tmp = path / "recommender.pkl.tmp"
+        with open(tmp, "wb") as f:
+            cloudpickle.dump(self, f)
+        os.replace(tmp, path / "recommender.pkl")
+        report = {**self.report, "model_path": str(path), "version": __version__,
+                  "trained_at": time.strftime("%Y-%m-%dT%H:%M:%S")}
+        (path / "report.json").write_text(json.dumps(report, indent=2, default=str), encoding="utf-8")
+        lb = pd.DataFrame(self.report.get("leaderboard", []))
+        if len(lb):
+            lb["params"] = lb["params"].map(lambda p: json.dumps(p, default=str))
+            lb.to_csv(path / "leaderboard.csv", index=False)
+        (path / MARKER).write_text(json.dumps({"paradigm": "recommendation", "version": __version__,
+                                               "algorithm": self.report.get("algorithm")}), encoding="utf-8")
+        return path
+
+    @classmethod
+    def load(cls, path: str | Path) -> "Recommender":
+        import cloudpickle
+
+        path = Path(path)
+        f = path / "recommender.pkl"
+        if not f.exists():
+            raise FileNotFoundError(f"{path} is not a recommender folder (no recommender.pkl); "
+                                    "train one with: mw recommend train INTERACTIONS")
+        with open(f, "rb") as fh:
+            return cloudpickle.load(fh)
+
+
+def load_recommender(path: str | Path) -> Recommender:
+    return Recommender.load(path)
+
+
+def is_recommender(path: str | Path) -> bool:
+    return (Path(path) / MARKER).exists()

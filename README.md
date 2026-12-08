@@ -193,6 +193,30 @@ measurable with `mw rag eval` + `mw rag compare`:
 The rules are SPEC section Q. HyDE and Graph-RAG are not planned. Optional next steps
 are in the [RAG roadmap](#rag-roadmap-optional-next-steps).
 
+## Recommend items (recommendation systems)
+
+Give `mw recommend` a log of who interacted with what: one row per event with a user id,
+an item id and, optionally, a rating, click flag or count and a time. It finds the
+columns, works out whether the values are ratings (explicit) or clicks/plays (implicit),
+compares popularity, item-kNN, EASE, ALS and BPR on a time split (train on the past,
+test on the latest 20%), and keeps the best. No extra install is needed.
+
+```bash
+mw recommend train ratings.csv --items movies.csv --users users.csv
+mw recommend predict mw-models/ratings-recommender-<time> --user 42          # top 10, titles shown
+mw recommend predict MODEL --items 1193,661                                   # anonymous history
+mw recommend predict MODEL --all-users -o recommendations.csv                 # user_id, rank, movie_id, score
+mw recommend similar MODEL 1193
+mw recommend serve MODEL          # POST {"user": "42"} | {"items": [...]} | {"similar_to": "1193"}
+```
+
+`--items` (titles, descriptions, genres) lets brand-new items be recommended by their
+description and puts titles next to ids; `--users` helps new users when it measures
+better than plain popularity. Ids come back spelled as in your file. On MovieLens-1M the
+time split picked item-kNN (NDCG@10 0.253 vs 0.227 for popularity) and a random split
+picked EASE (0.375). [How it works and what it measured](docs/recommend-how-it-works.md);
+rules in SPEC section U. Neural two-tower and sequential models come next.
+
 ## Use it from Claude or another AI agent (MCP)
 
 `mw mcp` is an [MCP](https://modelcontextprotocol.io) server: Claude Desktop, Claude
@@ -208,6 +232,7 @@ your documents, all on your machine. Install the extra once: `pip install -e ".[
 | `train_model` | `mw train` as a background job; returns a job id at once |
 | `job_status`, `list_jobs`, `cancel_job` | follow a job (last log lines, result), or stop it |
 | `predict`, `explain` | predictions file + summary; SHAP ranking and one row's contributions |
+| `recommend_train`, `recommend` | train a recommender (job); top items for a user, a list of items, or items similar to one |
 | `list_models`, `model_info`, `list_algorithms`, `workspace_info` | what is there |
 
 The server only touches files inside its **workspace roots** (`--root`, repeatable).
