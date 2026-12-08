@@ -1,10 +1,10 @@
 # SPEC section CI: run the test suite on Windows and Linux (CPU only; runners have no GPU).
 name: tests
 
+# Private repo, so minutes are metered (SPEC CI-1): no rerun after a merge, since the
+# pull request already ran the same code on both OSes.
 on:
   pull_request:
-  push:
-    branches: [main]
   schedule:
     - cron: "17 3 * * 1"  # weekly, Monday 03:17 UTC: catches breakage from new dependency releases
   workflow_dispatch:
