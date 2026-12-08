@@ -196,6 +196,26 @@ training, prediction, ensembles and serving share it. `feature_engineering=False
   CUDA libraries that only help on an NVIDIA machine; such a machine installs
   `".[all,gpu]"`. Without cuML, the scikit-learn models run on the CPU (H-4, I-4).
 
+## 4a. Continuous integration (CI)
+
+- **CI-1** GitHub Actions (`.github/workflows/tests.yml`) runs the whole test suite on
+  Windows and Linux, Python 3.13. It runs only when started by hand: the repository is
+  private, so Actions minutes are metered (about $0.40 per run for both systems, measured
+  2026-12-08). Start it before merging a pull request that touches training, Ray or file
+  handling: Actions tab > "tests" > "Run workflow" (pick the branch), or
+  `gh workflow run tests.yml --ref <branch>`. The runners have no GPU, so CI covers the
+  CPU paths only; GPU paths (H-*, I-6) are still checked by hand.
+- **CI-2** Tests that download models from Hugging Face carry the pytest marker
+  `network`. A run skips them (`pytest -m "not network"`) unless started with the
+  `network` option, which also keeps the Hugging Face cache between runs. A test that
+  needs a download MUST carry the marker; every other test MUST run offline.
+- **CI-3** CI installs PyTorch from the PyTorch CPU index first, then
+  `pip install -e ".[all,dev]"`, so it also checks that every CPU extra installs (I-5).
+- **CI-4** Run the same subset locally with `pytest -m "not network"`.
+- **CI-5** Each test module starts from a fresh Ray: `tests/conftest.py` shuts Ray down
+  after every module, so Serve replicas, jobs or actors left by one module never hold the
+  CPUs a later module needs (a Ray Data job waits for free CPUs forever).
+
 ## 5. Registry and plugins (R)
 
 - **R-1** An algorithm is one `AlgorithmSpec`: `name`, `paradigm`, `family`,

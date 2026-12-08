@@ -312,7 +312,12 @@ GPU notes (Linux, NVIDIA):
 python examples/quickstart.py
 python examples/mixed_data.py
 pytest tests
+pytest tests -m "not network"   # skip the tests that download Hugging Face models
 ```
+
+GitHub Actions can run the tests on Windows and Linux (`.github/workflows/tests.yml`,
+SPEC section CI). It only runs when started by hand, to save Actions minutes: Actions tab >
+"tests" > "Run workflow", or `gh workflow run tests.yml --ref <branch>`.
 
 ## Architecture
 

@@ -380,6 +380,7 @@ def test_cli_trace_eval_compare_and_flags(docs, tmp_path, capsys, monkeypatch):
     assert main(["rag", "compare", "a", "missing"]) == 1
 
 
+@pytest.mark.network
 def test_real_nli_verifier():
     pytest.importorskip("sentence_transformers")
     from medley_waters.rag.verify import NLIVerifier

@@ -1,0 +1,70 @@
+# SPEC section CI: run the test suite on Windows and Linux (CPU only; runners have no GPU).
+name: tests
+
+# Manual only (SPEC CI-1): the repo is private, so Actions minutes are metered (about
+# $0.40 per run for both OSes). Start a run from the Actions tab ("tests" > "Run workflow")
+# or with: gh workflow run tests.yml --ref <branch>
+on:
+  workflow_dispatch:
+    inputs:
+      network:
+        description: "Also run the tests that download Hugging Face models"
+        type: boolean
+        default: false
+
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: ${{ matrix.os }} / py${{ matrix.python }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 50  # a stalled run stops here instead of using minutes for hours
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        python: ["3.13"]
+    env:
+      PYTHONUTF8: "1"
+      PIP_DISABLE_PIP_VERSION_CHECK: "1"
+      RAY_USAGE_STATS_ENABLED: "0"
+      HF_HUB_DISABLE_TELEMETRY: "1"
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: ${{ matrix.python }}
+          cache: pip
+          cache-dependency-path: pyproject.toml
+
+      # CI-3: CPU PyTorch first. On Linux pip's default torch is the multi-GB CUDA build.
+      - name: Install CPU PyTorch
+        run: python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
+
+      - name: Install medley-waters with every CPU extra
+        run: python -m pip install -e ".[all,dev]"
+
+      - name: Show versions and hardware
+        run: |
+          python -m pip list
+          python -m medley_waters doctor
+
+      # CI-2: model downloads (Hugging Face) are cached between runs.
+      - name: Cache Hugging Face models
+        if: inputs.network
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/huggingface
+          key: hf-${{ runner.os }}-${{ hashFiles('pyproject.toml') }}
+          restore-keys: hf-${{ runner.os }}-
+
+      - name: Tests (no model downloads)
+        if: ${{ !inputs.network }}
+        run: python -m pytest -m "not network" -ra --durations=25
+
+      - name: Tests (full, with model downloads)
+        if: inputs.network
+        run: python -m pytest -ra --durations=25
