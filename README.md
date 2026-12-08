@@ -187,6 +187,8 @@ measurable with `mw rag eval` + `mw rag compare`:
 | Corrective RAG | `--corrective` | grades passages, re-searches when none helps, checks the answer and repairs unsupported sentences | 2-4x LLM calls |
 | Sentence-level citations | `--verify [--verifier nli]` | checks each sentence against the sources it cites, flags unsupported ones | 1 LLM call (or a small local NLI model) |
 | LLM reranking | `--reranker llm` or `llm:pointwise` | the LLM ranks the passages instead of the cross-encoder | ~3 (listwise) or 20 (pointwise) LLM calls per search |
+| ColBERT late interaction ([how it works](docs/colbert-how-it-works.md)) | `index --colbert`, `--reranker colbert` | one vector per token instead of per chunk; a query matches token by token (MaxSim) as a third retriever or a reranker | ~50-100x the space of dense vectors; no LLM calls |
+| ColPali page images ([how it works](docs/colpali-how-it-works.md)) | `index --visual`, `--source pages\|both` | searches rendered PDF pages and images, so tables, charts and scans are found without text extraction; a vision model (Claude, OpenAI, Ollama, Qwen3-VL) reads the pages | `visual` extra; about 12 s per page on a CPU, well under 1 s on a GPU |
 
 The rules are SPEC section Q. HyDE and Graph-RAG are not planned. Optional next steps
 are in the [RAG roadmap](#rag-roadmap-optional-next-steps).
@@ -280,8 +282,8 @@ Full install (every optional feature) from a fresh clone:
 pip install torch --index-url https://download.pytorch.org/whl/cpu
 pip install -e ".[boosting,explain,text,rag,mcp,excel,cloud,dev]"
 
-# NVIDIA GPU machine (Linux): add "gpu" for cuML; "all" covers everything else
-pip install -e ".[all,gpu,excel,cloud,dev]"
+# NVIDIA GPU machine (Linux): add "gpu" for cuML and "visual" for ColPali page-image search
+pip install -e ".[all,gpu,visual,excel,cloud,dev]"
 ```
 
 GPU notes (Linux, NVIDIA):
@@ -302,6 +304,7 @@ GPU notes (Linux, NVIDIA):
 | `text` | sentence embeddings and fine-tuned language models (`--text-model`) |
 | `rag` | `mw rag`: embeddings, reranker, local LLM, FAISS, PDF/DOCX reading, Claude and OpenAI SDKs |
 | `mcp` | `mw mcp`: the MCP server for AI agents |
+| `visual` | `mw rag index --visual`: ColPali page-image search (colpali-engine, pypdfium2); not in `all` |
 | `excel` | reading `.xlsx` files |
 | `cloud` | `s3://`, `gs://`, `abfs://` data |
 | `gpu` | `boosting` + cuML (NVIDIA GPUs, Linux; not in `all`) |
@@ -460,13 +463,10 @@ mw train ...
 
 ### RAG roadmap (optional next steps)
 
-Planned next:
-
-- **ColBERT late-interaction retrieval and ColPali page-image search**, together in one
-  PR: ColBERT keeps one vector per token and scores a passage by matching each query
-  token to its best document token (more precise than one vector per chunk); ColPali
-  does the same over page *images*, so tables, charts and scanned PDFs are searchable
-  without text extraction.
+Built: ColBERT late interaction (`--colbert`) and ColPali page-image search (`--visual`),
+see the table above. Possible follow-ups there: PLAID's 2-bit residual compression of
+token vectors, token pooling (fewer vectors per page or chunk), and similarity heat maps
+that show where on a page each query word matched.
 
 Further options, each to be measured with `mw rag eval` before it becomes a default:
 

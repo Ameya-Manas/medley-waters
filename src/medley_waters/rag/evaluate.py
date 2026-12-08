@@ -269,7 +269,12 @@ def evaluate(rag, n_questions: int = 30, answers: bool = True, regenerate: bool 
                                    "source_chunk": q["chunk_id"]}
             if "retrieval" in wanted or not do_answers:
                 res = rag.retriever.search(q["question"], k)
-                ids = [h.chunk_id for h in res.hits]
+                src = rag.index.chunk(q["chunk_id"])
+                src_page = src.meta.get("page") if src is not None else None
+                # a page result (Q-31) counts when it is the page the question came from
+                ids = [q["chunk_id"] if (h.is_page and h.doc_id == q["doc_id"] and src_page is not None
+                                         and h.meta.get("page") == src_page) else h.chunk_id
+                       for h in res.hits]
                 rank = ids.index(q["chunk_id"]) + 1 if q["chunk_id"] in ids else None
                 r1 += rank == 1
                 rk += rank is not None

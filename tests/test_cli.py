@@ -1,5 +1,6 @@
 """Acceptance tests for SPEC section L (command-line interface)."""
 import json
+import re
 
 import numpy as np
 import pandas as pd
@@ -35,10 +36,17 @@ def files(tmp_path_factory):
     return d
 
 
+# Ray forwards log lines of its own background actors (for example the placement group
+# cleaner left by an earlier distributed run) to stderr, prefixed "(ActorName pid=...)".
+# They are not mw's output, so they are left out of what the tests check.
+_RAY_LINE = re.compile(r"^(\x1b\[[0-9;]*m)?\(\w+ pid=\d+")
+
+
 def run(capsys, *argv):
     code = main(list(map(str, argv)))
     out = capsys.readouterr()
-    return code, out.out, out.err
+    err = "".join(l for l in out.err.splitlines(keepends=True) if not _RAY_LINE.match(l))
+    return code, out.out, err
 
 
 # ---- L-2 loading ---------------------------------------------------------------

@@ -21,7 +21,13 @@ from typing import Any, Optional
 
 DEFAULT_EMBEDDER = "BAAI/bge-small-en-v1.5"
 DEFAULT_RERANKER = "BAAI/bge-reranker-base"
+DEFAULT_COLBERT = "answerdotai/answerai-colbert-small-v1"
+# ColPali-family page-image retrievers (Q-30): a 3B ColQwen on a GPU, a 250M model on a CPU.
+DEFAULT_VISUAL_GPU = "vidore/colqwen2.5-v0.2"
+DEFAULT_VISUAL_CPU = "ModernVBERT/colmodernvbert"
 DEFAULT_INDEX_DIR = "mw-rag-index"
+VISUAL_EXTENSIONS = (".pdf", ".png", ".jpg", ".jpeg", ".webp")
+SOURCES = ("auto", "text", "pages", "both")
 DOC_EXTENSIONS = (".pdf", ".docx", ".html", ".htm", ".md", ".markdown", ".txt", ".rst", ".csv",
                   ".tsv", ".json", ".jsonl")
 
@@ -78,6 +84,14 @@ class RetrievalConfig:
     llm_rerank_candidates: int = 20  # fewer for an LLM reranker: each passage costs prompt tokens
     llm_rerank_chars: int = 1000     # passage text shown to an LLM reranker
     llm_rerank_window: int = 10      # listwise: passages per LLM call (sliding window)
+    # Late interaction (Q-25..Q-29): use the index's ColBERT token vectors as a third
+    # retriever in the fusion. Only has an effect when the index was built with colbert on.
+    colbert: bool = True
+    colbert_weight: float = 0.5  # for fusion="weighted": ColBERT's share next to dense + BM25
+    # Where answers come from (Q-31): text chunks, page images (ColPali), or both. auto =
+    # both when the index has page vectors, else text.
+    source: str = "auto"
+    page_top_k: int = 3          # pages given to the LLM (as images when it can see them)
 
 
 @dataclass
@@ -89,6 +103,10 @@ class LLMConfig:
     temperature: float = 0.0
     max_tokens: int = 1024
     allow_api: bool = True  # auto may choose an API provider when its key is set
+    # Answers from page images (Q-32): the model that reads them. None = the provider's
+    # default vision model (Claude and OpenAI: the answering model itself; hf: a local
+    # Qwen VL model; ollama: the model when it can see images).
+    vision_model: Optional[str] = None
 
 
 @dataclass
@@ -101,6 +119,38 @@ class AgentConfig:
     # against its sources and repair unsupported sentences. Off by default (more LLM calls).
     corrective: bool = False
     max_corrections: int = 1      # re-searches when no passage is relevant, and answer repairs
+
+
+@dataclass
+class ColBERTConfig:
+    """ColBERT late-interaction text retrieval (Q-25..Q-29). Off by default: it stores one
+    small vector per token of every chunk (about 25x the space of one vector per chunk)."""
+    enabled: bool = False
+    model: str = DEFAULT_COLBERT    # any ColBERT checkpoint: PyLate or Stanford format
+    batch_size: int = 32
+    query_length: Optional[int] = None     # None: the checkpoint's own (usually 32)
+    document_length: Optional[int] = None  # tokens per window (None: the checkpoint's own);
+    # longer chunks are encoded in several windows whose token vectors are all kept
+    search: str = "auto"            # auto | exact | centroid (PLAID-style candidate generation)
+    exact_max_tokens: int = 2_000_000  # auto: exact MaxSim up to this many stored tokens
+    nprobe: int = 4                 # centroid: nearest centroids per query token
+    centroid_candidates: int = 256  # centroid: chunks kept by the approximate score for exact MaxSim
+    device: str = "auto"            # auto | gpu | cpu
+
+
+@dataclass
+class VisualConfig:
+    """ColPali page-image retrieval (Q-30..Q-33). Off by default: rendering and embedding a
+    page costs far more than embedding its text, and is slow without a GPU."""
+    enabled: bool = False
+    # A ColPali-family checkpoint (ColQwen, ColPali, ColSmol, ColModernVBERT...) or "auto":
+    # DEFAULT_VISUAL_GPU with a GPU, DEFAULT_VISUAL_CPU without. Resolved when indexing.
+    model: str = "auto"
+    extensions: list[str] = field(default_factory=lambda: list(VISUAL_EXTENSIONS))
+    dpi: int = 110                 # PDF rendering resolution
+    max_image_side: int = 1536     # stored page images are scaled down to this (pixels)
+    batch_size: int = 4
+    device: str = "auto"           # auto | gpu | cpu
 
 
 @dataclass
@@ -167,6 +217,8 @@ class RagConfig:
     contextual: ContextualConfig = field(default_factory=ContextualConfig)
     citations: CitationsConfig = field(default_factory=CitationsConfig)
     tracing: TracingConfig = field(default_factory=TracingConfig)
+    colbert: ColBERTConfig = field(default_factory=ColBERTConfig)
+    visual: VisualConfig = field(default_factory=VisualConfig)
 
     # ---- (de)serialisation -------------------------------------------------------
     def to_dict(self) -> dict[str, Any]:
@@ -220,18 +272,26 @@ class RagConfig:
             (self.embedding.device, ("auto", "gpu", "cpu"), "embedding.device"),
             (self.citations.verifier, ("llm", "nli"), "citations.verifier"),
             (self.tracing.export, ("none", "otel", "langfuse"), "tracing.export"),
+            (self.retrieval.source, SOURCES, "retrieval.source"),
+            (self.colbert.search, ("auto", "exact", "centroid"), "colbert.search"),
+            (self.colbert.device, ("auto", "gpu", "cpu"), "colbert.device"),
+            (self.visual.device, ("auto", "gpu", "cpu"), "visual.device"),
         ]
         if self.contextual.provider not in (None, "auto", "ollama", "hf", "anthropic", "openai"):
             raise ValueError("contextual.provider must be one of (None, 'auto', 'ollama', 'hf', "
                              f"'anthropic', 'openai'), got {self.contextual.provider!r}")
         rr = self.retrieval.reranker
+        if isinstance(rr, str) and rr.startswith("colbert") and rr != "colbert" \
+                and not rr.startswith("colbert:"):
+            raise ValueError(f"retrieval.reranker {rr!r}: use colbert or colbert:<model>")
         if isinstance(rr, str) and rr.startswith("llm") and rr not in ("llm", "llm:listwise", "llm:pointwise"):
             raise ValueError(f"retrieval.reranker {rr!r}: use llm, llm:listwise or llm:pointwise")
         for value, allowed, name in checks:
             if value not in allowed:
                 raise ValueError(f"{name} must be one of {allowed}, got {value!r}")
-        if not (self.retrieval.bm25 or self.retrieval.dense):
-            raise ValueError("Turn on at least one retriever (retrieval.bm25 or retrieval.dense)")
+        if not (self.retrieval.bm25 or self.retrieval.dense or self.colbert.enabled):
+            raise ValueError("Turn on at least one retriever (retrieval.bm25, retrieval.dense "
+                             "or colbert.enabled)")
         if self.chunking.chunk_size < 16:
             raise ValueError("chunking.chunk_size must be at least 16 tokens")
         if not 0 <= self.chunking.chunk_overlap < self.chunking.chunk_size:
@@ -246,6 +306,11 @@ class RagConfig:
         sig = {"chunking": dataclasses.asdict(self.chunking),
                "embedding_model": self.embedding.model if self.retrieval.dense else None,
                "csv_rows_per_doc": self.documents.csv_rows_per_doc}
+        if self.colbert.enabled:  # sections only enter when on, so older indexes keep theirs
+            sig["colbert"] = {"model": self.colbert.model, "document_length": self.colbert.document_length}
+        if self.visual.enabled:
+            sig["visual"] = {"model": self.visual.model, "dpi": self.visual.dpi,
+                             "max_image_side": self.visual.max_image_side}
         if self.contextual.enabled:  # only when on, so older indexes keep their signature
             c = self.contextual
             sig["contextual"] = {"provider": c.provider, "model": c.model, "skip_rows": c.skip_rows,

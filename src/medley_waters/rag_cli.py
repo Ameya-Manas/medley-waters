@@ -84,6 +84,14 @@ def _index_overrides(args) -> dict[str, Any]:
         o["embedding.device"] = args.device
     if getattr(args, "exclude", None):
         o["documents.exclude"] = [p for p in args.exclude.split(",") if p]
+    if getattr(args, "colbert", False) or getattr(args, "colbert_model", None):
+        o["colbert.enabled"] = True
+    if getattr(args, "colbert_model", None):
+        o["colbert.model"] = args.colbert_model
+    if getattr(args, "visual", False) or getattr(args, "visual_model", None):
+        o["visual.enabled"] = True
+    if getattr(args, "visual_model", None):
+        o["visual.model"] = args.visual_model
     return o
 
 
@@ -99,6 +107,16 @@ def _query_overrides(args) -> dict[str, Any]:
         o["retrieval.reranker"] = None if args.reranker == "none" else args.reranker
     if getattr(args, "fusion", None):
         o["retrieval.fusion"] = args.fusion
+    if getattr(args, "source", None):
+        o["retrieval.source"] = args.source
+    if getattr(args, "no_colbert", False):
+        o["retrieval.colbert"] = False
+    if getattr(args, "page_top_k", None):
+        o["retrieval.page_top_k"] = args.page_top_k
+    elif getattr(args, "source", None) == "pages" and getattr(args, "top_k", None):
+        o["retrieval.page_top_k"] = args.top_k  # only pages: --top-k counts pages (Q-31)
+    if getattr(args, "vision_model", None):
+        o["llm.vision_model"] = args.vision_model
     if getattr(args, "top_k", None):
         o["retrieval.top_k"] = args.top_k
     if getattr(args, "candidates", None):
@@ -162,6 +180,8 @@ def _print_answer(out: dict, show_sources: bool) -> None:
             for key in ("page", "row", "rows", "item"):
                 if key in s:
                     where.append(f"{key} {s[key]}")
+            if s.get("kind") == "page":
+                where.append("page image")
             if s.get("heading"):
                 where.append(f"§ {s['heading']}")
             print(f"  [{s['n']}] {', '.join(where)}")
@@ -184,8 +204,12 @@ def _print_answer(out: dict, show_sources: bool) -> None:
                 print(f"  [unsupported] {c['sentence']}  ({why})")
             elif c["status"] == "uncited":
                 print(f"  [no citation] {c['sentence']}")
+    if out.get("note"):
+        print(f"\nNote: {out['note']}", file=sys.stderr)
     corr = out.get("correction")
     bits = [f"mode: {out.get('mode_used')}"]
+    if out.get("pages_read_as") == "images":
+        bits.append(f"pages read as images by {out.get('vision_llm')}")
     if corr:
         bits.append(f"corrective: {corr['dropped']} of {corr['graded']} passages dropped"
                     + (f", re-searched {len(corr['requeries'])}x" if corr["requeries"] else ""))
@@ -238,6 +262,15 @@ def cmd_index(args) -> int:
           f"in {time.time() - t0:.1f}s")
     for path, err in rep["failed"].items():
         print(f"  could not read {_rel(path)}: {err}")
+    cb = rep.get("colbert")
+    if cb:
+        print(f"  ColBERT ({cb['model']}): {cb['tokens']} token vectors, {cb['tokens_per_chunk']} per chunk "
+              f"({cb['encoded']} chunks encoded, {cb['reused']} reused)"
+              + (f", {cb['centroids']} centroids" if cb.get("centroids") else ""))
+    pg = rep.get("pages")
+    if pg:
+        print(f"  ColPali ({pg['model']}): {pg['pages']} page images ({pg['rendered']} rendered and embedded, "
+              f"{pg['reused']} reused), about {pg['tokens_per_page']} vectors per page")
     ctx = rep.get("contexts")
     if ctx:
         line = (f"  contextual retrieval: {ctx['generated']} contexts written, {ctx['cached']} reused"
@@ -290,8 +323,10 @@ def cmd_search(args) -> int:
         return 0
     for n, h in enumerate(hits, start=1):
         where = [_rel(h["source"])] + [f"{k} {h[k]}" for k in ("page", "row", "rows", "item") if k in h]
+        if h.get("kind") == "page":
+            where.append(f"page image: {_rel(h['image'])}")
         print(f"[{n}] {h['score']:.3f}  {', '.join(where)}")
-        print("    " + h["text"][:300].replace("\n", " "))
+        print("    " + (h["text"][:300].replace("\n", " ") or "(no text layer)"))
     return 0
 
 
@@ -428,6 +463,14 @@ def cmd_info(args) -> int:
     print(f"Index {info['index']}: {info['documents']} documents, {info['chunks']} chunks")
     print(f"  dense: {info['embedding_model'] or 'off'} ({info['dimensions'] or '-'} dims, "
           f"{info['vector_store'] or '-'})   bm25: {'on' if info['bm25'] else 'off'}")
+    if info.get("colbert"):
+        c = info["colbert"]
+        print(f"  colbert: {c['model']} ({c['tokens']} token vectors of {c['dim']} dims"
+              + (f", {c['centroids']} centroids" if c.get("centroids") else "") + ")")
+    if info.get("pages"):
+        p = info["pages"]
+        print(f"  pages (ColPali): {p['model']} ({p['pages']} pages of {p['documents']} documents, "
+              f"{p['vectors']} patch vectors)")
     print(f"  sources: {', '.join(info['sources'])}   updated {info['updated']}")
     for path, err in (info.get("failed") or {}).items():
         print(f"  could not read {_rel(path)}: {err}")
@@ -459,9 +502,19 @@ def _add_query_flags(p: argparse.ArgumentParser) -> None:
     g.add_argument("--mode", choices=("auto", "fast", "agent"),
                    help="fast: one search; agent: the LLM searches until it can answer; auto "
                         "(default): fast, switching to agent when retrieval is weak")
-    g.add_argument("--reranker", metavar="NAME|llm|none",
+    g.add_argument("--reranker", metavar="NAME|llm|colbert|none",
                    help="cross-encoder (default BAAI/bge-reranker-base), llm / llm:listwise / "
-                        "llm:pointwise (the LLM ranks passages), or none")
+                        "llm:pointwise (the LLM ranks passages), colbert[:MODEL] (late interaction), "
+                        "or none")
+    g.add_argument("--source", choices=("auto", "text", "pages", "both"),
+                   help="answer from text chunks, page images (ColPali index) or both "
+                        "(auto: both when the index has page images)")
+    g.add_argument("--no-colbert", action="store_true",
+                   help="leave the index's ColBERT vectors out of this search")
+    g.add_argument("--page-top-k", type=int, help="page images given to the LLM (default 3)")
+    g.add_argument("--vision-model", metavar="MODEL",
+                   help="model that reads page images (default: the answering model when it can see "
+                        "images, Qwen3-VL for local Hugging Face answers)")
     g.add_argument("--fusion", choices=("rrf", "weighted"))
     g.add_argument("--top-k", type=int, help="passages given to the LLM (default 5)")
     g.add_argument("--candidates", type=int, help="passages per retriever before fusion (default 50)")
@@ -529,6 +582,15 @@ def add_rag_parser(sub) -> None:
                          "(one LLM call per new chunk)")
     ix.add_argument("--contextual-llm", type=_contextual_llm, metavar="PROVIDER[:MODEL]",
                     help="LLM that writes the contexts (default: the answering LLM); implies --contextual")
+    ix.add_argument("--colbert", action="store_true",
+                    help="also store ColBERT token vectors (late interaction; a third retriever)")
+    ix.add_argument("--colbert-model", metavar="NAME",
+                    help="ColBERT checkpoint (default answerdotai/answerai-colbert-small-v1); implies --colbert")
+    ix.add_argument("--visual", action="store_true",
+                    help="also index PDF pages and images as page images with ColPali (slow without a GPU)")
+    ix.add_argument("--visual-model", metavar="NAME",
+                    help="ColPali-family model (default: vidore/colqwen2.5-v0.2 on a GPU, "
+                         "ModernVBERT/colmodernvbert on a CPU); implies --visual")
     ix.add_argument("--json", action="store_true")
     ix.add_argument("-q", "--quiet", action="store_true")
     _add_query_flags(ix)
@@ -551,8 +613,10 @@ def add_rag_parser(sub) -> None:
     se = with_index(rs.add_parser("search", help="show the best passages (no LLM)"))
     se.add_argument("query")
     se.add_argument("--top-k", type=int, default=None)
-    se.add_argument("--reranker", metavar="NAME|llm|none")
+    se.add_argument("--reranker", metavar="NAME|llm|colbert|none")
     se.add_argument("--fusion", choices=("rrf", "weighted"))
+    se.add_argument("--source", choices=("auto", "text", "pages", "both"))
+    se.add_argument("--no-colbert", action="store_true")
     se.add_argument("--json", action="store_true")
     se.set_defaults(func=cmd_search)
 
