@@ -9,6 +9,7 @@ Runs the real `mw recommend` code (train_recommender, Ray tasks) and a few side 
     python benchmarks/recommend_movielens.py auto   --work WORK --split last   # next-item (SASRec's task)
     python benchmarks/recommend_movielens.py liked  --work WORK            # train on liked vs all ratings
     python benchmarks/recommend_movielens.py cold   --work WORK            # new-item cold start
+    python benchmarks/recommend_movielens.py cold   --work WORK --item-text-model qwen3 --only-model
 
 `prepare` reads the GroupLens files (ratings.dat, movies.dat, users.dat with "::"
 separators, from https://grouplens.org/datasets/movielens/1m/) and writes plain CSVs:
@@ -136,8 +137,12 @@ def cold(args) -> None:
     print(f"true popularity of hidden (oracle)  recall@10 among hidden "
           f"{recall_among_hidden(np.tile(pop_hidden, (len(users), 1))):.4f}")
     warm = ~hidden & (np.asarray((X > 0).sum(0)).ravel() > 0)
-    for method in ("tfidf", "embeddings"):
-        content = build_item_content(movies, "movie_id", code, inter.n_items, method)
+    runs = [("tfidf", None), ("embeddings", None)] if not args.only_model else []
+    if args.item_text_model:  # U-30: e.g. qwen3
+        runs.append(("embeddings", args.item_text_model))
+    for method, model in runs:
+        content = build_item_content(movies, "movie_id", code, inter.n_items, method, model=model)
+        method = model or method
         ci = ColdItems(content, warm)
         for name in ("item_knn", "ease", "als"):
             m = make_model(name).fit(X)
@@ -163,7 +168,10 @@ def main() -> None:
     a.add_argument("--cpus", type=int, default=4); a.add_argument("--neural", default="auto")
     a.set_defaults(func=auto)
     a = sub.add_parser("liked"); a.add_argument("--work", required=True); a.set_defaults(func=liked)
-    a = sub.add_parser("cold"); a.add_argument("--work", required=True); a.set_defaults(func=cold)
+    a = sub.add_parser("cold"); a.add_argument("--work", required=True)
+    a.add_argument("--item-text-model", help="also embed item texts with this model, e.g. qwen3 (U-30)")
+    a.add_argument("--only-model", action="store_true", help="skip the TF-IDF and bge runs")
+    a.set_defaults(func=cold)
     args = p.parse_args()
     args.func(args)
 

@@ -175,6 +175,18 @@ class Interactions:
     feedback: dict[str, Any]
     rows: int = 0              # raw rows read
     dropped: dict[str, int] = field(default_factory=dict)
+    # implicit feedback only: every kept event (row), for repeat-aware splits (U-22)
+    event_pair: Optional[np.ndarray] = None    # int64 pair index of each event
+    event_times: Optional[np.ndarray] = None   # float64 seconds (row order when no time column)
+    event_values: Optional[np.ndarray] = None  # float64 amount of each event
+    last_times: Optional[np.ndarray] = None    # float64 seconds of each pair's latest event
+
+    @property
+    def repeat_share(self) -> float:
+        """Share of events that repeat a user-item pair the user already had (0 = none)."""
+        if self.event_pair is None or not len(self.event_pair):
+            return 0.0
+        return float(1.0 - len(self.users) / len(self.event_pair))
 
     @property
     def n_users(self) -> int:
@@ -200,6 +212,9 @@ class Interactions:
             out["dropped_rows"] = self.dropped
         if self.times is not None and len(self.times):
             out["time_range"] = [float(self.times.min()), float(self.times.max())]
+        if self.event_pair is not None:
+            out["events"] = int(len(self.event_pair))
+            out["repeat_share"] = round(self.repeat_share, 4)
         return out
 
 
@@ -285,6 +300,7 @@ def load_interactions(data: Any, *, user_col: Optional[str] = None, item_col: Op
     if frame.empty:
         raise ValueError("No usable interactions after dropping rows with missing ids or values")
 
+    events = None
     if fb["feedback"] == "explicit":
         lo, hi = float(frame["v"].min()), float(frame["v"].max())
         thr = default_threshold(lo, hi, frame["v"].to_numpy()) if positive_threshold is None else float(positive_threshold)
@@ -297,7 +313,10 @@ def load_interactions(data: Any, *, user_col: Optional[str] = None, item_col: Op
         # Training weight: how far up the scale (0..1], so a low rating still says "watched".
         weight = (weight - lo) / max(hi - lo, 1e-9) * 0.9 + 0.1
     else:
-        agg = frame.groupby(["u", "i"], sort=False).agg(v=("v", "sum"), t=("t", "min")).reset_index()
+        g = frame.groupby(["u", "i"], sort=False)
+        agg = g.agg(v=("v", "sum"), t=("t", "min"), t_last=("t", "max")).reset_index()
+        events = (g.ngroup().to_numpy(dtype=np.int64), frame["t"].to_numpy(dtype="float64"),
+                  frame["v"].to_numpy(dtype="float64"))
         raw = agg["v"].to_numpy(dtype="float64")
         weight = np.log1p(raw) / np.log(2)  # 1 event -> 1.0; repeats count with diminishing returns
         relevant = np.ones(len(agg), dtype=bool)
@@ -319,7 +338,10 @@ def load_interactions(data: Any, *, user_col: Optional[str] = None, item_col: Op
         weights=weight.astype(np.float32), relevant=relevant,
         times=agg["t"].to_numpy(dtype="float64") if cols.time else None,
         user_ids=np.asarray(uniq_users, dtype=object), item_ids=np.asarray(item_index, dtype=object),
-        columns=cols, feedback=fb, rows=rows, dropped=dropped)
+        columns=cols, feedback=fb, rows=rows, dropped=dropped,
+        event_pair=events[0] if events else None, event_times=events[1] if events else None,
+        event_values=events[2] if events else None,
+        last_times=agg["t_last"].to_numpy(dtype="float64") if (events and cols.time) else None)
 
 
 # ---- splitting (U-6) ------------------------------------------------------------------
@@ -380,3 +402,108 @@ def split_interactions(inter: Interactions, *, split: str = "auto", test_size: f
     test = np.zeros(n, dtype=bool)
     test[order] = test_sorted
     return Split(~test, test, "random", {"test_size": test_size, "seed": seed})
+
+
+# ---- repeat-aware splitting (U-22) ---------------------------------------------------------
+REPEATS = ("auto", "on", "off")
+AUTO_REPEAT_SHARE = 0.2
+
+
+def repeats_mode(value: Optional[str], inter: Interactions) -> tuple[bool, str]:
+    """U-22: whether already-seen items may be recommended and count as hits. auto = on
+    when at least 20% of the events repeat an earlier user-item pair (shops, music)."""
+    v = (value or "auto").lower()
+    if v not in REPEATS:
+        raise ValueError(f"repeats must be one of {REPEATS}, got {value!r}")
+    if v == "off":
+        return False, "off (set by the user)"
+    if inter.event_pair is None:
+        if v == "on":
+            raise ValueError("Repeat-aware recommending needs implicit feedback (events, clicks, "
+                             "purchases); ratings are not repeated")
+        return False, "off (explicit ratings)"
+    share = inter.repeat_share
+    if v == "on":
+        return True, f"on (set by the user; {share:.0%} of events are repeats)"
+    on = share >= AUTO_REPEAT_SHARE
+    return on, (f"{'on' if on else 'off'} ({share:.0%} of events repeat an earlier user-item pair; "
+                f"auto turns repeats on from {AUTO_REPEAT_SHARE:.0%})")
+
+
+@dataclass
+class EventSplit:
+    train: Interactions          # pairs aggregated from the training events only
+    test_users: np.ndarray       # unique (user, item) pairs with a test event
+    test_items: np.ndarray
+    test_repeat: np.ndarray      # bool: the pair also has training events (a repeat)
+    scheme: str
+    detail: dict[str, Any]
+
+
+def split_events(inter: Interactions, *, split: str = "auto", test_size: float = 0.2,
+                 seed: int = 0) -> EventSplit:
+    """U-22: split events (not pairs), so a user-item pair can have training events and
+    test events: the test then asks whether the model predicts what the user buys again.
+    time = latest share of events; last = each user's latest moment (their last basket);
+    random = a random share of each user's events."""
+    if inter.event_pair is None:
+        raise ValueError("Repeat-aware splitting needs implicit feedback events")
+    if split not in SPLITS:
+        raise ValueError(f"split must be one of {SPLITS}, got {split!r}")
+    pair, t, v = inter.event_pair, inter.event_times, inter.event_values
+    u_ev = inter.users[pair]
+    n = len(pair)
+    has_time = inter.times is not None
+    if split == "auto":
+        split = "time" if has_time else "random"
+    if split in ("time", "last") and not has_time:
+        raise ValueError(f"The '{split}' split needs a time column (--time-col)")
+    if split == "time":
+        cut = float(np.quantile(t, 1 - test_size))
+        test = t >= cut
+        if test.all() or not test.any():
+            order = np.argsort(t, kind="stable")
+            test = np.zeros(n, dtype=bool)
+            test[order[int(n * (1 - test_size)):]] = True
+        detail = {"cut": cut, "test_size": test_size}
+    elif split == "last":
+        t_max = np.full(inter.n_users, -np.inf)
+        np.maximum.at(t_max, u_ev, t)
+        t_min = np.full(inter.n_users, np.inf)
+        np.minimum.at(t_min, u_ev, t)
+        test = (t == t_max[u_ev]) & (t_min[u_ev] < t_max[u_ev])  # users with 2+ moments
+        detail = {"test_size": float(test.mean())}
+    else:
+        rng = np.random.default_rng(seed)
+        r = rng.random(n)
+        counts = np.bincount(u_ev, minlength=inter.n_users)
+        test = (r < test_size) & (counts[u_ev] >= 2)
+        detail = {"test_size": test_size, "seed": seed}
+    tr = ~test
+    # training pairs: the same aggregation as load_interactions, over training events only
+    n_pairs = len(inter.users)
+    amount = np.bincount(pair[tr], weights=v[tr], minlength=n_pairs)
+    keep = amount > 0
+    first = np.full(n_pairs, np.inf)
+    np.minimum.at(first, pair[tr], t[tr])
+    last = np.full(n_pairs, -np.inf)
+    np.maximum.at(last, pair[tr], t[tr])
+    thr = inter.feedback.get("positive_threshold")
+    idx = np.where(keep)[0]
+    remap = np.full(n_pairs, -1, dtype=np.int64)
+    remap[idx] = np.arange(len(idx))
+    ev_keep = tr & keep[pair]
+    train = Interactions(
+        users=inter.users[idx], items=inter.items[idx],
+        weights=(np.log1p(amount[idx]) / np.log(2)).astype(np.float32),
+        relevant=amount[idx] >= float(thr) if thr is not None else np.ones(len(idx), dtype=bool),
+        times=first[idx] if has_time else None, user_ids=inter.user_ids, item_ids=inter.item_ids,
+        columns=inter.columns, feedback=inter.feedback, rows=int(tr.sum()), dropped={},
+        event_pair=remap[pair[ev_keep]], event_times=t[ev_keep], event_values=v[ev_keep],
+        last_times=last[idx] if has_time else None)
+    test_amount = np.bincount(pair[test], weights=v[test], minlength=n_pairs)
+    tp = np.where(test_amount > 0)[0]
+    if thr is not None:
+        tp = tp[test_amount[tp] >= float(thr)]
+    detail["test_pairs_repeating_a_training_pair"] = round(float(keep[tp].mean()) if len(tp) else 0.0, 4)
+    return EventSplit(train, inter.users[tp], inter.items[tp], keep[tp], f"{split} (events, repeats on)", detail)

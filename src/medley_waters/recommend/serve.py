@@ -31,15 +31,16 @@ class RecommenderDeployment:
     def handle(self, body: dict[str, Any]) -> dict[str, Any]:
         k = int(body.get("k", 10))
         cols = body.get("columns")
-        excl = not bool(body.get("include_seen", False))
+        excl = False if body.get("include_seen") else (True if body.get("exclude_seen") else None)
+        dials = {"diversity": float(body.get("diversity", 0.0)), "calibrate": float(body.get("calibrate", 0.0))}
         if "similar_to" in body:
             df = self.rec.similar(body["similar_to"], k=k, with_columns=cols)
         elif "users" in body:
-            df = self.rec.recommend_many(body["users"], k=k, exclude_seen=excl, with_columns=cols)
+            df = self.rec.recommend_many(body["users"], k=k, exclude_seen=excl, with_columns=cols, **dials)
         elif "items" in body:
-            df = self.rec.recommend(items=body["items"], k=k, exclude_seen=excl, with_columns=cols)
+            df = self.rec.recommend(items=body["items"], k=k, exclude_seen=excl, with_columns=cols, **dials)
         elif "user" in body:
-            df = self.rec.recommend(body["user"], k=k, exclude_seen=excl, with_columns=cols)
+            df = self.rec.recommend(body["user"], k=k, exclude_seen=excl, with_columns=cols, **dials)
         else:
             return {"error": "Body must contain 'user', 'users', 'items' or 'similar_to'"}
         out: dict[str, Any] = {"recommendations": _records(df)}

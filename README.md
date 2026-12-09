@@ -199,8 +199,8 @@ Give `mw recommend` a log of who interacted with what: one row per event with a 
 an item id and, optionally, a rating, click flag or count and a time. It finds the
 columns, works out whether the values are ratings (explicit) or clicks/plays (implicit),
 compares popularity, item-kNN, EASE, ALS, BPR and two neural models (a two-tower network
-that reads your item and user columns, and SASRec, a transformer over each user's
-history in time order) on a time split (train on the past, test on the latest 20%), and
+that reads your item and user columns, and SASRec in its eSASRec form, a transformer over
+each user's history in time order) on a time split (train on the past, test on the latest 20%), and
 keeps the best. No extra install is needed. On a CPU each neural model trains for at most
 10 minutes; `--neural off` skips them. `--split last` tests "what comes next" instead
 (sessions, playlists), the task SASRec is built for.
@@ -221,6 +221,24 @@ time split picked item-kNN (NDCG@10 0.253 vs 0.227 for popularity) and a random 
 picked EASE (0.375). [How it works and what it measured](docs/recommend-how-it-works.md);
 rules in SPEC section U. The neural models: [how they work](docs/recommend-neural-how-it-works.md).
 
+Shops and music, where people buy or play the same things again, are detected (20%+ of
+events repeat a user-item pair): then already-had items may be recommended and a
+repeat-purchase model joins (Instacart next basket: NDCG@10 0.410 vs 0.193 for ALS).
+Catalogues above 20,000 items use a sparse EASE. After the first stage, a blend of the
+best three models and a LightGBM ranker over their top 100 are tried and kept only when
+they measure at least 1% better (MovieLens-1M: 0.292 vs 0.253). Two dials trade a little
+accuracy for variety or genre balance:
+
+```bash
+mw recommend train purchases.csv --items products.csv     # --repeats auto|on|off, --stage2 auto|off|blend|ranker
+mw recommend predict MODEL --user 42 --diversity 0.3 --calibrate 0.3
+mw recommend train ratings.csv --algorithm hstu           # opt-in, for a GPU
+mw recommend train ratings.csv --items movies.csv --item-text-model qwen3
+```
+
+[Repeats, sparse EASE, second stage, dials, eSASRec and HSTU: how they work and what
+they measured](docs/recommend-advanced-how-it-works.md).
+
 ## Use it from Claude or another AI agent (MCP)
 
 `mw mcp` is an [MCP](https://modelcontextprotocol.io) server: Claude Desktop, Claude
@@ -236,7 +254,7 @@ your documents, all on your machine. Install the extra once: `pip install -e ".[
 | `train_model` | `mw train` as a background job; returns a job id at once |
 | `job_status`, `list_jobs`, `cancel_job` | follow a job (last log lines, result), or stop it |
 | `predict`, `explain` | predictions file + summary; SHAP ranking and one row's contributions |
-| `recommend_train`, `recommend` | train a recommender (job); top items for a user, a list of items, or items similar to one |
+| `recommend_train`, `recommend` | train a recommender (job); top items for a user, a list of items, or items similar to one, with optional diversity / genre-balance dials |
 | `list_models`, `model_info`, `list_algorithms`, `workspace_info` | what is there |
 
 The server only touches files inside its **workspace roots** (`--root`, repeatable).

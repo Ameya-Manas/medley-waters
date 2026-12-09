@@ -38,14 +38,24 @@ ALGORITHMS: dict[str, dict[str, Any]] = {
                  "description": "item-to-item cosine similarity: 'people who liked X also liked Y'"},
     "ease": {"family": "linear", "gpu": True, "max_items": 20_000,
              "description": "EASE closed-form item-item model; strong for catalogues up to ~20k items"},
+    "sparse_ease": {"family": "linear", "gpu": False, "min_items": 20_000,
+                    "description": "EASE for big catalogues: each item regressed on its top co-occurring "
+                                   "items only (sparse weights); auto mode uses it above 20k items"},
     "als": {"family": "matrix factorization", "gpu": True,
             "description": "implicit ALS matrix factorization (latent user and item factors)"},
     "bpr": {"family": "matrix factorization", "gpu": True,
             "description": "BPR matrix factorization trained to rank liked items above others"},
+    "repeat_knn": {"family": "repeat", "gpu": False, "needs_repeats": True,
+                   "description": "repeat purchases: the user's own items by frequency and recency, plus "
+                                  "what similar users have (TIFU-KNN style); used when repeats are on"},
     "two_tower": {"family": "neural", "gpu": True, "neural": True,
                   "description": "two-tower network on ids + item/user file columns (sampled softmax)"},
     "sasrec": {"family": "neural (sequential)", "gpu": True, "neural": True, "needs_time": True,
-               "description": "SASRec transformer over each user's items in time order (gSASRec loss)"},
+               "description": "SASRec transformer over each user's items in time order (eSASRec: gated "
+                              "SwiGLU blocks; full softmax, or mixed-negative sampled softmax for big catalogues)"},
+    "hstu": {"family": "neural (sequential)", "gpu": True, "neural": True, "needs_time": True, "opt_in": True,
+             "description": "HSTU generative-recommender blocks (pointwise attention); opt-in, meant for GPUs "
+                            "and long histories"},
 }
 
 # Search spaces for --tune (U-9): name -> {param: list of choices}
@@ -53,6 +63,9 @@ SEARCH_SPACES: dict[str, dict[str, list]] = {
     "recent_popularity": {"half_life": [0.02, 0.05, 0.1, 0.2, 0.5]},
     "item_knn": {"neighbors": [20, 50, 100, 200, 400], "shrink": [0, 10, 50, 100], "alpha": [0.5, 1.0]},
     "ease": {"reg": [100, 250, 500, 1000, 2000, 4000, 8000]},
+    "sparse_ease": {"reg": [100, 250, 500, 1000, 2000, 4000], "neighbors": [50, 100, 200, 400]},
+    "repeat_knn": {"alpha": [0.5, 0.7, 0.8, 0.9, 1.0], "neighbors": [50, 100, 300, 600],
+                   "half_life": [0.02, 0.05, 0.1, 0.3, None]},
     "als": {"factors": [32, 64, 128], "reg": [1.0, 3.0, 10.0, 30.0, 100.0], "alpha": [0.5, 1, 2, 5, 10],
             "iterations": [10, 15]},
     "bpr": {"factors": [32, 64, 128], "lr": [0.001, 0.002, 0.003, 0.005], "reg": [1e-4, 1e-3, 1e-2],
@@ -60,7 +73,8 @@ SEARCH_SPACES: dict[str, dict[str, list]] = {
     "two_tower": {"dim": [32, 64, 128], "temperature": [0.02, 0.05, 0.1, 0.2], "lr": [0.001, 0.003, 0.01],
                   "epochs": [2, 3, 5, 8], "id_dropout": [0.0, 0.5, 0.8]},
     "sasrec": {"dim": [32, 64, 128], "blocks": [1, 2, 3], "dropout": [0.1, 0.2, 0.4], "lr": [0.0005, 0.001, 0.002],
-               "loss": ["softmax", "gbce"]},
+               "loss": ["softmax", "mixed", "gbce"], "layers": ["ligr", "classic"]},
+    "hstu": {"dim": [64, 128], "blocks": [2, 4], "dropout": [0.1, 0.2], "lr": [0.0005, 0.001]},
 }
 
 
@@ -109,6 +123,7 @@ class RecModel:
     uses_side = False
     uses_order = False
     handles_cold_items = False
+    times_kind = "first"  # which event time of a pair ``times`` holds: "first" or "last" (U-23)
 
     def fit(self, X: sp.csr_matrix, times: Optional[sp.csr_matrix] = None, device: Optional[str] = None,
             seed: int = 0, side: Any = None) -> "RecModel":
@@ -218,6 +233,117 @@ class EASE(RecModel):
 
     def item_vectors(self):
         return self.B
+
+
+class SparseEASE(RecModel):
+    """U-24: EASE column j is a ridge regression of item j on every other item. Here item j
+    is regressed only on its ``neighbors`` most co-occurring items, so memory and time grow
+    with items x neighbors instead of items squared; the weights matrix is sparse."""
+    name = "sparse_ease"
+    defaults = {"reg": 500.0, "neighbors": 200, "batch_items": 512}
+
+    def _fit(self, X, times, device, seed) -> None:
+        Xb = (X > 0).astype(np.float32).tocsc()
+        n = Xb.shape[1]
+        m = int(min(self.params["neighbors"], max(n - 1, 1)))
+        reg = float(self.params["reg"])
+        XT = Xb.T.tocsr()
+        neigh = np.zeros((n, m), dtype=np.int64)
+        step = _block_rows(n, 2**23)
+        for s in range(0, n, step):  # neighbours: most co-occurring items (as EASE weighs them)
+            e = min(n, s + step)
+            co = (XT[s:e] @ Xb).toarray()
+            co[np.arange(e - s), np.arange(s, e)] = -1.0
+            neigh[s:e] = np.argpartition(-co, m - 1, axis=1)[:, :m]
+        rows, cols, vals = [], [], []
+        s = 0
+        while s < n:  # a batch of items shares one Gram matrix of all their neighbours
+            bs = int(self.params["batch_items"])
+            while True:  # at most 6000 distinct neighbours per batch (a 6000^2 Gram matrix)
+                e = min(n, s + bs)
+                sets = np.concatenate([neigh[s:e], np.arange(s, e)[:, None]], axis=1)
+                U, loc = np.unique(sets, return_inverse=True)
+                if len(U) <= 6000 or bs == 1:
+                    break
+                bs = max(1, bs // 2)
+            loc = loc.reshape(sets.shape)
+            XU = Xb[:, U]
+            G = (XU.T @ XU).toarray()
+            A = G[loc[:, :m, None], loc[:, None, :m]]
+            b = G[loc[:, :m], loc[:, m:]].reshape(e - s, m)  # Gram of each neighbour with the item
+            A[:, np.arange(m), np.arange(m)] += reg
+            # NumPy, not torch: torch's batched LU nests MKL threads and stalls in Ray workers
+            sol = np.linalg.solve(A.astype(np.float64), b.astype(np.float64)[..., None])[..., 0].astype(np.float32)
+            rows.append(neigh[s:e].ravel()); cols.append(np.repeat(np.arange(s, e), m)); vals.append(sol.ravel())
+            s = e
+        B = sp.csr_matrix((np.concatenate(vals), (np.concatenate(rows), np.concatenate(cols))), shape=(n, n))
+        B.eliminate_zeros()
+        self.B = B
+
+    def score(self, H, users=None) -> np.ndarray:
+        return np.asarray(((H > 0).astype(np.float32) @ self.B).todense(), dtype=np.float32)
+
+
+class RepeatKNN(RecModel):
+    """U-23: for shops and music, where people come back to the same items. A user's own
+    vector holds their items weighted by how often (log count) and how recently (half-life,
+    a share of the time span; None = no decay) they had them; the score mixes it (alpha)
+    with the average vector of the most similar users (TIFU-KNN, Hu et al. 2020)."""
+    name = "repeat_knn"
+    times_kind = "last"
+    defaults = {"alpha": 0.8, "neighbors": 300, "half_life": 0.1}
+
+    @staticmethod
+    def _normalize(M: sp.csr_matrix) -> sp.csr_matrix:
+        norms = np.sqrt(np.asarray(M.multiply(M).sum(axis=1)).ravel())
+        return sp.diags(1.0 / np.maximum(norms, 1e-9)).dot(M).tocsr().astype(np.float32)
+
+    def _fit(self, X, times, device, seed) -> None:
+        R = X.tocsr().astype(np.float32, copy=True)
+        R.sort_indices()
+        hl = self.params["half_life"]
+        if hl is not None and times is not None and times.nnz:
+            T = times.tocsr()
+            T.sort_indices()
+            if T.nnz == R.nnz and np.array_equal(T.indices, R.indices):
+                t = T.data
+                span = max(float(t.max() - t.min()), 1e-9)
+                R.data = R.data * np.exp2(-(t.max() - t) / (float(hl) * span)).astype(np.float32)
+        self.R = self._normalize(R)
+
+    def score(self, H, users=None) -> np.ndarray:
+        users = np.full(H.shape[0], -1) if users is None else np.asarray(users)
+        known = (users >= 0) & (users < self.R.shape[0])
+        P = self._normalize(H.tocsr().astype(np.float32))
+        if known.any():  # known users: their own decayed vector from training
+            own = np.zeros(H.shape[0], dtype=bool)
+            own[known] = np.diff(self.R.indptr)[users[known]] > 0
+            if own.any():
+                parts = sp.vstack([self.R[users[own]], P[np.where(~own)[0]]]).tocsr()
+                order = np.concatenate([np.where(own)[0], np.where(~own)[0]])
+                inv = np.empty_like(order)
+                inv[order] = np.arange(len(order))
+                P = parts[inv]
+        a = float(self.params["alpha"])
+        out = np.asarray(P.todense(), dtype=np.float32) * a
+        if a >= 1.0:
+            return out
+        k = int(min(self.params["neighbors"], self.R.shape[0]))
+        RT = self.R.T.tocsr()
+        step = _block_rows(self.R.shape[0], 2**23)
+        for s in range(0, H.shape[0], step):
+            e = min(H.shape[0], s + step)
+            sim = np.asarray((P[s:e] @ RT).todense(), dtype=np.float32)
+            own = users[s:e]
+            mine = own >= 0
+            sim[np.where(mine)[0], own[mine]] = 0.0  # a user is not their own neighbour
+            if k < sim.shape[1]:
+                cut = np.partition(sim, sim.shape[1] - k, axis=1)[:, sim.shape[1] - k][:, None]
+                sim[sim < cut] = 0.0
+            sim = np.clip(sim, 0, None)
+            sim /= np.maximum(sim.sum(1, keepdims=True), 1e-9)
+            out[s:e] += (1 - a) * (sp.csr_matrix(sim) @ self.R).toarray()
+        return out
 
 
 def _cg_solve(x, Y, rows, cols, conf, YtY, reg, steps, nnz_block=2_000_000):
@@ -361,9 +487,10 @@ class BPR(ALS):
         return self.user_factors(H, users) @ self.V.T + self.b[None, :]
 
 
-from .neural import SASRec, TwoTower  # noqa: E402  (neural.py imports RecModel from here)
+from .neural import HSTU, SASRec, TwoTower  # noqa: E402  (neural.py imports RecModel from here)
 
-MODELS = {c.name: c for c in (Popularity, RecentPopularity, ItemKNN, EASE, ALS, BPR, TwoTower, SASRec)}
+MODELS = {c.name: c for c in (Popularity, RecentPopularity, ItemKNN, EASE, SparseEASE, ALS, BPR,
+                               RepeatKNN, TwoTower, SASRec, HSTU)}
 
 
 def make_model(name: str, params: Optional[dict[str, Any]] = None) -> RecModel:

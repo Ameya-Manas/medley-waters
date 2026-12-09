@@ -1,6 +1,6 @@
 # Medley-Waters Specification
 
-Status: v0.15 draft · Scope: Regression, Classification, RAG (section Q), recommendation (section U) and an MCP server (section P). Clustering
+Status: v0.16 draft · Scope: Regression, Classification, RAG (section Q), recommendation (section U) and an MCP server (section P). Clustering
 must follow the same contracts when it arrives.
 
 Each rule is numbered so tests and pull requests can cite it ("implements D-3").
@@ -937,7 +937,8 @@ no extra beyond the core (PyTorch, SciPy); cold start uses sentence embeddings w
   `2^(-age / (half_life x time span))`, time data only); `item_knn` (cosine item-item
   similarity with shrinkage, top 100 neighbours); `ease` (closed form, catalogues up to
   20,000 items); `als` (implicit ALS, conjugate gradient); `bpr` (pairwise ranking MF,
-  uniform negatives); the neural `two_tower` (U-17) and `sasrec` (U-18). Every model scores *histories*, so a known user, a new user and an
+  uniform negatives); `sparse_ease` (U-24); `repeat_knn` (U-23); the neural `two_tower`
+  (U-17), `sasrec` (U-18, U-28) and the opt-in `hstu` (U-29). Every model scores *histories*, so a known user, a new user and an
   anonymous list of items (`--items A,B`) are scored the same way (fold-in).
 - **U-8 Metrics.** At K (default 10): `ndcg`, `recall` (hits over min(K, relevant)),
   `precision`, `hit_rate`, `coverage` (share of recommendable items appearing in any
@@ -956,7 +957,7 @@ no extra beyond the core (PyTorch, SciPy); cold start uses sentence embeddings w
 - **U-11 Scale.** Interactions are read into memory as four columns. Item-kNN, scoring and
   evaluation work in blocks sized to the catalogue, and ALS never builds a factors x
   factors matrix per row, so memory grows with the number of pairs, not users x items.
-  EASE is skipped in auto mode above 20,000 items.
+  EASE is replaced by sparse EASE (U-24) in auto mode above 20,000 items.
 - **U-12 New items.** With an item file, every described item gets a content vector from
   its columns as text (`column: value`; sentence embeddings with the `text` extra, the
   default bge model of N-1, else TF-IDF; `--item-text`). An item with no training events
@@ -974,7 +975,8 @@ no extra beyond the core (PyTorch, SciPy); cold start uses sentence embeddings w
   report.
 - **U-15 Serving.** `mw recommend serve MODEL` deploys a Ray Serve endpoint: `GET` returns
   the info, `POST` takes `{"user": ...}`, `{"users": [...]}`, `{"items": [...]}` or
-  `{"similar_to": ...}` with optional `k`, `include_seen`, `columns`. Bad input returns a
+  `{"similar_to": ...}` with optional `k`, `include_seen`, `exclude_seen`, `columns`,
+  `diversity`, `calibrate`. Bad input returns a
   JSON error (S-4).
 - **U-16 Similar items.** `similar` ranks known items by the cosine of the model's item
   vectors (ALS, BPR, two-tower, SASRec), or by co-occurrence cosine (other models); an
@@ -1005,6 +1007,69 @@ no extra beyond the core (PyTorch, SciPy); cold start uses sentence embeddings w
   `--neural off` leaves them out of auto mode.
 - **U-21 Portability.** Neural models are saved with their networks on the CPU, so a model
   trained on a GPU scores on any machine.
+- **U-22 Repeats.** `--repeats auto|on|off` (default auto): may items the user already had
+  be recommended again, and do they count as hits? Implicit feedback keeps every event;
+  auto turns repeats on when at least 20% of events repeat an earlier user-item pair
+  (shops, groceries, music), never for explicit ratings (`on` with ratings is an error).
+  With repeats on, *events* are split (time: the latest 20% of events; last: each user's
+  latest moment, i.e. their last basket; random: 20% of each user's events), training
+  pairs are aggregated from training events only, every test pair counts (also one the user
+  had before), and seen items are not left out. The report says whether repeats are on
+  and why, and the share of test pairs that are repeats. A model trained with repeats on
+  recommends already-had items by default (`--exclude-seen` / `exclude_seen=True` turns
+  that off); one trained without leaves them out (`--include-seen` lets them in).
+- **U-23 Repeat model.** `repeat_knn` (TIFU-KNN style), only in auto mode when repeats are
+  on: a user's own vector holds their items weighted by log count and recency
+  (`2^(-age / (half_life x time span))`, half_life 0.1, age from each pair's latest
+  event); score = alpha (0.8) x own vector + (1 - alpha) x the similarity-weighted mean
+  vector of the 300 most similar users (cosine of the vectors). A new user or anonymous
+  history uses the history as its own vector.
+- **U-24 Sparse EASE.** `sparse_ease`: EASE column j is the ridge regression of item j on
+  every other item; here only on its `neighbors` (200) most co-occurring items, solved in
+  batches that share one Gram matrix (at most 6,000 distinct items each). Weights are a
+  sparse items x items matrix; with every other item as a neighbour it equals EASE.
+  Auto mode uses it in place of `ease` above 20,000 items.
+- **U-25 Second stage: blend.** `--stage2 auto|off|blend|ranker` (default auto; off when
+  one algorithm is given). Each first-stage model returns its best 100 items per
+  evaluation user, with the mean and standard deviation of its scores over all
+  recommendable items. The best setting of the 3 best algorithms (popularity excluded) are
+  pooled; each model's score is put on one scale (z = (score - mean) / sd; an item not in
+  its top 100 gets its lowest z minus 0.5, rank 101). The blend is a weighted sum of z with
+  weights on a 0.1 grid (summing to 1), searched on one half of the users and scored on
+  the other, and back (cross-fitted). Kept in auto mode only when its estimate beats the
+  best single model by 1% (relative); its models are then refitted on all interactions.
+- **U-26 Second stage: ranker.** With LightGBM installed (`boosting` extra), a LambdaMART
+  ranker (300 trees, learning rate 0.05) re-orders the pooled candidates from: each
+  model's z and rank, the item's popularity (log share of events, all time and in the
+  latest 10% of time), the user's history length, and the item and user file columns
+  (numbers as they are, text columns with at most 200 values as categories). Cross-fitted
+  as in U-25 and kept only when it beats the best single model by 1% and is the better of
+  blend and ranker. In use, each user's pooled candidates are ordered by the ranker, ahead
+  of the other items in blend order. The report's `stage2` gives every estimate and the
+  choice; the leaderboard has `blend` / `ranker` rows (cross-fitted estimates).
+- **U-27 Diversity and calibration.** Two dials (0..1, default 0) in `predict`, `serve`,
+  the MCP `recommend` tool and the Python API re-rank each user's best 100 items greedily:
+  `diversity` = MMR, `(1 - d) relevance - d x max similarity to the items already picked`
+  (similarity: item content vectors, else the model's item vectors, else co-occurrence);
+  `calibrate` = Steck's calibration, `(1 - c) relevance - c x KL(history genres || list
+  genres)` with genres from an item file column named genre(s), category, tags...
+  (`--genre-col`; values split on | , ;). Relevance = score scaled to 0..1 among the
+  candidates. `calibrate` without genres is an error. The report's `rerank_tradeoff`
+  gives, for dial values 0, 0.1, 0.3, 0.5, 0.7, the selection metric, intra-list diversity
+  and miscalibration on up to 1,000 evaluation users.
+- **U-28 eSASRec.** `sasrec` blocks are `ligr` by default (eSASRec, Tikhonov et al. 2025):
+  pre-norm attention and a SwiGLU feed-forward, each added back through a learned sigmoid
+  gate; `layers: classic` keeps the U-18 encoder. Loss `auto` = full softmax up to 50,000
+  items, else `mixed`: sampled softmax over 256 negatives shared by the batch, half
+  uniform, half other positions' targets (in-batch), accidental hits masked. `gbce` and
+  `sampled` remain (U-19).
+- **U-29 HSTU (opt-in).** `hstu` (Zhai et al. 2024): SASRec training with HSTU blocks
+  (one projection to U, V, Q, K through SiLU; attention weights silu(QK' / sqrt(d) +
+  relative-position bias) / length, no softmax; output norm(AV) x U). Never in auto mode;
+  `--algorithm hstu` or `--candidates`. Meant for GPUs and long histories.
+- **U-30 Item-text embedder.** `--item-text-model NAME` embeds item texts (U-12, U-17)
+  with any sentence-transformers model; `qwen3` = Qwen/Qwen3-Embedding-0.6B (`qwen3-4b`,
+  `qwen3-8b` larger). Default: the bge model of N-1.
 
 ## 8. Serving (S)
 
@@ -1071,13 +1136,13 @@ no extra beyond the core (PyTorch, SciPy); cold start uses sentence embeddings w
   [--allow-remote] [--keep-jobs]` serves the tools of section P. It prints one line to
   stderr saying where it listens and which roots it may use.
 
-## 10. Out of scope for v0.15
+## 10. Out of scope for v0.16
 
 A graphical UI (planned after the CLI), neural tabular models on the distributed tier, TabPFN
 (its current weights are non-commercial and need a sign-in token),
 text features and language models on the distributed tier (N-9), Optuna search and ASHA,
 experiment tracking, multi-output regression, multi-label on the distributed tier, and the
-RAG items listed in Q-17, and for recommendation: generative and long-sequence models
-(HSTU, semantic-id retrieval such as TIGER), LLM reranking, a learned ranker, rating
-prediction (RMSE), and interactions larger than memory.
+RAG items listed in Q-17, and for recommendation: semantic-id retrieval (TIGER), LLM
+reranking, graph models (LightGCN), bandits, rating prediction (RMSE), and interactions
+larger than memory.
 Each will be added as a numbered rule before it is built.

@@ -165,12 +165,14 @@ def test_u7_every_model_scores_histories(name, monkeypatch):
     inter = load_interactions(df.drop(columns="event_time"))
     X = inter.matrix()
     times = sp.csr_matrix((np.arange(X.nnz, dtype=float), X.indices, X.indptr), shape=X.shape)
-    fast = {"sasrec": {"epochs": 40, "dim": 32, "max_len": 20, "lr": 0.005, "dropout": 0.1},
+    seq = {"epochs": 40, "dim": 32, "max_len": 20, "lr": 0.005, "dropout": 0.1}
+    fast = {"sasrec": seq, "hstu": {**seq, "epochs": 100},
             "two_tower": {"epochs": 15}}.get(name, {})
     m = make_model(name, fast).fit(X, times if ALGORITHMS[name].get("needs_time") else None)
     S = m.score(X[:8], np.arange(8))
     assert S.shape == (8, inter.n_items) and np.isfinite(S).all()
-    if name not in ("popularity", "recent_popularity"):
+    # sequential models learn order, not genres, from this log (U-18 / U-28 tests cover them)
+    if name not in ("popularity", "recent_popularity") and not ALGORITHMS[name].get("needs_time"):
         # fold-in: a history from one genre ranks that genre first
         code = {v: i for i, v in enumerate(inter.item_ids)}
         hist = [code[f"p{i:03d}"] for i in (0, 4, 8, 12, 16)]
@@ -215,11 +217,14 @@ def trained(files, tmp_path_factory):
 def test_u9_auto_compares_all_and_beats_popularity(trained):
     rec, _ = trained
     r = rec.report
-    names = [row["algorithm"] for row in r["leaderboard"]]
-    # tests run with MW_NEURAL=off (conftest): the neural models are checked below
-    assert set(names) == {n for n, a in ALGORITHMS.items() if not a.get("neural")}
+    firsts = [row for row in r["leaderboard"] if "note" not in row]   # not the U-25 estimates
+    names = [row["algorithm"] for row in firsts]
+    # tests run with MW_NEURAL=off (conftest): the neural models are checked below; 84 items:
+    # no sparse EASE (U-24); ratings: no repeats (U-22)
+    assert set(names) == {n for n, a in ALGORITHMS.items() if not a.get("neural") and not a.get("opt_in")
+                          and not a.get("needs_repeats") and not a.get("min_items")}
     assert r["validation"]["scheme"] == "time" and r["validation"]["eval_users"] > 50
-    assert r["metrics"]["ndcg@10"] >= max(row["ndcg@10"] for row in r["leaderboard"]) - 1e-12
+    assert r["metrics"]["ndcg@10"] >= max(row["ndcg@10"] for row in firsts) - 1e-12
     assert r["metrics"]["ndcg@10"] > r["baseline"]["ndcg@10"]
 
 
@@ -457,7 +462,7 @@ def test_u18_sasrec_needs_time_and_auto_loss():
     inter = load_interactions(sequence_log())
     X = inter.matrix()
     m.fit(X, sp.csr_matrix((inter.times, (inter.users, inter.items)), shape=X.shape))
-    assert m.loss_used == "gbce"                          # 30 items > 10: no full softmax
+    assert m.loss_used == "mixed"                         # 30 items > 10: no full softmax (U-28)
 
 
 def test_u18_sasrec_pipeline_and_anonymous_order():
