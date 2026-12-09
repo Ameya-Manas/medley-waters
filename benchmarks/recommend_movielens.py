@@ -6,6 +6,7 @@ Runs the real `mw recommend` code (train_recommender, Ray tasks) and a few side 
     python benchmarks/recommend_movielens.py auto   --work WORK            # time split, item + user files
     python benchmarks/recommend_movielens.py auto   --work WORK --split random
     python benchmarks/recommend_movielens.py auto   --work WORK --tune 8
+    python benchmarks/recommend_movielens.py auto   --work WORK --split last   # next-item (SASRec's task)
     python benchmarks/recommend_movielens.py liked  --work WORK            # train on liked vs all ratings
     python benchmarks/recommend_movielens.py cold   --work WORK            # new-item cold start
 
@@ -48,7 +49,8 @@ def auto(args) -> None:
     w = Path(args.work)
     t0 = time.time()
     rec = train_recommender(w / "ratings.csv", items=w / "movies.csv", users=w / "users.csv",
-                            split=args.split, tune=args.tune, item_text=args.item_text, verbose=True)
+                            split=args.split, tune=args.tune, item_text=args.item_text, verbose=True,
+                            neural=args.neural)
     r = rec.report
     print(f"\nsplit={args.split} tune={args.tune} total {time.time() - t0:.0f}s")
     print(json.dumps({k: r[k] for k in ("validation", "cold_users", "item_content")}, indent=1, default=str))
@@ -56,7 +58,8 @@ def auto(args) -> None:
     for row in r["leaderboard"]:
         name = row["algorithm"] + (" " + json.dumps(row["params"]) if row["params"] else "")
         print(f"{name[:55]:<55} {row.get('ndcg@10', 0):.4f}   {row.get('recall@10', 0):.4f}    "
-              f"{row.get('coverage@10', 0):.3f}  {row.get('cold_item_recall@10', 0):.4f}    {row.get('fit_seconds')}")
+              f"{row.get('coverage@10', 0):.3f}  {row.get('cold_item_recall@10', 0):.4f}    {row.get('fit_seconds')}"
+              + (f"  epochs={row['epochs_run']}" if row.get("epochs_run") else "") + (f"  {row['error']}" if row.get("error") else ""))
 
 
 def _setup(w: Path, split: str, liked_only: bool):
@@ -141,6 +144,13 @@ def cold(args) -> None:
             S = m.score(X[users], users)
             ci.apply(S)
             print(f"{method:<10} {name:<10}               recall@10 among hidden {recall_among_hidden(S):.4f}", flush=True)
+        # U-17: the two-tower model reads the item text itself (no borrowing)
+        from medley_waters.recommend.neural import build_side
+
+        side = build_side(content, None, inter.user_ids, inter.n_users, inter.n_items)
+        m = make_model("two_tower").fit(X, side=side)
+        S = m.score(X[users], users)
+        print(f"{method:<10} two_tower (own item tower)  recall@10 among hidden {recall_among_hidden(S):.4f}", flush=True)
 
 
 def main() -> None:
@@ -150,7 +160,8 @@ def main() -> None:
     a.set_defaults(func=prepare)
     a = sub.add_parser("auto"); a.add_argument("--work", required=True); a.add_argument("--split", default="auto")
     a.add_argument("--tune", type=int, default=0); a.add_argument("--item-text", default="auto")
-    a.add_argument("--cpus", type=int, default=4); a.set_defaults(func=auto)
+    a.add_argument("--cpus", type=int, default=4); a.add_argument("--neural", default="auto")
+    a.set_defaults(func=auto)
     a = sub.add_parser("liked"); a.add_argument("--work", required=True); a.set_defaults(func=liked)
     a = sub.add_parser("cold"); a.add_argument("--work", required=True); a.set_defaults(func=cold)
     args = p.parse_args()

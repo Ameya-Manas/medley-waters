@@ -45,6 +45,7 @@ def cmd_train(args) -> int:
         positive_threshold=args.positive_threshold, algorithm=args.algorithm,
         candidates=_list(args.candidates) or None, params=params, k=args.k, metric=args.metric,
         split=args.split, test_size=args.test_size, tune=args.tune, item_text=args.item_text,
+        neural=args.neural,
         cold_weight=args.cold_weight, device=args.device, seed=args.seed,
         verbose=not (args.json or args.quiet), data_name=args.interactions)
     out = args.out or f"mw-models/{_slug(stem)}-recommender-{time.strftime('%Y%m%d-%H%M%S')}"
@@ -61,9 +62,10 @@ def cmd_train(args) -> int:
     print(f"Feedback: {fb} ({d.get('reason')}{extra})")
     v = r["validation"]
     if v.get("eval_users"):
-        how = "time split: trained on the past, tested on the latest" if v["scheme"] == "time" \
-            else "random split of each user's interactions"
-        print(f"Validation: {how} {v['test_size']:.0%}; {v['eval_users']:,} users evaluated")
+        how = {"time": f"time split: trained on the past, tested on the latest {v['test_size']:.0%}",
+               "last": "each user's latest liked item held out (next-item)",
+               "random": f"random {v['test_size']:.0%} of each user's interactions"}[v["scheme"]]
+        print(f"Validation: {how}; {v['eval_users']:,} users evaluated")
         cols = ["algorithm", r["metric"], f"recall@{r['k']}", f"coverage@{r['k']}", "fit_seconds"]
         cols = list(dict.fromkeys(cols))
         print("\n  " + "  ".join(f"{c:<18}" for c in cols))
@@ -249,14 +251,20 @@ def add_recommend_parser(sub) -> None:
                    help="value from which an interaction counts as liked (default for ratings: "
                         "70%% up the scale, e.g. 4 on 1-5)")
     t.add_argument("-a", "--algorithm", default="auto",
-                   help="auto (compare all) or one of: popularity, recent_popularity, item_knn, ease, als, bpr")
+                   help="auto (compare all) or one of: popularity, recent_popularity, item_knn, ease, als, "
+                        "bpr, two_tower, sasrec")
     t.add_argument("--candidates", help="comma-separated algorithms for auto mode")
     t.add_argument("--params", help='JSON hyperparameters for --algorithm, e.g. \'{"factors": 128}\'')
     t.add_argument("-k", type=int, default=10, help="list length to evaluate (default 10)")
     t.add_argument("--metric", default="ndcg@10",
                    help="selection metric: ndcg, recall, precision, hit_rate, coverage @K (default ndcg@10)")
-    t.add_argument("--split", choices=("auto", "time", "random"), default="auto",
-                   help="auto: by time when there is a time column, else random per user")
+    t.add_argument("--split", choices=("auto", "time", "random", "last"), default="auto",
+                   help="auto: by time when there is a time column (latest share of events), else "
+                        "random per user; last: each user's latest liked item ('what next')")
+    t.add_argument("--neural", choices=("auto", "on", "off"),
+                   help="include the neural models two_tower and sasrec in auto mode "
+                        "(default: env MW_NEURAL, else auto = yes). On a CPU each trains for at most "
+                        "10 minutes")
     t.add_argument("--test-size", type=float, default=0.2, help="share held out for testing (default 0.2)")
     t.add_argument("--tune", type=int, default=0, metavar="N",
                    help="also try N random hyperparameter settings per algorithm")

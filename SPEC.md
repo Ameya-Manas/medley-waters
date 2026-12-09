@@ -1,6 +1,6 @@
 # Medley-Waters Specification
 
-Status: v0.14 draft · Scope: Regression, Classification, RAG (section Q), recommendation (section U) and an MCP server (section P). Clustering
+Status: v0.15 draft · Scope: Regression, Classification, RAG (section Q), recommendation (section U) and an MCP server (section P). Clustering
 must follow the same contracts when it arrives.
 
 Each rule is numbered so tests and pull requests can cite it ("implements D-3").
@@ -929,12 +929,15 @@ no extra beyond the core (PyTorch, SciPy); cold start uses sentence embeddings w
   pairs) are held out. Evaluation users have a training history and at least one liked
   test pair (at most 10,000, sampled with the seed); their training items are never
   recommended. Test items that had no training events stay in the denominator. Users that
-  only appear in the test period are scored separately (U-13).
+  only appear in the test period are scored separately (U-13). `--split last` instead
+  holds out each user's latest liked pair (users with 2+ liked pairs): the "what next"
+  task of sessions and playlists, where sequential models (U-18) are meant to shine. It
+  needs a time column.
 - **U-7 Algorithms.** `popularity`; `recent_popularity` (events weighted by
   `2^(-age / (half_life x time span))`, time data only); `item_knn` (cosine item-item
   similarity with shrinkage, top 100 neighbours); `ease` (closed form, catalogues up to
   20,000 items); `als` (implicit ALS, conjugate gradient); `bpr` (pairwise ranking MF,
-  uniform negatives). Every model scores *histories*, so a known user, a new user and an
+  uniform negatives); the neural `two_tower` (U-17) and `sasrec` (U-18). Every model scores *histories*, so a known user, a new user and an
   anonymous list of items (`--items A,B`) are scored the same way (fold-in).
 - **U-8 Metrics.** At K (default 10): `ndcg`, `recall` (hits over min(K, relevant)),
   `precision`, `hit_rate`, `coverage` (share of recommendable items appearing in any
@@ -943,7 +946,8 @@ no extra beyond the core (PyTorch, SciPy); cold start uses sentence embeddings w
 - **U-9 Auto mode.** `--algorithm auto` trains every applicable algorithm (U-7) with
   defaults, each as a Ray task on the training part, evaluates them on the same users,
   and picks the best by the metric (ties go to the simpler model, in the order of U-7).
-  `--tune N` adds N random settings per algorithm from its search space. A failing
+  `--tune N` adds N random settings per algorithm from its search space. The neural
+  models join auto mode unless `--neural off` (or env `MW_NEURAL=off`); see U-20. A failing
   candidate is reported in the leaderboard and does not stop the others. The winner is
   refitted on all interactions in a Ray task.
 - **U-10 Hardware.** EASE, ALS and BPR run on PyTorch and use a GPU when the task has one
@@ -973,8 +977,34 @@ no extra beyond the core (PyTorch, SciPy); cold start uses sentence embeddings w
   `{"similar_to": ...}` with optional `k`, `include_seen`, `columns`. Bad input returns a
   JSON error (S-4).
 - **U-16 Similar items.** `similar` ranks known items by the cosine of the model's item
-  vectors (ALS, BPR), or by co-occurrence cosine (other models); an item without events
-  but with a description, by content.
+  vectors (ALS, BPR, two-tower, SASRec), or by co-occurrence cosine (other models); an
+  item without events but with a description, by content.
+- **U-17 Two-tower.** An item tower (item id + the item file's content vector of U-12,
+  TF-IDF reduced to 64 columns by SVD) and a user tower (user id + the user file's
+  features + the mean of the user's history items, id and file features dropped together
+  at random, 50%) each give a normalised 64-number vector; score = cosine / temperature
+  (0.05). Training: in-batch sampled softmax over liked pairs with the log-popularity
+  correction (logQ), the target left out of its own history mean, and duplicate items in
+  a batch not counted as negatives; 3 epochs. Items without events are scored by their
+  features alone (no borrowing, U-12), and new users or anonymous histories through the
+  history mean.
+- **U-18 SASRec.** A causal transformer (2 blocks, 2 heads, 64 dimensions, dropout 0.2)
+  over each user's liked items in time order (last 200), with positions counted back from
+  the latest item, predicts the next item at every position. The output layer shares the
+  item embeddings. Scoring uses the state after the history's last item; a known user's
+  order comes from training, an anonymous history (`--items A,B,C`) is taken in the order
+  given. It needs a time column. Item ids only: no feature columns.
+- **U-19 SASRec loss (gSASRec).** `loss`: `softmax` over the whole catalogue (default up
+  to 50,000 items), `gbce` with 256 uniform negatives and the gSASRec calibration
+  `beta = alpha (t (1 - 1/alpha) + 1/alpha)`, `alpha = negatives / (items - 1)`, `t = 0.75`
+  (default above 50,000 items), or `sampled` (softmax over the positive and the
+  negatives). Never BCE with a single negative.
+- **U-20 Neural budget.** A neural candidate reserves half the CPUs (or one GPU) as a Ray
+  task. Training stops after the epoch that passes `max_minutes` (default 10 on a CPU, 60
+  on a GPU; 0 = no limit); the leaderboard reports the epochs run. `MW_NEURAL=off` or
+  `--neural off` leaves them out of auto mode.
+- **U-21 Portability.** Neural models are saved with their networks on the CPU, so a model
+  trained on a GPU scores on any machine.
 
 ## 8. Serving (S)
 
@@ -1041,13 +1071,13 @@ no extra beyond the core (PyTorch, SciPy); cold start uses sentence embeddings w
   [--allow-remote] [--keep-jobs]` serves the tools of section P. It prints one line to
   stderr saying where it listens and which roots it may use.
 
-## 10. Out of scope for v0.14
+## 10. Out of scope for v0.15
 
 A graphical UI (planned after the CLI), neural tabular models on the distributed tier, TabPFN
 (its current weights are non-commercial and need a sign-in token),
 text features and language models on the distributed tier (N-9), Optuna search and ASHA,
 experiment tracking, multi-output regression, multi-label on the distributed tier, and the
-RAG items listed in Q-17, and for recommendation: neural two-tower and sequential
-(SASRec) models, a learned ranker, rating prediction (RMSE), and interactions larger than
-memory.
+RAG items listed in Q-17, and for recommendation: generative and long-sequence models
+(HSTU, semantic-id retrieval such as TIGER), LLM reranking, a learned ranker, rating
+prediction (RMSE), and interactions larger than memory.
 Each will be added as a numbered rule before it is built.

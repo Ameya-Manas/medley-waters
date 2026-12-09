@@ -198,8 +198,12 @@ are in the [RAG roadmap](#rag-roadmap-optional-next-steps).
 Give `mw recommend` a log of who interacted with what: one row per event with a user id,
 an item id and, optionally, a rating, click flag or count and a time. It finds the
 columns, works out whether the values are ratings (explicit) or clicks/plays (implicit),
-compares popularity, item-kNN, EASE, ALS and BPR on a time split (train on the past,
-test on the latest 20%), and keeps the best. No extra install is needed.
+compares popularity, item-kNN, EASE, ALS, BPR and two neural models (a two-tower network
+that reads your item and user columns, and SASRec, a transformer over each user's
+history in time order) on a time split (train on the past, test on the latest 20%), and
+keeps the best. No extra install is needed. On a CPU each neural model trains for at most
+10 minutes; `--neural off` skips them. `--split last` tests "what comes next" instead
+(sessions, playlists), the task SASRec is built for.
 
 ```bash
 mw recommend train ratings.csv --items movies.csv --users users.csv
@@ -215,7 +219,7 @@ description and puts titles next to ids; `--users` helps new users when it measu
 better than plain popularity. Ids come back spelled as in your file. On MovieLens-1M the
 time split picked item-kNN (NDCG@10 0.253 vs 0.227 for popularity) and a random split
 picked EASE (0.375). [How it works and what it measured](docs/recommend-how-it-works.md);
-rules in SPEC section U. Neural two-tower and sequential models come next.
+rules in SPEC section U. The neural models: [how they work](docs/recommend-neural-how-it-works.md).
 
 ## Use it from Claude or another AI agent (MCP)
 
