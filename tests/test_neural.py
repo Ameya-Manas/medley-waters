@@ -111,6 +111,47 @@ def test_m2_tabicl_fit_predict_roundtrip(task, tmp_path):
         assert m.metrics["accuracy"] > 0.6
 
 
+@pytest.mark.network
+@pytest.mark.parametrize("task", ["regression", "binary"])
+def test_m6_tabicl_context_cache_built_at_first_prediction_never_saved(task, tmp_path):
+    _tabicl_weights_or_skip("regression" if task == "regression" else "multiclass")
+    from medley_waters.neural.tabicl_model import PREDICT_CHUNK
+
+    if task == "regression":
+        X, y = make_regression(150, 4, noise=5, random_state=0)
+    else:
+        X, y = make_classification(150, 4, n_informative=3, n_redundant=0, random_state=0)
+    df = _frame(X)
+    paradigm = "regression" if task == "regression" else "classification"
+    est = REGISTRY.get(paradigm, "tabicl").build(device="cpu").fit(df, y)
+    inner = est.model_
+    assert inner.cache_mode() == "kv"
+    assert getattr(inner._model, "model_kv_cache_", None) is None  # not built by fit
+    big = pd.concat([df] * (PREDICT_CHUNK // len(df) + 2), ignore_index=True)
+    first = est.predict(big)  # chunked once the cache exists
+    assert inner._model.model_kv_cache_ is not None
+    assert len(first) == len(big)
+    est.save(tmp_path / "m")
+    size = sum(p.stat().st_size for p in (tmp_path / "m").rglob("*") if p.is_file())
+    assert size < 5 * 2**20  # the cache is not saved
+    again = type(est).load(tmp_path / "m")
+    np.testing.assert_allclose(np.asarray(again.predict(df), dtype=float),
+                               np.asarray(first[: len(df)], dtype=float), rtol=1e-4, atol=1e-4)
+    off = REGISTRY.get(paradigm, "tabicl").build({"kv_cache": False}, device="cpu").fit(df, y)
+    off.predict(df.head(3))
+    assert getattr(off.model_._model, "model_kv_cache_", None) is None
+
+
+def test_m6_cache_mode_by_size():
+    from medley_waters.neural.tabicl_model import TabICLModel
+
+    m = TabICLModel(device="cpu")
+    for rows, mode in ((3_000, "kv"), (10_000, "repr"), (50_000, None)):
+        m._rows = rows
+        assert m.cache_mode() == mode
+    assert TabICLModel(kv_cache=False).cache_mode() is None
+
+
 # ---- M-4 auto mode -----------------------------------------------------------------------
 def test_m4_candidates_respect_mode_and_row_limits(monkeypatch):
     avail = {"tabicl", "tabm"}

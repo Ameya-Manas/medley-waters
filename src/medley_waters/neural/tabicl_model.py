@@ -17,6 +17,13 @@ import numpy as np
 
 from .common import device_on_load, torch_device, torch_threads
 
+# SPEC M-6: the cache TabICL keeps of its training context, by rows x ensemble views.
+# Measured on a CPU (3,000 Spaceship rows, 4 views): "kv" took about 800 MB and cut a
+# 10-row prediction from 30 s to 0.15 s; "repr" took 230 MB and 3.7 s.
+KV_CACHE_MAX = 20_000  # rows x views for the full key-value cache (~5,000 rows at 4 views)
+REPR_CACHE_MAX = 80_000  # rows x views for the smaller representation cache
+PREDICT_CHUNK = 500  # rows scored per forward pass when the context is cached
+
 
 class TabICLModel:
     """scikit-learn style wrapper: picks the classifier or regressor from ``task``, and
@@ -24,8 +31,9 @@ class TabICLModel:
 
     def __init__(self, n_estimators: Optional[int] = None, device: str = "cpu",
                  random_state: int = 0, task: Optional[str] = None,
-                 checkpoint_version: Optional[str] = None, **kwargs: Any):
+                 checkpoint_version: Optional[str] = None, kv_cache: Any = "auto", **kwargs: Any):
         self.n_estimators = n_estimators
+        self.kv_cache = kv_cache  # SPEC M-6: "auto", "kv", "repr" or False
         self.device = device
         self.random_state = random_state
         self.task = task
@@ -48,11 +56,15 @@ class TabICLModel:
         dev = torch_device(self.device)
         cls = TabICLRegressor if self.task == "regression" else TabICLClassifier
         opts = dict(self.kwargs)
+        if dev.type == "cpu":  # SPEC M-6: one ensemble view at a time bounds CPU memory
+            opts.setdefault("batch_size", 1)
         if self.checkpoint_version:
             opts["checkpoint_version"] = self.checkpoint_version
-        self._model = cls(n_estimators=self._views(), device=str(dev),
+        # The cache is built at the first prediction instead (M-6), so it is never saved
+        self._model = cls(n_estimators=self._views(), device=str(dev), kv_cache=False,
                           random_state=self.random_state, verbose=False, **opts)
         y = np.asarray(y)
+        self._rows = len(y)
         self._model.fit(np.asarray(X, dtype="float32"),
                         y.astype("float64").ravel() if self.task == "regression" else y.ravel())
         if self.task != "regression":
@@ -77,19 +89,54 @@ class TabICLModel:
             self._model.model_.to(self._model.device_)
             self._model._build_inference_config()
 
+    def cache_mode(self) -> Optional[str]:
+        """SPEC M-6: which context cache to keep ("kv", "repr") or None."""
+        mode = getattr(self, "kv_cache", "auto")
+        if mode in (False, None, "off", "none"):
+            return None
+        if mode in ("kv", "repr"):
+            return mode
+        if mode is True:
+            return "kv"
+        size = getattr(self, "_rows", 0) * self._views()
+        return "kv" if size <= KV_CACHE_MAX else "repr" if size <= REPR_CACHE_MAX else None
+
+    def _ensure_cache(self) -> None:
+        """Build the context cache at the first prediction. Building it costs about one
+        prediction's worth of work, so a single prediction costs the same and every later
+        one (serving, batches) skips the training rows."""
+        model = self._model
+        if getattr(model, "model_kv_cache_", None) is not None or not hasattr(model, "_build_kv_cache"):
+            return
+        mode = self.cache_mode()
+        if mode is None:
+            return
+        model.cache_mode_ = mode
+        model._build_kv_cache()
+
     def predict(self, X):
         import torch
 
         self._ensure_loaded()
         torch.set_num_threads(torch_threads())
-        return self._model.predict(np.asarray(X, dtype="float32"))
+        self._ensure_cache()
+        return self._chunked(self._model.predict, X)
 
     def predict_proba(self, X):
         import torch
 
         self._ensure_loaded()
         torch.set_num_threads(torch_threads())
-        return self._model.predict_proba(np.asarray(X, dtype="float32"))
+        self._ensure_cache()
+        return self._chunked(self._model.predict_proba, X)
+
+    def _chunked(self, fn, X):
+        """With a context cache, predict in chunks of PREDICT_CHUNK rows: each chunk then
+        costs little, and memory stays bounded however many rows are scored (M-6)."""
+        X = np.asarray(X, dtype="float32")
+        if getattr(self._model, "model_kv_cache_", None) is None or len(X) <= PREDICT_CHUNK:
+            return fn(X)
+        return np.concatenate([fn(X[i:i + PREDICT_CHUNK]) for i in range(0, len(X), PREDICT_CHUNK)])
 
     # ---- pickling: the context (training rows) travels, the weights do not ----------
     def __getstate__(self):
@@ -98,10 +145,13 @@ class TabICLModel:
             import pickle
 
             model = self._model
-            saved_device = model.device
+            saved_device, cache = model.device, getattr(model, "model_kv_cache_", None)
             model.device = "cpu"  # reload on the CPU; _ensure_loaded moves it if it can
-            state["_blob"] = pickle.dumps(model)
-            model.device = saved_device
+            model.model_kv_cache_ = None  # rebuilt at the first prediction after loading (M-6)
+            try:
+                state["_blob"] = pickle.dumps(model)
+            finally:
+                model.device, model.model_kv_cache_ = saved_device, cache
         state["_model"] = None
         return state
 

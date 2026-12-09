@@ -50,7 +50,27 @@ def loss_candidates(profile: Optional[dict]) -> list[str]:
 # because engineered features help the two kinds differently.
 TREE_REFERENCES = ("lightgbm", "xgboost", "hist_gradient_boosting", "random_forest")
 LINEAR_REFERENCE = {Paradigm.CLASSIFICATION: "logistic_regression", Paradigm.REGRESSION: "ridge"}
-CHECKED_GROUPS = ("ordinal", "years", "sums")
+CHECKED_GROUPS = ("ordinal", "years", "sums", "arithmetic", "target_encoding", "group_stats")
+TARGET_AWARE_GROUPS = ("arithmetic", "target_encoding", "group_stats")  # SPEC F-11..F-13
+
+
+def target_aware_groups(X, y, paradigm: Paradigm, builder, column_types=None) -> list[str]:
+    """The target-aware groups (F-11..F-13) that can produce features on this data."""
+    from ..core.targets import TargetEncoder
+    from ..data import infer_schema
+
+    schema = infer_schema(builder.transform(X), column_types)
+    kinds = list(schema.values())
+    nums, cats = kinds.count("numeric"), kinds.count("categorical")
+    task = TargetEncoder().fit(y, paradigm.value).task_
+    found = []
+    if nums >= 2:
+        found.append("arithmetic")
+    if cats and task != "multilabel":
+        found.append("target_encoding")
+    if nums and cats:
+        found.append("group_stats")
+    return found
 
 
 def _relative_gain(new: float, old: float, metric: str) -> float:
@@ -80,7 +100,9 @@ def feature_check(paradigm: Paradigm, X, y, *, metric: str, available: set[str],
     ids = train_kwargs.get("id_columns")
     ids = list(ids) if ids is not None else detect_id_columns(X)
     probe = FeatureBuilder.from_options(ids, {**base, **{g: True for g in CHECKED_GROUPS}}).fit(X)
-    groups = [g for g in probe.groups_found() if g in CHECKED_GROUPS and g not in explicit]
+    found = probe.groups_found() + target_aware_groups(X, y, paradigm, probe,
+                                                       train_kwargs.get("column_types"))
+    groups = [g for g in found if g in CHECKED_GROUPS and g not in explicit]
     tree = next((n for n in TREE_REFERENCES if n in available), None)
     refs = [n for n in (tree, LINEAR_REFERENCE[paradigm]) if n and n in available]
     if not groups or not refs:
@@ -103,14 +125,28 @@ def feature_check(paradigm: Paradigm, X, y, *, metric: str, available: set[str],
     for g in groups:
         variant = {**base, g: not base[g]}
         scores = score(variant)
-        gain = float(np.mean([_relative_gain(scores[n], base_scores[n], metric) for n in refs]))
-        keep = gain > 0
-        if keep:
-            chosen[g] = variant[g]
-        report["groups"][g] = {"default": bool(base[g]), "tried": bool(variant[g]),
-                               "scores": scores, "relative_gain": round(gain, 5),
-                               "on": bool(chosen[g])}
-    report["chosen"] = {g: bool(chosen[g]) for g in DEFAULT_GROUPS}
+        gains = {n: _relative_gain(scores[n], base_scores[n], metric) for n in refs}
+        gain = float(np.mean(list(gains.values())))
+        entry = {"default": bool(base[g]), "tried": bool(variant[g]), "scores": scores,
+                 "relative_gain": round(gain, 5)}
+        if g in TARGET_AWARE_GROUPS:
+            # SPEC F-14: decided per kind of model. Trees and scaled models (linear, kernel,
+            # neural) gain from different features, so each keeps a group only if its own
+            # reference model scored better with it.
+            tree_gain = gains.get(tree, 0.0) if tree else 0.0
+            lin = LINEAR_REFERENCE[paradigm]
+            lin_gain = gains.get(lin, 0.0) if lin in gains else 0.0
+            on = {"trees": tree_gain > 0, "scaled": lin_gain > 0}
+            chosen[g] = True if all(on.values()) else "trees" if on["trees"] else \
+                "scaled" if on["scaled"] else False
+            entry.update(gains={n: round(v, 5) for n, v in gains.items()}, on=chosen[g])
+        else:
+            if gain > 0:
+                chosen[g] = variant[g]
+            entry["on"] = bool(chosen[g])
+        report["groups"][g] = entry
+    report["chosen"] = {g: chosen[g] if g in TARGET_AWARE_GROUPS else bool(chosen[g])
+                        for g in DEFAULT_GROUPS}
     return chosen, report
 
 
