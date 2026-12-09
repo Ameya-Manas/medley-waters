@@ -43,11 +43,15 @@ def top_k(S: np.ndarray, k: int) -> tuple[np.ndarray, np.ndarray]:
 
 
 def score_histories(model, H: sp.csr_matrix, users: Optional[np.ndarray], *, allowed: np.ndarray,
-                    cold=None, exclude: Optional[sp.csr_matrix] = None) -> np.ndarray:
-    """Model scores for each history row, with cold items filled in, items that cannot
-    be recommended set to -inf, and already-seen items (``exclude`` rows) removed."""
-    S = np.array(model.score(H, users), dtype=np.float32, copy=True)
-    if cold is not None:
+                    cold=None, exclude: Optional[sp.csr_matrix] = None,
+                    sequences: Optional[list] = None) -> np.ndarray:
+    """Model scores for each history row, with cold items filled in (unless the model
+    scores them itself, U-17), items that cannot be recommended set to -inf, and
+    already-seen items (``exclude`` rows) removed. ``sequences``: the order of each history
+    for sequential models (None = the model's own record of known users)."""
+    kw = {"sequences": sequences} if sequences is not None and getattr(model, "uses_order", False) else {}
+    S = np.array(model.score(H, users, **kw), dtype=np.float32, copy=True)
+    if cold is not None and not getattr(model, "handles_cold_items", False):
         cold.apply(S)
     S[:, ~allowed] = -np.inf
     if exclude is not None and exclude.nnz:

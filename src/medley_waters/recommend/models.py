@@ -42,6 +42,10 @@ ALGORITHMS: dict[str, dict[str, Any]] = {
             "description": "implicit ALS matrix factorization (latent user and item factors)"},
     "bpr": {"family": "matrix factorization", "gpu": True,
             "description": "BPR matrix factorization trained to rank liked items above others"},
+    "two_tower": {"family": "neural", "gpu": True, "neural": True,
+                  "description": "two-tower network on ids + item/user file columns (sampled softmax)"},
+    "sasrec": {"family": "neural (sequential)", "gpu": True, "neural": True, "needs_time": True,
+               "description": "SASRec transformer over each user's items in time order (gSASRec loss)"},
 }
 
 # Search spaces for --tune (U-9): name -> {param: list of choices}
@@ -53,6 +57,10 @@ SEARCH_SPACES: dict[str, dict[str, list]] = {
             "iterations": [10, 15]},
     "bpr": {"factors": [32, 64, 128], "lr": [0.001, 0.002, 0.003, 0.005], "reg": [1e-4, 1e-3, 1e-2],
             "epochs": [10, 20, 40]},
+    "two_tower": {"dim": [32, 64, 128], "temperature": [0.02, 0.05, 0.1, 0.2], "lr": [0.001, 0.003, 0.01],
+                  "epochs": [2, 3, 5, 8], "id_dropout": [0.0, 0.5, 0.8]},
+    "sasrec": {"dim": [32, 64, 128], "blocks": [1, 2, 3], "dropout": [0.1, 0.2, 0.4], "lr": [0.0005, 0.001, 0.002],
+               "loss": ["softmax", "gbce"]},
 }
 
 
@@ -95,10 +103,19 @@ class RecModel:
         self.fit_seconds = 0.0
 
     # fit on a user x item weight matrix; times (seconds per nnz, aligned with X.data) optional
+    # Models that read item/user feature columns (two_tower) set uses_side; models that
+    # need the order of a history (sasrec) set uses_order; models whose own scores cover
+    # items without events (two_tower with an item file) set handles_cold_items.
+    uses_side = False
+    uses_order = False
+    handles_cold_items = False
+
     def fit(self, X: sp.csr_matrix, times: Optional[sp.csr_matrix] = None, device: Optional[str] = None,
-            seed: int = 0) -> "RecModel":
+            seed: int = 0, side: Any = None) -> "RecModel":
         t0 = time.perf_counter()
+        self._side = side if self.uses_side else None
         self._fit(X.astype(np.float32), times, device, seed)
+        self._side = None  # the model keeps what it needs; the rest is not saved
         self.fit_seconds = time.perf_counter() - t0
         return self
 
@@ -344,7 +361,9 @@ class BPR(ALS):
         return self.user_factors(H, users) @ self.V.T + self.b[None, :]
 
 
-MODELS = {c.name: c for c in (Popularity, RecentPopularity, ItemKNN, EASE, ALS, BPR)}
+from .neural import SASRec, TwoTower  # noqa: E402  (neural.py imports RecModel from here)
+
+MODELS = {c.name: c for c in (Popularity, RecentPopularity, ItemKNN, EASE, ALS, BPR, TwoTower, SASRec)}
 
 
 def make_model(name: str, params: Optional[dict[str, Any]] = None) -> RecModel:

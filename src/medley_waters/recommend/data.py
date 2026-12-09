@@ -38,7 +38,7 @@ TIME_NAMES = ("timestamp", "time", "datetime", "date", "ts", "eventtime", "creat
               "unixreviewtime", "tdat", "eventdate", "ratedat", "time_stamp".replace("_", ""))
 
 FEEDBACK = ("auto", "explicit", "implicit")
-SPLITS = ("auto", "time", "random")
+SPLITS = ("auto", "time", "random", "last")
 
 
 def _norm(name: Any) -> str:
@@ -342,6 +342,19 @@ def split_interactions(inter: Interactions, *, split: str = "auto", test_size: f
     n = len(inter.users)
     if split == "auto":
         split = "time" if inter.times is not None else "random"
+    if split == "last":
+        # U-6: "what next": each user's latest liked pair (2+ liked pairs) is the test
+        if inter.times is None:
+            raise ValueError("The 'last' split needs a time column (--time-col)")
+        idx = np.where(inter.relevant)[0]
+        idx = idx[np.lexsort((inter.times[idx], inter.users[idx]))]
+        u = inter.users[idx]
+        is_last = np.r_[u[1:] != u[:-1], True]
+        count = np.bincount(u, minlength=inter.n_users)
+        pick = idx[is_last & (count[u] >= 2)]
+        test = np.zeros(n, dtype=bool)
+        test[pick] = True
+        return Split(~test, test, "last", {"test_size": float(test.mean())})
     if split == "time":
         if inter.times is None:
             raise ValueError("A time split needs a time column (--time-col)")

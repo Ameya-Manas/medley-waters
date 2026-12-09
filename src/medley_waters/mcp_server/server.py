@@ -612,14 +612,17 @@ def build_server(workspace: Workspace, *, max_jobs: int = 1, python: Optional[st
         user_col: Optional[str] = None, item_col: Optional[str] = None, rating_col: Optional[str] = None,
         time_col: Optional[str] = None, feedback: Literal["auto", "explicit", "implicit"] = "auto",
         algorithm: str = "auto", metric: str = "ndcg@10", k: int = 10, tune: int = 0,
-        split: Literal["auto", "time", "random"] = "auto", out: Optional[str] = None,
+        split: Literal["auto", "time", "random", "last"] = "auto",
+        neural: Optional[Literal["auto", "on", "off"]] = None, out: Optional[str] = None,
         extra_args: Optional[list[str]] = None, wait_seconds: float = 30, ctx: Optional[Context] = None,
     ) -> dict[str, Any]:
         """Train a recommender from an interactions table (one row per user-item event:
         user id, item id, optionally a rating/click/count and a time). Columns and whether
         the values are explicit ratings or implicit events are detected. algorithm 'auto'
-        compares popularity, item-kNN, EASE, ALS and BPR on a time split (latest 20% of
-        events held out) by ndcg@10 and refits the best. items: optional item file (titles,
+        compares popularity, item-kNN, EASE, ALS, BPR and the neural two-tower and SASRec
+        models on a time split (latest 20% of events held out) by ndcg@10 and refits the
+        best. split='last' tests each user's next item instead (sessions, playlists).
+        neural='off' skips the neural models (each trains up to 10 minutes on a CPU). items: optional item file (titles,
         descriptions) so new items can be recommended and output is readable. users:
         optional user file for new users. Runs as a job; the result has the model folder,
         metrics and leaderboard. Then call recommend(model=...)."""
@@ -640,6 +643,8 @@ def build_server(workspace: Workspace, *, max_jobs: int = 1, python: Optional[st
                 argv += [flag, str(val)]
         if tune:
             argv += ["--tune", str(int(tune))]
+        if neural:
+            argv += ["--neural", neural]
         argv += _safe_extra(extra_args, ws)
 
         def finish(job: Job) -> dict:

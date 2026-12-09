@@ -61,34 +61,49 @@ def _times_matrix(inter: Interactions, mask: np.ndarray) -> Optional[sp.csr_matr
 
 
 def _fit_eval_task(name: str, params: dict, X, times, ctx: Optional[EvalContext], device: Optional[str],
-                   seed: int, threads: int) -> dict[str, Any]:
+                   seed: int, threads: int, side=None) -> dict[str, Any]:
     import torch
 
     torch.set_num_threads(max(1, threads))
     out: dict[str, Any] = {"algorithm": name, "params": params}
     try:
-        model = make_model(name, params).fit(X, times, device=device, seed=seed)
+        model = make_model(name, params).fit(X, times, device=device, seed=seed, side=side)
         t0 = time.perf_counter()
         out["metrics"] = evaluate(model, ctx) if ctx is not None else {}
         out["eval_seconds"] = round(time.perf_counter() - t0, 3)
         out.update(fit_seconds=round(model.fit_seconds, 3), device_used=model.device_used)
+        for extra in ("epochs_run", "loss_used"):
+            if getattr(model, extra, None) is not None:
+                out[extra] = getattr(model, extra)
     except Exception as exc:  # one failing candidate must not sink the comparison
         out["error"] = f"{type(exc).__name__}: {exc}"
     return out
 
 
-def _fit_task(name: str, params: dict, X, times, device: Optional[str], seed: int, threads: int) -> RecModel:
+def _fit_task(name: str, params: dict, X, times, device: Optional[str], seed: int, threads: int,
+              side=None) -> RecModel:
     import torch
 
     torch.set_num_threads(max(1, threads))
-    return make_model(name, params).fit(X, times, device=device, seed=seed)
+    return make_model(name, params).fit(X, times, device=device, seed=seed, side=side)
 
 
-def _resources(name: str) -> dict[str, Any]:
+def _resources(name: str, cpus: int = 1, threads: int = 1) -> dict[str, Any]:
+    """Ray resources of one candidate. Neural models on a CPU need several threads, so
+    they reserve half the CPUs (U-20); the others take one CPU each."""
     from ..devices import cluster_gpus
 
     gpu = ALGORITHMS[name]["gpu"] and cluster_gpus() >= 1
-    return {"num_cpus": 1, "num_gpus": 1 if gpu else 0}
+    n_cpu = max(1, cpus // 2, threads) if ALGORITHMS[name].get("neural") and not gpu else 1
+    return {"num_cpus": n_cpu, "num_gpus": 1 if gpu else 0}
+
+
+def neural_mode(value: Optional[str] = None) -> str:
+    """auto | on | off: whether auto mode includes the neural models (U-20)."""
+    v = (value or os.environ.get("MW_NEURAL") or "auto").lower()
+    if v not in ("auto", "on", "off"):
+        raise ValueError(f"neural must be auto, on or off, got {v!r}")
+    return v
 
 
 def _ensure_ray() -> None:
@@ -107,6 +122,7 @@ def train_recommender(
     algorithm: str = "auto", candidates: Optional[Iterable[str]] = None,
     params: Optional[dict[str, Any]] = None, k: int = 10, metric: str = "ndcg@10",
     split: str = "auto", test_size: float = 0.2, tune: int = 0, item_text: str = "auto",
+    neural: Optional[str] = None,
     cold_weight: float = 1.0, max_eval_users: int = MAX_EVAL_USERS, device: Optional[str] = None,
     seed: int = 0, verbose: bool = False, data_name: Optional[str] = None,
 ) -> "Recommender":
@@ -170,9 +186,11 @@ def train_recommender(
     elif candidates:
         names = list(candidates)
     else:
+        use_neural = neural_mode(neural) != "off"
         names = [n for n, a in ALGORITHMS.items()
                  if not (a.get("needs_time") and inter.times is None)
-                 and not (a.get("max_items") and n_items > a["max_items"])]
+                 and not (a.get("max_items") and n_items > a["max_items"])
+                 and (use_neural or not a.get("neural"))]
     for n in names:
         if n not in MODELS:
             raise ValueError(f"Unknown recommendation algorithm {n!r}; options: {sorted(MODELS)}")
@@ -219,10 +237,19 @@ def train_recommender(
     _ensure_ray()
     cpus = int(ray.cluster_resources().get("CPU", os.cpu_count() or 1))
     threads = max(1, cpus // max(1, min(len(configs), cpus)))
-    X_ref, T_ref, ctx_ref = ray.put(X_tr), ray.put(T_tr), ray.put(ctx)
+    side = None
+    if any(MODELS[n].uses_side for n, _ in configs):
+        from .neural import build_side
+
+        side = build_side(content, ufeats, inter.user_ids, inter.n_users, inter.n_items, seed=seed)
+    X_ref, T_ref, ctx_ref, side_ref = ray.put(X_tr), ray.put(T_tr), ray.put(ctx), ray.put(side)
+
+    def task_threads(n: str) -> int:
+        return _resources(n, cpus, threads)["num_cpus"] if ALGORITHMS[n].get("neural") else threads
+
     task = ray.remote(_fit_eval_task)
-    futures = [task.options(**_resources(n)).remote(n, p, X_ref, T_ref, ctx_ref, device, seed, threads)
-               for n, p in configs]
+    futures = [task.options(**_resources(n, cpus, threads)).remote(
+        n, p, X_ref, T_ref, ctx_ref, device, seed, task_threads(n), side_ref) for n, p in configs]
     results = ray.get(futures)
     ok = [r for r in results if "error" not in r]
     if not ok:
@@ -259,12 +286,16 @@ def train_recommender(
                   f"{best['metrics'].get(metric, float('nan')):.4f}; refitting on all interactions")
     X_all = inter.matrix(inter.relevant)
     T_all = _times_matrix(inter, inter.relevant)
-    fit = ray.remote(_fit_task).options(**_resources(best["algorithm"]))
+    res = _resources(best["algorithm"])
+    if not res["num_gpus"]:
+        res["num_cpus"] = max(1, cpus)  # nothing else runs now: all threads to the refit
+    fit = ray.remote(_fit_task).options(**res)
     model: RecModel = ray.get(fit.remote(best["algorithm"], best["params"], X_all, T_all, device, seed,
-                                         max(1, cpus)))
+                                         max(1, cpus), side_ref))
     leaderboard = sorted(
         [{"algorithm": r["algorithm"], "params": r["params"], **r.get("metrics", {}),
           "fit_seconds": r.get("fit_seconds"), "device_used": r.get("device_used"),
+          **{x: r[x] for x in ("epochs_run", "loss_used") if x in r},
           **({"error": r["error"]} if "error" in r else {})} for r in results],
         key=lambda r: -(r.get(metric) if r.get(metric) is not None else -1.0))
     rec = Recommender(model=model, inter=inter, content=content, user_features=ufeats,
@@ -357,7 +388,8 @@ class Recommender:
         if items is not None:
             codes = self._item_codes(items)
             H = sp.csr_matrix((np.ones(len(codes), np.float32), (np.zeros(len(codes), int), codes)), shape=(1, n))
-            S = score_histories(self.model, H, None, allowed=self.allowed, cold=self.cold)
+            S = score_histories(self.model, H, None, allowed=self.allowed, cold=self.cold,
+                                sequences=[codes])  # in the order given (sequential models)
             return S[0], "history", H
         code = self.user_code.get(str(user))
         if code is not None and self.X[code].nnz:

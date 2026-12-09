@@ -231,5 +231,5 @@ What this says:
 - `mw recommend similar MODEL ITEM` for an item with no events but a description.
 - `--item-text tfidf` vs the default embeddings for your catalogue.
 
-Coming in a later version (SPEC section 10): neural two-tower and sequential (SASRec)
-models, and a learned ranker on top.
+The neural two-tower and SASRec models have their own page:
+[recommend-neural-how-it-works.md](recommend-neural-how-it-works.md).

@@ -160,12 +160,14 @@ def test_u6_random_split_per_user():
 
 # ---- U-7 algorithms ----------------------------------------------------------------------------
 @pytest.mark.parametrize("name", sorted(MODELS))
-def test_u7_every_model_scores_histories(name):
+def test_u7_every_model_scores_histories(name, monkeypatch):
     df = make_log(ratings=False)
     inter = load_interactions(df.drop(columns="event_time"))
     X = inter.matrix()
     times = sp.csr_matrix((np.arange(X.nnz, dtype=float), X.indices, X.indptr), shape=X.shape)
-    m = make_model(name).fit(X, times if ALGORITHMS[name].get("needs_time") else None)
+    fast = {"sasrec": {"epochs": 40, "dim": 32, "max_len": 20, "lr": 0.005, "dropout": 0.1},
+            "two_tower": {"epochs": 15}}.get(name, {})
+    m = make_model(name, fast).fit(X, times if ALGORITHMS[name].get("needs_time") else None)
     S = m.score(X[:8], np.arange(8))
     assert S.shape == (8, inter.n_items) and np.isfinite(S).all()
     if name not in ("popularity", "recent_popularity"):
@@ -214,7 +216,8 @@ def test_u9_auto_compares_all_and_beats_popularity(trained):
     rec, _ = trained
     r = rec.report
     names = [row["algorithm"] for row in r["leaderboard"]]
-    assert set(names) == set(ALGORITHMS)
+    # tests run with MW_NEURAL=off (conftest): the neural models are checked below
+    assert set(names) == {n for n, a in ALGORITHMS.items() if not a.get("neural")}
     assert r["validation"]["scheme"] == "time" and r["validation"]["eval_users"] > 50
     assert r["metrics"]["ndcg@10"] >= max(row["ndcg@10"] for row in r["leaderboard"]) - 1e-12
     assert r["metrics"]["ndcg@10"] > r["baseline"]["ndcg@10"]
@@ -361,3 +364,128 @@ def test_p1_mcp_recommend_tools(files, trained, tmp_path):
         assert res.is_error and "recommender" in res.content[0].text
     finally:
         server.jobs.shutdown()
+
+
+# ---- U-6 next-item split -------------------------------------------------------------------------
+def test_u6_last_split_holds_out_each_users_latest_liked_item(files):
+    inter = load_interactions(files / "ratings.csv")
+    s = split_interactions(inter, split="last")
+    assert s.scheme == "last"
+    test_users = inter.users[s.test]
+    assert len(test_users) == len(np.unique(test_users))      # one per user
+    for u in test_users[:20]:
+        liked = s.train & inter.relevant & (inter.users == u)
+        assert inter.times[s.test & (inter.users == u)][0] >= inter.times[liked].max()
+
+
+# ---- U-17 two-tower ---------------------------------------------------------------------------------
+def _side_for(files):
+    from medley_waters.recommend.cold import UserFeatures, build_item_content
+    from medley_waters.recommend.neural import build_side
+
+    items = pd.read_csv(files / "items.csv", dtype=str)
+    inter = load_interactions(files / "ratings.csv", extra_items=items["product_code"])
+    code = {str(v): i for i, v in enumerate(inter.item_ids)}
+    content = build_item_content(items, "product_code", code, inter.n_items, "tfidf")
+    uf = UserFeatures(pd.read_csv(files / "users.csv", dtype=str), "customerId")
+    return inter, code, build_side(content, uf, inter.user_ids, inter.n_users, inter.n_items, dim=8)
+
+
+def test_u17_two_tower_uses_features_and_scores_new_items(files):
+    inter, code, side = _side_for(files)
+    assert side.items.shape == (inter.n_items, 8) and side.users is not None
+    X = inter.matrix(inter.relevant)
+    m = make_model("two_tower", {"epochs": 20}).fit(X, side=side)
+    assert m.handles_cold_items
+    u = inter.user_ids.tolist().index("c000")       # c000 likes "space" (genre 0)
+    s = m.score(X[[u]], np.array([u]))[0]
+    # new items (no events): p080 is space, p082 romance; the item tower reads their text
+    assert s[code["p080"]] > s[code["p082"]]
+    s_new = m.score(X[[u]])[0]                      # same history as an unknown user (fold-in)
+    top = np.argsort(-np.where(X[u].toarray()[0] > 0, -np.inf, s_new))[:5]
+    assert sum(int(inter.item_ids[t][1:]) % 4 == 0 for t in top) >= 3
+
+
+def test_u17_two_tower_in_the_pipeline(files):
+    rec = train_recommender(files / "ratings.csv", items=files / "items.csv", users=files / "users.csv",
+                            algorithm="two_tower", params={"epochs": 15}, item_text="tfidf")
+    assert rec.report["algorithm"] == "two_tower"
+    out = rec.recommend("c001", k=5, with_columns=["genre"])
+    assert (out["genre"] == "western").sum() >= 4
+    assert rec.similar("p081", k=3)["product_code"].tolist()
+
+
+# ---- U-18, U-19 SASRec --------------------------------------------------------------------------------
+def sequence_log(n_users=120, n_items=30, length=12, seed=0):
+    """Every user walks the catalogue in steps of +1 from a random start: the next item
+    is always (last + 1) mod n_items, which only a model of order can learn."""
+    rng = np.random.default_rng(seed)
+    rows = []
+    for u in range(n_users):
+        start = int(rng.integers(n_items))
+        for t in range(length):
+            rows.append({"user": f"u{u}", "item": f"i{(start + t) % n_items:02d}", "ts": t})
+    return pd.DataFrame(rows)
+
+
+@pytest.mark.parametrize("loss", ["softmax", "sampled", "gbce"])
+def test_u18_sasrec_learns_order(loss):
+    inter = load_interactions(sequence_log())
+    X = inter.matrix()
+    T = sp.csr_matrix((inter.times, (inter.users, inter.items)), shape=X.shape)
+    # gBCE learns more slowly than a softmax on this toy (one pass is one batch)
+    m = make_model("sasrec", {"epochs": 200 if loss == "gbce" else 60, "dim": 32, "max_len": 12,
+                              "loss": loss, "negatives": 20,
+                              "dropout": 0.1, "lr": 0.005}).fit(X, T)
+    assert m.loss_used == loss
+    code = {v: i for i, v in enumerate(inter.item_ids)}
+    hist = [code[f"i{k:02d}"] for k in (3, 4, 5, 6)]
+    H = sp.csr_matrix((np.ones(4, np.float32), (np.zeros(4, int), hist)), shape=(1, inter.n_items))
+    s = m.score(H, sequences=[hist])[0]
+    s[hist] = -np.inf
+    top = [inter.item_ids[i] for i in np.argsort(-s)[:3]]
+    assert top[0] == "i07"
+    # order matters: the same items in reverse order predict something else
+    s_rev = m.score(H, sequences=[hist[::-1]])[0]
+    assert inter.item_ids[int(np.argmax(s_rev))] != "i07"
+
+
+def test_u18_sasrec_needs_time_and_auto_loss():
+    with pytest.raises(ValueError, match="time"):
+        train_recommender(sequence_log().drop(columns="ts"), algorithm="sasrec")
+    m = make_model("sasrec", {"epochs": 1, "dim": 16, "max_len": 5, "full_softmax_max_items": 10})
+    inter = load_interactions(sequence_log())
+    X = inter.matrix()
+    m.fit(X, sp.csr_matrix((inter.times, (inter.users, inter.items)), shape=X.shape))
+    assert m.loss_used == "gbce"                          # 30 items > 10: no full softmax
+
+
+def test_u18_sasrec_pipeline_and_anonymous_order():
+    rec = train_recommender(sequence_log(), algorithm="sasrec", split="last",
+                            params={"epochs": 60, "dim": 32, "max_len": 12, "dropout": 0.1, "lr": 0.005})
+    assert rec.report["validation"]["scheme"] == "last"
+    assert rec.report["metrics"]["hit_rate@10"] > 0.8
+    out = rec.recommend(items=["i10", "i11", "i12"], k=1)
+    assert out["item"].iloc[0] == "i13"
+
+
+# ---- U-20 neural in auto mode, budget -------------------------------------------------------------------
+def test_u20_neural_switch_and_budget(files, monkeypatch):
+    from medley_waters.recommend.recommender import neural_mode
+
+    monkeypatch.setenv("MW_NEURAL", "off")
+    assert neural_mode() == "off" and neural_mode("on") == "on"
+    with pytest.raises(ValueError):
+        neural_mode("maybe")
+    from medley_waters.recommend.neural import SASRec
+
+    monkeypatch.setitem(SASRec.defaults, "epochs", 2)
+    rec = train_recommender(files / "ratings.csv", neural="on", item_text="off",
+                            candidates=None, max_eval_users=40)
+    names = {r["algorithm"] for r in rec.report["leaderboard"]}
+    assert {"two_tower", "sasrec"} <= names
+    inter = load_interactions(sequence_log())
+    X = inter.matrix()
+    m = make_model("sasrec", {"epochs": 50, "dim": 8, "max_len": 5, "max_minutes": 1e-6})
+    m.fit(X, sp.csr_matrix((inter.times, (inter.users, inter.items)), shape=X.shape))
+    assert m.epochs_run == 1                             # stops after the epoch that passes the budget
