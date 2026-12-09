@@ -92,6 +92,11 @@ class RetrievalConfig:
     # both when the index has page vectors, else text.
     source: str = "auto"
     page_top_k: int = 3          # pages given to the LLM (as images when it can see them)
+    # Question splitting at the rerank stage (Q-37): the LLM splits a question with several
+    # conditions into 2-3 sub-questions; first-stage search still uses the whole question,
+    # and the reranker scores each candidate against every sub-question (mean score).
+    decompose: bool = False
+    decompose_max_parts: int = 3
 
 
 @dataclass
@@ -119,6 +124,17 @@ class AgentConfig:
     # against its sources and repair unsupported sentences. Off by default (more LLM calls).
     corrective: bool = False
     max_corrections: int = 1      # re-searches when no passage is relevant, and answer repairs
+    # How the agent calls search (Q-36): "tools" = the provider's native tool calling,
+    # "json" = a JSON object in the reply, "auto" = tools when the model supports them.
+    protocol: str = "auto"
+    exact_search: bool = True     # the agent may also look up exact text (find_text, Q-38)
+    # Sufficient-context check (Q-40): after answering, the LLM judges whether the sources
+    # are enough; if not, auto mode searches more (agent) and then abstains.
+    abstain: bool = False
+    # "Do you need RAG?" (Q-39): "auto" answers from the whole collection (mode full) when
+    # it fits in long_context_tokens; None = the provider's default limit.
+    long_context: str = "off"     # off | auto
+    long_context_tokens: Optional[int] = None
 
 
 @dataclass
@@ -266,7 +282,9 @@ class RagConfig:
             (self.retrieval.fusion, ("rrf", "weighted"), "retrieval.fusion"),
             (self.llm.provider, ("auto", "ollama", "hf", "anthropic", "openai", "extractive"),
              "llm.provider"),
-            (self.agent.mode, ("auto", "fast", "agent"), "agent.mode"),
+            (self.agent.mode, ("auto", "fast", "agent", "full"), "agent.mode"),
+            (self.agent.protocol, ("auto", "tools", "json"), "agent.protocol"),
+            (self.agent.long_context, ("off", "auto"), "agent.long_context"),
             (self.store.vector_store, ("auto", "faiss", "numpy"), "store.vector_store"),
             (self.indexing.parallel, ("auto", "on", "off"), "indexing.parallel"),
             (self.embedding.device, ("auto", "gpu", "cpu"), "embedding.device"),

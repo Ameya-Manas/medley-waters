@@ -279,18 +279,22 @@ def build_server(workspace: Workspace, *, max_jobs: int = 1, python: Optional[st
     @server.tool(annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False,
                                              idempotentHint=False, openWorldHint=True))
     def rag_ask(question: str, index: Optional[str] = None,
-                mode: Literal["auto", "fast", "agent"] = "auto", corrective: bool = False,
+                mode: Literal["auto", "fast", "agent", "full"] = "auto", corrective: bool = False,
                 verify: bool = False, verifier: Optional[Literal["llm", "nli"]] = None,
                 reranker: Optional[str] = None, llm: Optional[str] = None, local_only: bool = False,
                 top_k: Optional[int] = None, session: str = "mcp", use_cache: bool = True,
                 source: Optional[Literal["auto", "text", "pages", "both"]] = None,
-                colbert: Optional[bool] = None, vision_model: Optional[str] = None
+                colbert: Optional[bool] = None, vision_model: Optional[str] = None,
+                decompose: bool = False, abstain: bool = False
                 ) -> dict[str, Any]:
         """Have medley-waters' own LLM answer a question from the user's documents, with
         numbered citations [1], [2] that point at the returned sources. Slower than
         rag_search; use it to try the RAG pipeline's options:
         mode 'fast' (one search), 'agent' (searches several times), 'auto' (fast, escalating
-        to agent when retrieval looks weak); corrective=True grades passages and re-searches;
+        to agent when retrieval looks weak), 'full' (no search: the whole collection goes to the
+        LLM; for small collections); decompose=True splits a many-part question for reranking;
+        abstain=True says what is missing instead of guessing when the sources are not enough;
+        corrective=True grades passages and re-searches;
         verify=True checks every sentence against its cited source (verifier 'llm' or 'nli');
         reranker: model name, 'llm', 'colbert' or 'none'; llm: 'ollama[:model]', 'anthropic',
         'openai[:model]', 'hf:<model>' or 'extractive'; local_only=True never calls an API LLM.
@@ -318,6 +322,10 @@ def build_server(workspace: Workspace, *, max_jobs: int = 1, python: Optional[st
             o["retrieval.colbert"] = bool(colbert)
         if vision_model:
             o["llm.vision_model"] = vision_model
+        if decompose:
+            o["retrieval.decompose"] = True
+        if abstain:
+            o["agent.abstain"] = True
         try:
             folder = index_dir(index)
             rag, lock = pool.get(folder, o)
@@ -326,7 +334,8 @@ def build_server(workspace: Workspace, *, max_jobs: int = 1, python: Optional[st
         except (PathNotAllowed, FileNotFoundError, ValueError, RuntimeError, ImportError) as exc:
             raise _fail(exc) from exc
         keep = ("answer", "mode_used", "escalated", "escalation_reason", "llm", "seconds", "cached",
-                "trace_id", "verification", "correction", "pages_read_as", "vision_llm", "note")
+                "trace_id", "verification", "correction", "pages_read_as", "vision_llm", "note",
+                "abstained", "protocol")
         result = {k: out[k] for k in keep if k in out}
         result["sources"] = [{k: v for k, v in s.items() if k != "scores"} for s in out.get("sources", [])]
         if out.get("claims"):

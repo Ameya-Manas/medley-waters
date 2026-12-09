@@ -14,6 +14,9 @@ see and measure the other four.
 - [5. Sentence-level citations](#5-sentence-level-citations-q-23)
 - [6. LLM reranking](#6-llm-reranking-q-24)
 - [7. Late interaction: ColBERT and ColPali](#7-late-interaction-colbert-and-colpali-q-25-q-34)
+- The agentic upgrades (Qwen3.5 local LLM, native tool calls, exact-text search, question
+  splitting, "do you need RAG?", sufficient context) have their own page:
+  [agentic-rag-how-it-works.md](agentic-rag-how-it-works.md)
 - [Measured on a small corpus](#measured-on-a-small-corpus)
 - [A learning path](#a-learning-path)
 
