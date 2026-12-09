@@ -20,7 +20,7 @@ client                                   mw mcp
   | -- initialize / discover --------------> |   protocol version, server name,
   | <------------- capabilities, instructions|   "instructions" text for the model
   | -- tools/list -------------------------> |
-  | <------ 14 tools: name, description,     |
+  | <------ 16 tools: name, description,     |
   |         JSON schema of the arguments     |
   |                                          |
   |   (the model reads the descriptions and decides to call one)

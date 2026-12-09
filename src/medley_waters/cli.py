@@ -683,6 +683,10 @@ def build_parser() -> argparse.ArgumentParser:
 
     add_rag_parser(sub)
 
+    from .recommend_cli import add_recommend_parser
+
+    add_recommend_parser(sub)
+
     m = sub.add_parser("mcp", help="MCP server so AI agents (Claude, Cursor, VS Code) can use mw",
                        description="Serve medley-waters tools over the Model Context Protocol. "
                                    "An MCP client starts this command; it talks over stdin/stdout "

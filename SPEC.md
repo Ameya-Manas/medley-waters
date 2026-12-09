@@ -1,6 +1,6 @@
 # Medley-Waters Specification
 
-Status: v0.13 draft · Scope: Regression, Classification, RAG (section Q) and an MCP server (section P). Clustering
+Status: v0.14 draft · Scope: Regression, Classification, RAG (section Q), recommendation (section U) and an MCP server (section P). Clustering
 must follow the same contracts when it arrives.
 
 Each rule is numbered so tests and pull requests can cite it ("implements D-3").
@@ -835,7 +835,9 @@ API: it adds no modelling of its own. Code: `medley_waters.mcp_server`; the `mcp
   `rag_index_info` and `rag_index` (with `colbert`, `visual` and their model options,
   Q-27, Q-30; `rag_search` and `rag_ask` take `source` and `colbert`, `rag_ask` also
   `vision_model`, and page results carry the path of their image); the tabular tools `list_algorithms`, `train_model`,
-  `predict`, `explain`, `list_models`, `model_info`; and the job tools `job_status`,
+  `predict`, `explain`, `list_models`, `model_info`; the recommendation tools
+  `recommend_train` (a job) and `recommend` (in process, user / users / items /
+  similar_to; `model_info` accepts a recommender too); and the job tools `job_status`,
   `list_jobs`, `cancel_job`. Each has a description written for a model, a JSON schema
   from its type hints, and annotations (read-only, destructive). Results are JSON.
 - **P-2 Transports.** stdio by default (the client starts `mw mcp` and talks over
@@ -883,6 +885,96 @@ API: it adds no modelling of its own. Code: `medley_waters.mcp_server`; the `mcp
 - **P-9 Local by default.** Nothing leaves the machine except what the user's own
   settings send: an API LLM for `rag_ask` (`local_only=true` prevents it) and remote
   datasets with `--allow-remote`.
+
+## 7k. Recommendation (U)
+
+A recommender learns from an interactions log (who interacted with what, how much, when)
+and ranks items for a user. Like RAG it is not a row-wise estimator, so it lives in
+`medley_waters.recommend` and `mw recommend`, outside the algorithm registry (R). It needs
+no extra beyond the core (PyTorch, SciPy); cold start uses sentence embeddings when the
+`text` extra is installed and TF-IDF otherwise.
+
+- **U-1 Input.** An interactions table (any format of L-2 that fits in memory) with a user
+  column and an item column, and optionally a value column (rating, click flag, count,
+  amount or event label) and a time column (dates or numbers). Columns are found by name
+  (`user_id`, `customerId`, `movieId`, `asin`, `rating`, `clicks`, `timestamp`... compared
+  without case or punctuation), then by position (first two columns = user, item); a
+  datetime-typed column is the time column whatever its name. `--user-col`, `--item-col`,
+  `--rating-col`, `--time-col` override; `none` turns the value or time column off. Rows
+  with a missing id, value or time are dropped and counted in the report.
+- **U-2 Explicit or implicit.** Without `--feedback`, values are **explicit ratings** when
+  the column is named like a rating, or holds at most 21 distinct values on a small scale
+  (-10..10, steps of 0.5); otherwise **implicit**: no value column (each row is an event),
+  0/1 or true/false (clicked or not), labels (each row is an event), or amounts (plays,
+  quantity). For implicit data, rows with a value of 0 or less are not positives
+  (shown but not clicked, returns). For ratings, a pair is *liked* from
+  `--positive-threshold` (default 70% of the way up the observed scale, rounded to a
+  half: 4 on 1..5 and 0.5..5, 8 on 1..10). Models learn from liked pairs only (measured on
+  MovieLens-1M, time split: NDCG@10 rose for every model, e.g. EASE 0.205 -> 0.254, BPR
+  0.189 -> 0.250; random split: mixed, within 0.01); every rated item, liked or not,
+  counts as seen.
+- **U-3 Aggregation.** Repeated (user, item) events become one pair: implicit strength
+  `log2(1 + total value)` (1 for one event), the latest rating for explicit data, and the
+  time of the first event.
+- **U-4 Ids.** User and item ids keep their type and spelling (D-4): ids from text files are
+  read as the exact text, so `007` stays `007`. Lookups (`--user 42`) compare text forms.
+  Outputs use the input's column names: `<user column>, rank, <item column>, score`.
+- **U-5 Item and user files.** `--items FILE` and `--users FILE` are optional. Their id
+  column is the one named like the interactions' item/user column, else detected by
+  name, else the first column (`--item-id-col`, `--user-id-col`). Items in the item file
+  without any interaction join the catalogue (cold items, U-12).
+- **U-6 Honest evaluation.** With a time column the split is by time: the latest
+  `--test-size` (20%) of pairs are the test set, everything before is training, so no
+  model sees the future. Without one, a random 20% of each user's pairs (users with 2+
+  pairs) are held out. Evaluation users have a training history and at least one liked
+  test pair (at most 10,000, sampled with the seed); their training items are never
+  recommended. Test items that had no training events stay in the denominator. Users that
+  only appear in the test period are scored separately (U-13).
+- **U-7 Algorithms.** `popularity`; `recent_popularity` (events weighted by
+  `2^(-age / (half_life x time span))`, time data only); `item_knn` (cosine item-item
+  similarity with shrinkage, top 100 neighbours); `ease` (closed form, catalogues up to
+  20,000 items); `als` (implicit ALS, conjugate gradient); `bpr` (pairwise ranking MF,
+  uniform negatives). Every model scores *histories*, so a known user, a new user and an
+  anonymous list of items (`--items A,B`) are scored the same way (fold-in).
+- **U-8 Metrics.** At K (default 10): `ndcg`, `recall` (hits over min(K, relevant)),
+  `precision`, `hit_rate`, `coverage` (share of recommendable items appearing in any
+  top-K), and `cold_item_recall` when test pairs fall on items with no training events.
+  `--metric` (default `ndcg@10`) selects the model; every metric is higher-is-better.
+- **U-9 Auto mode.** `--algorithm auto` trains every applicable algorithm (U-7) with
+  defaults, each as a Ray task on the training part, evaluates them on the same users,
+  and picks the best by the metric (ties go to the simpler model, in the order of U-7).
+  `--tune N` adds N random settings per algorithm from its search space. A failing
+  candidate is reported in the leaderboard and does not stop the others. The winner is
+  refitted on all interactions in a Ray task.
+- **U-10 Hardware.** EASE, ALS and BPR run on PyTorch and use a GPU when the task has one
+  (H-2: `--device`, `MW_DEVICE`); a Ray task asks for a GPU only when the cluster has
+  one. Saved models hold NumPy arrays, so they load and score on any machine.
+- **U-11 Scale.** Interactions are read into memory as four columns. Item-kNN, scoring and
+  evaluation work in blocks sized to the catalogue, and ALS never builds a factors x
+  factors matrix per row, so memory grows with the number of pairs, not users x items.
+  EASE is skipped in auto mode above 20,000 items.
+- **U-12 New items.** With an item file, every described item gets a content vector from
+  its columns as text (`column: value`; sentence embeddings with the `text` extra, the
+  default bge model of N-1, else TF-IDF; `--item-text`). An item with no training events
+  is scored by the similarity-weighted mean of the scores of its 20 nearest known items
+  (by content), times `--cold-weight` (default 1). This works with every algorithm.
+  Without a description it is never recommended.
+- **U-13 New users.** A user with no liked history gets popular items. With a user file
+  (categories one-hot, numbers scaled), it gets items popular among the 50 most similar
+  known users, but only if that measured better than popularity on the test period's new
+  users; the report gives both scores and which one is used.
+- **U-14 Outputs.** `mw recommend train` writes a model folder (`recommender.pkl`,
+  `recommender.json`, `report.json` with data summary, detected columns, feedback and why,
+  validation, metrics, popularity baseline, new-user scores and leaderboard;
+  `leaderboard.csv`) and prints the leaderboard and next commands. `--json` prints the
+  report.
+- **U-15 Serving.** `mw recommend serve MODEL` deploys a Ray Serve endpoint: `GET` returns
+  the info, `POST` takes `{"user": ...}`, `{"users": [...]}`, `{"items": [...]}` or
+  `{"similar_to": ...}` with optional `k`, `include_seen`, `columns`. Bad input returns a
+  JSON error (S-4).
+- **U-16 Similar items.** `similar` ranks known items by the cosine of the model's item
+  vectors (ALS, BPR), or by co-occurrence cosine (other models); an item without events
+  but with a description, by content.
 
 ## 8. Serving (S)
 
@@ -940,15 +1032,22 @@ API: it adds no modelling of its own. Code: `medley_waters.mcp_server`; the `mcp
   `MW_RAG_INDEX`, `--index`). `ask` prints the answer, the cited sources (path and
   page/row/section) and one line with the mode used, whether it escalated, and the LLM;
   `--json` prints the full result.
+- **L-12 Recommendation.** `mw recommend train INTERACTIONS [--items FILE] [--users FILE]`,
+  `mw recommend predict MODEL --user ID | --users FILE | --all-users | --items ID,ID
+  [-k 10] [-o FILE]`, `mw recommend similar MODEL ITEM`, `mw recommend info`,
+  `mw recommend algorithms` and `mw recommend serve` (section U). On screen, predictions
+  show the item file's title column; `--columns` picks others.
 - **L-11 MCP.** `mw mcp [--root DIR]... [--http [--host] [--port]] [--max-jobs N]
   [--allow-remote] [--keep-jobs]` serves the tools of section P. It prints one line to
   stderr saying where it listens and which roots it may use.
 
-## 10. Out of scope for v0.13
+## 10. Out of scope for v0.14
 
 A graphical UI (planned after the CLI), neural tabular models on the distributed tier, TabPFN
 (its current weights are non-commercial and need a sign-in token),
 text features and language models on the distributed tier (N-9), Optuna search and ASHA,
 experiment tracking, multi-output regression, multi-label on the distributed tier, and the
-RAG items listed in Q-17.
+RAG items listed in Q-17, and for recommendation: neural two-tower and sequential
+(SASRec) models, a learned ranker, rating prediction (RMSE), and interactions larger than
+memory.
 Each will be added as a numbered rule before it is built.

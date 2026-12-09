@@ -24,7 +24,7 @@ from medley_waters.mcp_server.jobs import JobManager  # noqa: E402
 FAST_RAG = {"embedding.model": "hashing", "retrieval.reranker": None, "llm.provider": "extractive"}
 EXPECTED_TOOLS = {"workspace_info", "rag_search", "rag_ask", "rag_index_info", "rag_index",
                   "list_algorithms", "train_model", "predict", "explain", "list_models",
-                  "model_info", "job_status", "list_jobs", "cancel_job"}
+                  "model_info", "job_status", "list_jobs", "cancel_job", "recommend_train", "recommend"}
 
 
 @pytest.fixture(scope="module")
