@@ -49,6 +49,9 @@ def _auto_instruction(name: str) -> tuple[str, str]:
     low = name.lower()
     if "bge" in low and "m3" not in low and ("-en" in low or "-zh" in low):
         return "Represent this sentence for searching relevant passages: ", ""
+    if "qwen3-embedding" in low:  # instruction on queries only, as in the model card
+        return ("Instruct: Given a web search query, retrieve relevant passages that answer the "
+                "query\nQuery: "), ""
     if "e5" in low and "instruct" not in low:
         return "query: ", "passage: "
     return "", ""

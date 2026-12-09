@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "medley-waters"
-version = "0.13.0"
+version = "0.14.0"
 description = "ML Algo Junction: pick the algorithm that fits your application; train and serve it on Ray."
 requires-python = ">=3.10"
 dependencies = [
@@ -43,8 +43,8 @@ explain = ["shap>=0.46", "matplotlib"]  # SHAP explanations (mw train/predict --
 text = ["sentence-transformers>=3.0", "transformers>=4.40", "torch>=2.3"]
 # Retrieval-augmented generation (SPEC Q): embeddings, reranker, local LLM, FAISS, PDF/DOCX
 # parsing, and the Claude and OpenAI SDKs. Keyword search and the extractive answerer work
-# without it.
-rag = ["sentence-transformers>=3.0", "transformers>=4.56", "torch>=2.3", "faiss-cpu>=1.8",
+# without it. transformers 5.2 is the first with Qwen3.5, the default local LLM (Q-35).
+rag = ["sentence-transformers>=3.0", "transformers>=5.2", "torch>=2.3", "faiss-cpu>=1.8",
        "pypdf>=4.0", "python-docx>=1.1", "anthropic>=0.70", "openai>=1.50", "pyyaml"]
 # ColPali page-image retrieval for mw rag (SPEC Q-30): colpali-engine loads the ColPali-family
 # models, pypdfium2 renders PDF pages (wheels for Windows, macOS and Linux, no system

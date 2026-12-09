@@ -22,7 +22,7 @@ from .ray_backend import serve_model as serve
 from . import rag  # noqa: E402  (retrieval-augmented generation, SPEC Q; models load lazily)
 from . import recommend  # noqa: E402  (recommendation systems, SPEC U)
 
-__version__ = "0.13.0"
+__version__ = "0.14.0"
 
 
 def list_algorithms(

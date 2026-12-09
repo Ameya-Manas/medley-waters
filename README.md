@@ -143,17 +143,20 @@ How a question is answered:
   other words. The two lists are merged (reciprocal rank fusion) and a reranker
   (`BAAI/bge-reranker-base`) reads each candidate with the question to pick the best 5.
 - **Modes.** `--mode fast` does one search and one answer. `--mode agent` lets the LLM
-  search several times (new words, narrower sub-questions) before answering.
+  search several times (new words, narrower sub-questions, or an exact name or code)
+  before answering, using the model's native tool calls when it has them.
   `--mode auto` (default) starts fast and switches to agent when the best passage looks
-  weak or the LLM says the passages are not enough. The last line of `mw rag ask` says
-  which mode ran and why.
+  weak or the LLM says the passages are not enough. `--mode full` skips search and gives
+  the LLM the whole collection (`mw rag info` says whether it fits). The last line of
+  `mw rag ask` says which mode ran and why.
 - **Any LLM.** `--llm auto` (default) uses Ollama if it is running, else Claude or
   OpenAI if `ANTHROPIC_API_KEY` / `OPENAI_API_KEY` is set, else a small local
-  Hugging Face model (`Qwen/Qwen2.5-1.5B-Instruct` on a CPU). Choose yourself with
-  `--llm ollama:llama3.1:8b`, `--llm anthropic`, `--llm openai:gpt-5-mini`,
-  `--llm hf:Qwen/Qwen2.5-3B-Instruct`, or `--llm extractive` (no LLM). `--local-only`
-  keeps documents on your machine. For good answers on a CPU, Ollama with a 3B-8B model
-  or an API model works much better than the built-in 1.5B model.
+  Hugging Face model (`Qwen/Qwen3.5-2B` on a CPU, `Qwen/Qwen3.5-4B` on a GPU). Choose
+  yourself with `--llm ollama:qwen3.5:4b`, `--llm anthropic`, `--llm openai:gpt-5-mini`,
+  `--llm hf:Qwen/Qwen3.5-0.8B`, or `--llm extractive` (no LLM). `--local-only` keeps
+  documents on your machine. The built-in 2B model answers multi-step questions far
+  better than the old 1.5B one (9 of 12 HotpotQA questions right against 4), but takes
+  1-2 minutes per agent answer on a CPU; Ollama or an API model is faster.
 - **Caches and memory.** Repeated questions come from the answer cache; `chat` and
   `ask --session NAME` remember the last 6 exchanges and rewrite follow-ups like "and
   when does it close?" into a full question. `--semantic-cache` and
@@ -189,8 +192,15 @@ measurable with `mw rag eval` + `mw rag compare`:
 | LLM reranking | `--reranker llm` or `llm:pointwise` | the LLM ranks the passages instead of the cross-encoder | ~3 (listwise) or 20 (pointwise) LLM calls per search |
 | ColBERT late interaction ([how it works](docs/colbert-how-it-works.md)) | `index --colbert`, `--reranker colbert` | one vector per token instead of per chunk; a query matches token by token (MaxSim) as a third retriever or a reranker | ~50-100x the space of dense vectors; no LLM calls |
 | ColPali page images ([how it works](docs/colpali-how-it-works.md)) | `index --visual`, `--source pages\|both` | searches rendered PDF pages and images, so tables, charts and scans are found without text extraction; a vision model (Claude, OpenAI, Ollama, Qwen3-VL) reads the pages | `visual` extra; about 12 s per page on a CPU, well under 1 s on a GPU |
+| Exact-text search ([agentic RAG](docs/agentic-rag-how-it-works.md)) | on in agent mode; `mw rag search --exact` | the agent can look up an exact name, number or code (like grep) as well as search | none |
+| Question splitting for reranking | `--decompose` | the LLM splits a many-condition question into parts; search uses the whole question, the reranker scores each passage against every part | 1 LLM call per question, reranker 2-3x |
+| Do you need RAG? | `--mode full`, `--long-context auto` | small collections go to the LLM whole instead of searched; `mw rag info` says whether yours fits | every question pays for the whole collection |
+| Sufficient context | `--abstain` | after answering, the LLM checks the sources were enough; if not, the agent searches more, then the answer says what is missing instead of guessing | 1-2 LLM calls |
 
-The rules are SPEC section Q. HyDE and Graph-RAG are not planned. Optional next steps
+The rules are SPEC section Q. HyDE, Graph-RAG, multi-query search, RL-trained search
+agents and late chunking are not planned: the
+[research check](docs/agentic-rag-how-it-works.md#what-we-chose-not-to-build-and-why)
+explains why. Optional next steps
 are in the [RAG roadmap](#rag-roadmap-optional-next-steps).
 
 ## Recommend items (recommendation systems)
@@ -517,22 +527,17 @@ that show where on a page each query word matched.
 
 Further options, each to be measured with `mw rag eval` before it becomes a default:
 
-- **Late chunking:** embed the whole document with a long-context embedder first, then
-  pool token vectors per chunk, so every chunk vector "knows" its document.
 - **Parent-child chunks:** search small chunks for precision, give the LLM their larger
   parent section for context.
 - **SPLADE:** learned sparse retrieval (keyword search with learned term weights and
   expansion), as a third retriever or a BM25 replacement.
-- **Query decomposition:** split a multi-part question into sub-questions up front,
-  search each, answer once.
 - **Metadata filtering:** restrict a search by source, folder, date, page or custom tags.
 - **Deep-research mode:** a longer agent loop that plans, searches many times, and writes
   a cited report instead of a short answer.
-- **Abstention:** a calibrated "I don't know" when retrieval and checks say the answer
-  is not in the documents, with a measured abstention rate.
 - **Prompt-injection guard:** detect and neutralise instructions hidden inside documents
   before they reach the LLM.
 - **Per-user access control:** documents carry permissions and each search only sees what
   the asking user may read.
-- Also still open: multi-query search, a "do you even need RAG?" long-context check,
-  Chroma as a vector store.
+- **Reasoning query rewrites:** for "why/how" questions, let the LLM write out its
+  reasoning as the search query (large gains on the BRIGHT benchmark with a strong LLM).
+- Also still open: Chroma as a vector store.

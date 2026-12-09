@@ -611,9 +611,10 @@ search, the `hashing` embedder and the extractive answerer still work.
   `extractive` (no LLM: the best matching sentences, with citations). `auto` picks a
   running Ollama server, else Claude or OpenAI when their key is set and `allow_api`
   (`--local-only` turns that off), else a local Hugging Face model
-  (`Qwen/Qwen2.5-1.5B-Instruct` on a CPU, `-3B-` on a GPU), else extractive. Agent mode
-  needs a generative LLM; with `extractive` it answers from the best passages and says
-  so.
+  (`Qwen/Qwen3.5-2B` on a CPU, `Qwen/Qwen3.5-4B` on a GPU, Q-35), else extractive. Agent
+  mode needs a generative LLM; with `extractive` it answers from the best passages and
+  says so. The agent's searches are native tool calls when the model supports them
+  (Q-36).
 - **Q-12 Answer cache.** On by default: the same question (normalised for case, spaces
   and end punctuation) with the same settings and LLM on the same index fingerprint
   returns the stored answer, marked `cached: "exact"`. Opt-in semantic cache
@@ -642,13 +643,15 @@ search, the `hashing` embedder and the extractive answerer still work.
   "use_cache"}` and returns the result of Q-11, or `{"search": "..."}` for passages
   only. Bad input returns a JSON error (S-4). A replica requests a GPU only when the
   cluster has one.
-- **Q-17 Not yet built.** Multi-query expansion, a "does this corpus need RAG at all?" long-context
-  check, and Chroma as a vector store. Each gets numbered rules before it is built.
-  HyDE and Graph-RAG are out of scope (decided 2026-12-07): the agent mode of Q-11
-  covers multi-hop questions by searching again with names found in earlier results.
-  The README roadmap lists further options (late chunking, parent-child chunks,
-  SPLADE, query decomposition, metadata filters, deep research, abstention, a
-  prompt-injection guard, per-user access control).
+- **Q-17 Not yet built.** Chroma as a vector store. It gets numbered rules before it is
+  built. Out of scope: HyDE and Graph-RAG (decided 2026-12-07: the agent mode of Q-11
+  covers multi-hop questions by searching again with names found in earlier results);
+  multi-query expansion, RL-trained search agents (Search-R1 style), late chunking and
+  trained stopping controllers (decided 2026-12-09 after a research check: independent
+  re-tests found no gain after reranking, gains only against weak baselines, mixed
+  results, or a training run per pipeline; see `docs/agentic-rag-how-it-works.md`). The
+  README roadmap lists further options (parent-child chunks, SPLADE, metadata filters,
+  deep research, a prompt-injection guard, per-user access control).
 - **Q-18 Tracing.** On by default (`tracing.enabled`): every `ask` writes one trace,
   `<index>/traces/<id>.json` (id = time + random hex, no `:` so it is a valid Windows
   file name), and returns its `trace_id`. A trace is a tree of spans with a kind
@@ -821,6 +824,71 @@ search, the `hashing` embedder and the extractive answerer still work.
   measured numbers are in `docs/colbert-how-it-works.md` and
   `docs/colpali-how-it-works.md`.
 
+- **Q-35 Local LLM defaults.** The `hf` provider's default is `Qwen/Qwen3.5-2B` on a CPU
+  and `Qwen/Qwen3.5-4B` on a GPU, Ollama's `qwen3.5:4b` (else the first model the server
+  has). Thinking is turned off (the chat template's `enable_thinking=False`; Ollama
+  `think: false`, dropped when the server rejects it), and a reasoning block that a model
+  prints anyway (`<think>...</think>`) is removed from every reply. Generation stops at
+  the chat template's end-of-turn token. The old defaults stay usable with `--llm
+  hf:Qwen/Qwen2.5-1.5B-Instruct`.
+- **Q-36 Native tool calls.** `LLM.generate` takes `tools` (name, description, a JSON
+  schema of string parameters) and `tool_choice` (`auto` or `none`) and returns
+  `Generation.tool_calls` (`id`, `name`, `arguments`). Each provider uses its own
+  format: Claude `tools`/`tool_use`/`tool_result` (all results of a turn in one user
+  message; Claude's own blocks, thinking included, are sent back unchanged), OpenAI
+  `tools`/`tool_calls`/`role: tool`, Ollama `tools`/`tool_calls`/`role: tool` (a model
+  that rejects tools falls back to text), and a local model's chat template, whose
+  calls are read back from `<tool_call>` text (JSON as in Qwen2.5/Qwen3, or
+  `<function=...><parameter=...>` as in Qwen3.5). A model that is not given tools sees
+  earlier tool turns as plain text. `agent.protocol` (`--protocol`): `tools`, `json` (the
+  JSON replies of Q-11) or `auto` (default: tools when the model supports them and the
+  results carry no page images). The agent's tools are `search` and, with
+  `agent.exact_search` (default on, `--no-exact-search`), `find_text` (Q-38); the
+  answer is a reply without tool calls. Several calls in one turn are all run, each
+  counting toward `max_steps`; at a cap the model is called with `tool_choice: none`
+  and told to answer. Each step in `steps` names its `tool`; the result has `protocol`;
+  tool calls are recorded on the LLM span (Q-18).
+- **Q-37 Question splitting at the rerank stage.** Off by default
+  (`retrieval.decompose`, `--decompose`). The LLM splits the question into 2 to
+  `decompose_max_parts` (3) sub-questions, or keeps it whole when it asks one thing;
+  the first-stage search (Q-10) always uses the whole question, and the reranker scores
+  each candidate against every sub-question, the candidate's score being the mean.
+  The split of a query is cached in the retriever, so the agent's repeated searches do
+  not repeat the call. It applies to cross-encoder and ColBERT rerankers, not LLM
+  rerankers. The split is a `decompose` span and the rerank span lists the `parts`.
+- **Q-38 Exact text.** `Retriever.find_text(text)` (`Rag.find_text`, `mw rag search
+  --exact`) returns the chunks whose text contains `text`, ignoring case and runs of
+  spaces, ordered by number of occurrences and then by position in the index, excluding
+  passages already shown; text shorter than 2 characters finds nothing. Each call is a
+  `find-text` span.
+- **Q-39 Do you need RAG?** `mode: full` (`--mode full`) skips search and gives the LLM
+  every text chunk as numbered sources, before the question (a cached prompt prefix with
+  Claude); the result lists only the cited sources and `sources_given`. `Rag.info()` and
+  `mw rag info` report `long_context`: the collection's estimated LLM tokens (index
+  tokens x 1.3, plus a label per chunk), the provider's limit and whether it `fits`.
+  `agent.long_context: auto` (`--long-context auto`) makes auto mode use mode full when
+  the collection fits; default `off`. `agent.long_context_tokens` sets the limit;
+  without it the limit is 150,000 for Claude, 100,000 for OpenAI, 8,000 for Ollama and a
+  local model on a GPU, and 0 (never) for a local model on a CPU. The routing decision is
+  a `long-context-route` trace event.
+- **Q-40 Sufficient context.** Off by default (`agent.abstain`, `--abstain`). After an
+  answer in fast or agent mode, the LLM judges whether its sources contain enough to
+  answer the question (`{"sufficient": bool, "missing": "..."}`). In auto mode a fast
+  answer judged insufficient escalates to the agent, seeded with the first search, and
+  the agent's sources are judged again (the fast judgement is reused, never repeated).
+  An answer still judged insufficient is replaced by the not-found reply naming what is
+  missing; the result has `abstained: true`, the `draft_answer`, and `sufficiency`. An
+  unreadable judgement never causes an abstention. The check is a
+  `sufficient-context` span and an abstention an `abstained` event.
+- **Q-41 Newer small retrieval models.** `retrieval.reranker` may name a Qwen3-Reranker
+  checkpoint (e.g. `Qwen/Qwen3-Reranker-0.6B`): the score is P("yes") from the model's
+  last-token logits, with the prompt of its model card, calibrated in 0..1 like a
+  cross-encoder. `embedding.model` may be a Qwen3-Embedding checkpoint; queries get the
+  instruction prefix its model card gives, passages none. `benchmarks/rag_models.py`
+  compares them with the defaults on BEIR SciFact; defaults change only when a model
+  wins there by a margin worth its cost (results in `docs/agentic-rag-how-it-works.md`).
+  `benchmarks/agentic_rag.py` measures Q-35..Q-40 on HotpotQA and SQuAD 2.0.
+
 ## 7j. MCP server (P)
 
 `mw mcp` serves medley-waters over the Model Context Protocol, so an AI agent (Claude
@@ -834,7 +902,8 @@ API: it adds no modelling of its own. Code: `medley_waters.mcp_server`; the `mcp
   Q-11..Q-24: mode, corrective, verify/verifier, reranker, LLM, local-only, session),
   `rag_index_info` and `rag_index` (with `colbert`, `visual` and their model options,
   Q-27, Q-30; `rag_search` and `rag_ask` take `source` and `colbert`, `rag_ask` also
-  `vision_model`, and page results carry the path of their image); the tabular tools `list_algorithms`, `train_model`,
+  `vision_model`, mode `full`, `decompose` and `abstain` (Q-37..Q-40), and page results
+  carry the path of their image); the tabular tools `list_algorithms`, `train_model`,
   `predict`, `explain`, `list_models`, `model_info`; the recommendation tools
   `recommend_train` (a job) and `recommend` (in process, user / users / items /
   similar_to; `model_info` accepts a recommender too); and the job tools `job_status`,

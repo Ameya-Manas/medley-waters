@@ -12,7 +12,7 @@ Rules:
 
 AGENT_SYSTEM = """You answer a question from a document collection that you can search several times.
 Reply on every turn with exactly one JSON object and nothing else, either
-{{"action": "search", "query": "<keywords or a sub-question>"}}
+{{"action": "search", "query": "<keywords or a sub-question>"}}{find_line}
 or
 {{"action": "answer", "answer": "<the answer, citing sources inline like [1]>"}}
 Rules:
@@ -20,6 +20,22 @@ Rules:
 - If the results do not answer the question, search again: different words, a narrower sub-question, or a name or term found in earlier results. Split a question with several parts into separate searches.
 - Answer as soon as the sources are enough.
 - You have at most {max_steps} searches. If the information is not in the collection, answer anyway and say plainly what could not be found."""
+
+AGENT_TOOLS_SYSTEM = """You answer a question from a document collection that you can search with tools.
+Tools:
+- search: finds passages by keywords and meaning. Give it keywords or a sub-question.{find_line}
+Rules:
+- Results come back as numbered sources. Use only facts in the sources and cite them inline by number, like [1].
+- If the results do not answer the question, search again: different words, a narrower sub-question, or a name or term found in earlier results. Split a question with several parts into separate searches.
+- As soon as the sources are enough, stop calling tools and write the answer in full sentences, citing sources like [1].
+- You have at most {max_steps} searches. If the information is not in the collection, say plainly what could not be found."""
+
+FIND_TOOL_LINE = ("\n- find_text: finds passages that contain an exact text (a name, number, code or short "
+                  "phrase), ignoring case.")
+FIND_JSON_LINE = '\nor\n{"action": "find", "text": "<an exact name, number, code or phrase to look up>"}'
+
+FORCE_ANSWER_TOOLS = ("Stop searching now. Write the answer from the sources so far, citing them like [1], "
+                      "and say plainly what could not be found.")
 
 FORCE_ANSWER = ("Stop searching now. Reply with the JSON answer object, using only the sources so far "
                 "and saying plainly what could not be found.")
@@ -70,6 +86,17 @@ Rules:
 - Fix or remove the sentences listed as unsupported: correct them from the sources, or drop them. Never add facts that are not in the sources.
 - If the sources do not answer part of the question, say so plainly.
 Reply with the corrected answer only."""
+
+# ---- question splitting at the rerank stage (Q-37) ----------------------------------------
+DECOMPOSE_SYSTEM = """You split a search question into its separate conditions so each can be checked on its own.
+If the question asks about several things or sets several conditions, reply with 2 or 3 short sub-questions, one per line, each naming the main subject.
+If it asks about one thing, reply with the question unchanged on one line.
+Reply with the lines only, no numbering."""
+
+# ---- sufficient context (Q-40) ---------------------------------------------------------
+SUFFICIENT_SYSTEM = """You check whether numbered sources contain enough information to answer a question.
+Sufficient means a careful reader could answer the question fully and correctly from the sources alone, without outside knowledge. If the question asks about something the sources do not mention, or only partly answer, it is not sufficient.
+Reply with one JSON object and nothing else: {"sufficient": true} or {"sufficient": false, "missing": "<what is missing, in a few words>"}."""
 
 # ---- citation and statement checks (Q-23, Q-15) ----------------------------------------
 VERIFY_SYSTEM = """You check statements against sources. For each numbered statement decide whether the sources listed for it state it or directly imply it. A statement with a detail (number, name, date) that the sources do not contain is not supported.

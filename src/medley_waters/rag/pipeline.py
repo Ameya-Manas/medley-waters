@@ -12,6 +12,15 @@ Modes:
 - ``auto`` (default): fast first; switch to agent when the best passage's reranker score
   is below ``agent.escalate_below`` or the LLM says the passages are insufficient. The
   agent starts from what the first search found.
+- ``full`` (Q-39): no search; the whole collection is given to the LLM as numbered
+  sources (a cached prompt prefix with Claude). ``agent.long_context: auto`` makes auto
+  mode use it whenever the collection fits in ``agent.long_context_tokens``.
+
+The agent calls ``search`` and ``find_text`` (exact text, Q-38) as native tools when the
+model supports them (Q-36), and with JSON replies otherwise. With ``agent.abstain``
+(Q-40) a sufficient-context check follows the answer: if the sources are not enough,
+auto mode searches more with the agent, and the final answer says what is missing
+instead of guessing.
 
 Optional steps (each measured by ``mw rag eval``):
 - ``agent.corrective`` (Corrective RAG / Self-RAG, Q-22): the LLM grades every search
@@ -44,15 +53,23 @@ from . import trace
 from .chunking import tokenize
 from .config import DEFAULT_INDEX_DIR, RagConfig, load_yaml
 from .index import RagIndex
-from .llm import LLM, TracedLLM, make_llm, traced, vision_llm
+from .llm import LLM, TracedLLM, choose_provider, make_llm, tool_schema, traced, vision_llm
 from .memory import Memory
-from .prompts import (AGENT_SYSTEM, ANSWER_REMINDER, ANSWER_SYSTEM, FORCE_ANSWER, GRADE_SYSTEM,
-                      INSUFFICIENT, REPAIR_SYSTEM, REQUERY_SYSTEM, REWRITE_SYSTEM, format_sources)
+from .prompts import (AGENT_SYSTEM, AGENT_TOOLS_SYSTEM, ANSWER_REMINDER, ANSWER_SYSTEM, FIND_JSON_LINE,
+                      FIND_TOOL_LINE, FORCE_ANSWER, FORCE_ANSWER_TOOLS, GRADE_SYSTEM, INSUFFICIENT,
+                      REPAIR_SYSTEM, REQUERY_SYSTEM, REWRITE_SYSTEM, SUFFICIENT_SYSTEM, format_sources)
 from .retrieval import Hit, Retriever, SearchResult
 from .verify import NLIVerifier, cited_numbers, flagged, verify_answer
 
 log = logging.getLogger("medley_waters")
-MODES = ("auto", "fast", "agent")
+MODES = ("auto", "fast", "agent", "full")
+# Estimated LLM tokens per index token (words + punctuation, Q-5): subword tokenizers
+# split rarer words, so the estimate leans high.
+LLM_TOKENS_PER_TOKEN = 1.3
+# Default long-context limits (Q-39), in estimated LLM tokens: the API models' windows
+# are far larger, but every question pays for the whole prompt; local models read long
+# prompts slowly, and on a CPU not at all.
+LONG_CONTEXT_LIMITS = {"anthropic": 150_000, "openai": 100_000, "ollama": 8_000, "hf_gpu": 8_000, "hf_cpu": 0}
 NOT_FOUND = "I couldn't find this in the documents."
 
 
@@ -104,6 +121,26 @@ def _looks_like_follow_up(question: str) -> bool:
 
 def _is_insufficient(text: str) -> bool:
     return text.strip().upper().startswith(INSUFFICIENT)
+
+
+def _parse_sufficient(text: str) -> Optional[dict]:
+    """{"sufficient": bool, "missing": str} from a judge reply; None if unreadable."""
+    m = re.search(r"\{.*\}", text or "", re.S)
+    if m:
+        try:
+            data = json.loads(m.group(0))
+            if isinstance(data, dict) and "sufficient" in data:
+                val = data["sufficient"]
+                ok = val if isinstance(val, bool) else str(val).strip().lower() in ("true", "yes", "1")
+                return {"sufficient": ok, "missing": str(data.get("missing") or "").strip()}
+        except ValueError:
+            pass
+    low = (text or "").strip().lower()
+    if re.search(r"\b(not sufficient|insufficient|false)\b", low):
+        return {"sufficient": False, "missing": ""}
+    if re.search(r"\b(sufficient|true)\b", low):
+        return {"sufficient": True, "missing": ""}
+    return None
 
 
 def _cited(text: str) -> set[int]:
@@ -254,12 +291,47 @@ class Rag:
         out.update({"retrieval": {k: v for k, v in vars(self.config.retrieval).items()},
                     "mode": self.config.agent.mode, "llm": self.config.llm.provider,
                     "corrective": self.config.agent.corrective,
-                    "verify_citations": self.config.citations.verify})
+                    "verify_citations": self.config.citations.verify,
+                    "long_context": self.long_context_check()})
         return out
+
+    # ---- do you need RAG? (Q-39) -----------------------------------------------------------
+    def corpus_tokens(self) -> int:
+        """Estimated LLM tokens of every text chunk (what mode full sends)."""
+        key = self.index.fingerprint
+        if getattr(self, "_corpus_tokens", (None, 0))[0] != key:
+            n = sum(len(tokenize(c.text)) + 12 for c in self.index.chunks)  # + the source label
+            self._corpus_tokens = (key, int(n * LLM_TOKENS_PER_TOKEN))
+        return self._corpus_tokens[1]
+
+    def long_context_limit(self) -> tuple[str, int]:
+        """(provider, limit in estimated tokens) for mode full under ``long_context: auto``."""
+        a = self.config.agent
+        provider = (getattr(self._llm, "provider", None) if self._llm is not None
+                    else choose_provider(self.config.llm))
+        if a.long_context_tokens is not None:
+            return provider, int(a.long_context_tokens)
+        if provider == "hf":
+            from .embedders import resolve_device
+
+            gpu = resolve_device(self.config.embedding.device) == "cuda"
+            return provider, LONG_CONTEXT_LIMITS["hf_gpu" if gpu else "hf_cpu"]
+        return provider, LONG_CONTEXT_LIMITS.get(provider, 0)
+
+    def long_context_check(self) -> dict[str, Any]:
+        """Whether the whole collection fits the answering LLM's long-context limit."""
+        provider, limit = self.long_context_limit()
+        tokens = self.corpus_tokens()
+        return {"corpus_tokens": tokens, "llm": provider, "limit": limit,
+                "fits": bool(limit) and 0 < tokens <= limit, "setting": self.config.agent.long_context}
 
     def search(self, query: str, top_k: Optional[int] = None) -> list[dict]:
         res = self.retriever.search(query, top_k)
         return [h.to_dict() for h in res.hits]
+
+    def find_text(self, text: str, top_k: Optional[int] = None) -> list[dict]:
+        """Passages that contain ``text`` exactly (case and spacing ignored, Q-38)."""
+        return [h.to_dict() for h in self.retriever.find_text(text, top_k).hits]
 
     def forget(self, session: Optional[str] = "default") -> int:
         """Clear a session's conversation memory (all sessions when None)."""
@@ -365,18 +437,28 @@ class Rag:
             trace.event("long-term-memory", recalled=len(notes))
 
         # 3. answer
+        if mode == "auto" and cfg.agent.long_context == "auto" and llm.generative:
+            check = self.long_context_check()
+            trace.event("long-context-route", **check)
+            if check["fits"]:
+                mode = "full"
         if not llm.generative:
             result = self._extractive(query, top_k)
-            if mode == "agent":
-                result["note"] = "agent mode needs a language model; answered from the best passages"
+            if mode in ("agent", "full"):
+                result["note"] = f"{mode} mode needs a language model; answered from the best passages"
+        elif mode == "full":
+            result = self._full(question, history, notes)
         elif mode == "agent":  # the agent starts from a search on the question itself
             result = self._agent(question, history, notes, top_k,
                                  seed=self.retriever.search(query, top_k))
         else:
             result = self._fast_then_maybe_agent(question, query, history, notes, top_k, mode)
 
-        # 4. checks: sentence-level citation verification, and repair when corrective
+        # 4. checks: is the context sufficient (Q-40), sentence-level citation verification,
+        # and repair when corrective
         hits = result.pop("_hits", [])
+        if cfg.agent.abstain and llm.generative and hits and result.get("mode_used") in ("fast", "agent"):
+            self._abstain_if_insufficient(result, question, hits)
         if any(h.is_page for h in hits) and llm.generative:  # Q-32: say how pages were read
             v = self.vision
             result["pages_read_as"] = "images" if v is not None else "text"
@@ -491,6 +573,59 @@ class Rag:
         conf = max((h.rerank for h in kept if h.rerank is not None), default=None)
         return SearchResult(res.query, kept, conf if kept else res.confidence), info
 
+    # sufficient context (Q-40) ---------------------------------------------------------------
+    def _sufficient(self, question: str, hits: list[Hit]) -> dict:
+        """The LLM's judgement: do these sources contain enough to answer the question?"""
+        with trace.span("sufficient-context", "evaluator", passages=len(hits)) as sp:
+            texts = [h for h in hits if not h.is_page or h.text]
+            gen = self.llm.generate(SUFFICIENT_SYSTEM, [{"role": "user", "content":
+                                    f"Question: {question}\n\nSources:\n\n{format_sources(texts)}"}],
+                                    max_tokens=96, purpose="sufficient-context")
+            verdict = _parse_sufficient(gen.text)
+            if verdict is None:  # unreadable: do not abstain on a parsing failure
+                verdict = {"sufficient": True, "missing": "", "unreadable": True}
+            sp.set(output=verdict)
+        return verdict
+
+    def _abstain_if_insufficient(self, result: dict, question: str, hits: list[Hit]) -> None:
+        if result.get("answer", "").startswith(NOT_FOUND):
+            result["sufficiency"] = {"sufficient": False, "missing": ""}
+            return
+        verdict = result.pop("_sufficiency", None) or self._sufficient(question, hits)
+        result["sufficiency"] = verdict
+        if not verdict["sufficient"]:
+            result["abstained"] = True
+            result["draft_answer"] = result["answer"]
+            missing = verdict.get("missing")
+            result["answer"] = f"{NOT_FOUND} " + (f"Missing: {missing}" if missing else
+                                                  "The sources found do not contain enough to answer it.")
+            result["sources"] = self._sources(hits, "")
+            trace.event("abstained", missing=missing)
+
+    # full context (Q-39) ----------------------------------------------------------------------
+    def _all_hits(self) -> list[Hit]:
+        return [Hit(c.chunk_id, c.doc_id, c.text, c.meta, score=1.0) for c in self.index.chunks]
+
+    def _full(self, question, history, notes) -> dict:
+        hits = self._all_hits()
+        if not hits:
+            return {"answer": NOT_FOUND, "sources": [], "mode_used": "full", "escalated": False,
+                    "confidence": None, "steps": [], "tokens": 0}
+        prefix = "Sources (the whole collection):\n\n" + format_sources(hits)
+        content = f"Question: {question}" + self._notes_text(notes) + f"\n\n{ANSWER_REMINDER}"
+        msgs = self._history_messages(history) + [{"role": "user", "content": content}]
+        with trace.span("full-context", "chain", sources=len(hits), corpus_tokens=self.corpus_tokens()):
+            gen = self.llm.generate(ANSWER_SYSTEM, msgs, self.config.llm.max_tokens, purpose="answer-full",
+                                    cached_prefix=prefix)
+        answer = gen.text.strip()
+        if _is_insufficient(answer):
+            answer = f"{NOT_FOUND} {answer.strip()[len(INSUFFICIENT):].strip()}".strip()
+        cited = _cited(answer)
+        return {"answer": answer, "sources": [s for s in self._sources(hits, answer) if s["cited"]],
+                "mode_used": "full", "escalated": False, "confidence": None, "steps": [],
+                "tokens": gen.output_tokens, "sources_given": len(hits),
+                "_hits": hits if cited else []}
+
     def _check_answer(self, result: dict, question: str, hits: list[Hit]) -> None:
         """Citation verification (Q-23); with corrective on, repair flagged sentences (Q-22)."""
         cfg = self.config
@@ -531,6 +666,8 @@ class Rag:
             result["repairs"] = repairs
             result["tokens"] = result.get("tokens", 0) + tokens
         result["sources"] = self._sources(hits, result["answer"])
+        if result.get("mode_used") == "full":  # the whole collection: list only what was cited
+            result["sources"] = [s for s in result["sources"] if s["cited"]]
 
     def _verify(self, answer: str, passages: dict[int, str]) -> dict:
         c = self.config.citations
@@ -590,9 +727,22 @@ class Rag:
             return out
         if _is_insufficient(answer):
             answer = f"{NOT_FOUND} {answer.strip()[len(INSUFFICIENT):].strip()}".strip()
+        verdict = None
+        if a.abstain and not answer.startswith(NOT_FOUND):
+            verdict = self._sufficient(question, res.hits)
+            if not verdict["sufficient"] and mode == "auto":  # search more before abstaining
+                reason = "the sufficient-context check found the passages not enough" + (
+                    f" ({verdict['missing']})" if verdict.get("missing") else "")
+                trace.event("escalate", reason=reason)
+                out = self._agent(question, history, notes, top_k, seed=res, prior_tokens=tokens, reason=reason)
+                if correction:
+                    out["correction"] = correction
+                return out
         out = {"answer": answer, "sources": self._sources(res.hits, answer), "mode_used": "fast",
                "escalated": False, "confidence": res.confidence, "steps": trace_steps, "tokens": tokens,
                "_hits": list(res.hits)}
+        if verdict is not None:
+            out["_sufficiency"] = verdict
         if correction:
             out["correction"] = correction
         return out
@@ -605,11 +755,33 @@ class Rag:
             sp.set(searches=len(out["steps"]), output=out["answer"])
         return out
 
+    def _agent_tools(self) -> list[dict]:
+        tools = [tool_schema("search", "Search the documents by keywords and meaning. Returns numbered "
+                             "passages.", {"query": "keywords or a sub-question"})]
+        if self.config.agent.exact_search:
+            tools.append(tool_schema("find_text", "Find passages that contain this exact text, ignoring case: "
+                                     "a name, number, code or short phrase.",
+                                     {"text": "the exact text to look for"}))
+        return tools
+
+    @staticmethod
+    def _action_of_call(call) -> dict:
+        args = call.arguments or {}
+        if call.name == "find_text":
+            return {"action": "find", "text": str(args.get("text") or args.get("query") or "")}
+        if call.name == "search":
+            return {"action": "search", "query": str(args.get("query") or args.get("text") or "")}
+        return {"action": "unknown", "name": call.name}
+
     def _agent_loop(self, question, history, notes, top_k, seed, reason, prior_tokens) -> dict:
         a = self.config.agent
         # with page images in play, the model that can see them runs the loop
         pages = self.retriever.source in ("pages", "both")
         llm, images = (self.vision, True) if pages and self.vision is not None else (self.llm, False)
+        # native tool calls (Q-36) unless images ride in the results or the model has none
+        use_tools = a.protocol != "json" and not images and llm.supports_tools
+        if a.protocol == "tools" and not use_tools:
+            trace.event("tools-unavailable", llm=llm.name, reason="images" if images else "model has no tools")
         sources: list[Hit] = []
         seen: set[str] = set()
         steps: list[dict] = []
@@ -621,7 +793,7 @@ class Rag:
             if a.corrective and seed_hits and reason != "no passage was judged relevant":
                 seed_hits = self._grade(question, seed_hits)
             sources.extend(seed_hits)
-            steps.append({"step": 1, "query": seed.query, "confidence": seed.confidence,
+            steps.append({"step": 1, "tool": "search", "query": seed.query, "confidence": seed.confidence,
                           "found": len(seed_hits)})
             if seed_hits:
                 intro = self._source_content(intro + f"\n\nA first search for {seed.query!r} found these "
@@ -629,54 +801,50 @@ class Rag:
             else:
                 intro += f"\n\nA first search for {seed.query!r} found nothing relevant."
         msgs = self._history_messages(history) + [{"role": "user", "content": intro}]
-        system = AGENT_SYSTEM.format(max_steps=a.max_steps)
+        find_line = (FIND_TOOL_LINE if use_tools else FIND_JSON_LINE) if a.exact_search else ""
+        system = (AGENT_TOOLS_SYSTEM if use_tools else AGENT_SYSTEM).format(max_steps=a.max_steps,
+                                                                              find_line=find_line)
+        tools = self._agent_tools() if use_tools else None
         searches = 0
         answer = None
         while answer is None:
             out_of_budget = searches >= a.max_steps or tokens >= a.max_total_tokens
             if out_of_budget:
-                msgs.append({"role": "user", "content": FORCE_ANSWER})
+                msgs.append({"role": "user", "content": FORCE_ANSWER_TOOLS if use_tools else FORCE_ANSWER})
                 trace.event("budget-reached", searches=searches, tokens=tokens)
-            gen = llm.generate(system, msgs, self.config.llm.max_tokens, purpose="agent-step")
+            gen = llm.generate(system, msgs, self.config.llm.max_tokens, purpose="agent-step",
+                               tools=tools, tool_choice="none" if out_of_budget else "auto")
             tokens += gen.output_tokens
-            msgs.append({"role": "assistant", "content": gen.text or "{}"})
-            action = _parse_action(gen.text)
-            trace.event("agent-decision", action=(action or {}).get("action", "text answer"),
-                        query=(action or {}).get("query"))
-            if action is None:  # not JSON: treat the text as the answer
+            calls = list(gen.tool_calls)
+            msgs.append(gen.as_message() if calls else {"role": "assistant", "content": gen.text or "{}"})
+            actions = [self._action_of_call(c) for c in calls]
+            if not actions:
+                parsed = _parse_action(gen.text)  # JSON protocol (or a tools model that wrote JSON)
+                if parsed is not None:
+                    actions = [parsed]
+            trace.event("agent-decision", action=", ".join(x.get("action", "?") for x in actions) or "text answer",
+                        query="; ".join(str(x.get("query") or x.get("text") or "") for x in actions) or None)
+            if not actions:  # plain text: that is the answer
                 answer = gen.text.strip()
                 break
-            if action.get("action") == "answer":
-                answer = str(action.get("answer") or "").strip() or gen.text.strip()
+            if actions[0].get("action") == "answer":
+                answer = str(actions[0].get("answer") or "").strip() or gen.text.strip()
                 break
             if out_of_budget:  # still wants to search: answer from what was found
                 answer, used = (self._fast_answer(question, sources, history, notes)
                                 if sources else (NOT_FOUND, 0))
                 tokens += used
                 break
-            query = str(action.get("query") or "").strip() or question
-            searches += 1
-            res = self.retriever.search(query, top_k, exclude=seen)
-            new = [h for h in res.hits if h.chunk_id not in seen]
-            seen.update(h.chunk_id for h in new)
-            dropped = 0
-            if a.corrective and new:
-                kept = self._grade(question, new)
-                dropped = len(new) - len(kept)
-                new = kept
-            steps.append({"step": len(steps) + 1, "query": query, "confidence": res.confidence,
-                          "found": len(new), **({"dropped": dropped} if a.corrective else {})})
-            if new:
-                start = len(sources) + 1
-                sources.extend(new)
-                body = self._source_content(
-                    f"Results for {query!r}:\n\n", new,
-                    f"\n\n({dropped} other passages were judged irrelevant and left out.)" if dropped else "",
-                    images, start=start)
-            else:
-                body = (f"No new relevant passages found for {query!r}." if dropped
-                        else f"No new passages found for {query!r}.")
-            msgs.append({"role": "user", "content": body})
+            for k, act in enumerate(actions):
+                body = self._run_action(act, question, top_k, seen, sources, steps, images,
+                                        allowed=searches < a.max_steps)
+                if act.get("action") in ("search", "find"):
+                    searches += 1
+                if calls:
+                    msgs.append({"role": "tool", "tool_call_id": calls[k].id, "name": calls[k].name,
+                                 "content": body})
+                else:
+                    msgs.append({"role": "user", "content": body})
         if _is_insufficient(answer) or not answer:
             answer = f"{NOT_FOUND} {answer.strip()[len(INSUFFICIENT):].strip() if answer else ''}".strip()
         best = max((h.score for h in sources if h.rerank is not None), default=None)
@@ -684,7 +852,48 @@ class Rag:
             trace.event("pages-as-images", model=llm.name)
         return {"answer": answer, "sources": self._sources(sources, answer), "mode_used": "agent",
                 "escalated": reason is not None, "escalation_reason": reason, "confidence": best,
-                "steps": steps, "tokens": tokens, "_hits": list(sources)}
+                "steps": steps, "tokens": tokens, "protocol": "tools" if use_tools else "json",
+                "_hits": list(sources)}
+
+    def _run_action(self, act: dict, question: str, top_k: int, seen: set, sources: list, steps: list,
+                    images: bool, allowed: bool = True):
+        """Run one search or find_text for the agent; the message content it reads back."""
+        a = self.config.agent
+        kind = act.get("action")
+        if kind not in ("search", "find") or (kind == "find" and not a.exact_search):
+            return (f"Unknown action {act.get('name') or kind!r}. Use search"
+                    + (" or find_text." if a.exact_search else "."))
+        if not allowed:
+            return "The search budget is used up. Answer from the sources so far."
+        if kind == "find":
+            query = str(act.get("text") or "").strip()
+            res = self.retriever.find_text(query, top_k, exclude=seen)
+            label = f"Passages containing {query!r}"
+        else:
+            query = str(act.get("query") or "").strip() or question
+            res = self.retriever.search(query, top_k, exclude=seen)
+            label = f"Results for {query!r}"
+        new = [h for h in res.hits if h.chunk_id not in seen]
+        seen.update(h.chunk_id for h in new)
+        dropped = 0
+        if a.corrective and new:
+            kept = self._grade(question, new)
+            dropped = len(new) - len(kept)
+            new = kept
+        steps.append({"step": len(steps) + 1, "tool": "find_text" if kind == "find" else "search",
+                      "query": query, "confidence": res.confidence, "found": len(new),
+                      **({"dropped": dropped} if a.corrective else {})})
+        if new:
+            start = len(sources) + 1
+            sources.extend(new)
+            return self._source_content(
+                f"{label}:\n\n", new,
+                f"\n\n({dropped} other passages were judged irrelevant and left out.)" if dropped else "",
+                images, start=start)
+        if kind == "find":
+            return f"No new passages contain {query!r}."
+        return (f"No new relevant passages found for {query!r}." if dropped
+                else f"No new passages found for {query!r}.")
 
     # extractive (no LLM) --------------------------------------------------------------------
     def _extractive(self, query, top_k) -> dict:

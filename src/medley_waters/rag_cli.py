@@ -137,6 +137,18 @@ def _query_overrides(args) -> dict[str, Any]:
         o["cache.long_term_memory"] = True
     if getattr(args, "corrective", False):
         o["agent.corrective"] = True
+    if getattr(args, "decompose", False):
+        o["retrieval.decompose"] = True
+    if getattr(args, "abstain", False):
+        o["agent.abstain"] = True
+    if getattr(args, "long_context", None):
+        o["agent.long_context"] = args.long_context
+    if getattr(args, "long_context_tokens", None):
+        o["agent.long_context_tokens"] = args.long_context_tokens
+    if getattr(args, "protocol", None):
+        o["agent.protocol"] = args.protocol
+    if getattr(args, "no_exact_search", False):
+        o["agent.exact_search"] = False
     if getattr(args, "verify", False):
         o["citations.verify"] = True
     if getattr(args, "verifier", None):
@@ -218,11 +230,15 @@ def _print_answer(out: dict, show_sources: bool) -> None:
     if out.get("escalated"):
         bits.append(f"escalated to agent ({out.get('escalation_reason')})")
     if out.get("mode_used") == "agent":
-        bits.append(f"{len(out.get('steps', []))} searches")
+        bits.append(f"{len(out.get('steps', []))} searches" + (f" ({out['protocol']})" if out.get("protocol") else ""))
+    if out.get("mode_used") == "full":
+        bits.append(f"whole collection ({out.get('sources_given', 0)} passages)")
+    if out.get("abstained"):
+        bits.append("abstained: the sources were not enough")
     if out.get("cached"):
         bits.append(f"cached ({out['cached']})")
     bits.append(f"llm: {out.get('llm')}")
-    if str(out.get("llm", "")).startswith("hf:") and "1.5B" in str(out.get("llm")):
+    if str(out.get("llm", "")).startswith("hf:") and any(x in str(out.get("llm")) for x in ("1.5B", "0.8B", "2B")):
         bits.append("tip: Ollama or --llm anthropic/openai give better answers")
     bits.append(f"{out.get('seconds', 0):.1f}s")
     if out.get("trace_id"):
@@ -317,7 +333,7 @@ def cmd_chat(args) -> int:
 
 def cmd_search(args) -> int:
     rag = _load(args)
-    hits = rag.search(args.query, args.top_k)
+    hits = rag.find_text(args.query, args.top_k) if getattr(args, "exact", False) else rag.search(args.query, args.top_k)
     if args.json:
         print(json.dumps(hits, ensure_ascii=False, default=str))
         return 0
@@ -456,7 +472,14 @@ def cmd_serve(args) -> int:
 def cmd_info(args) -> int:
     from .rag.index import RagIndex
 
-    info = RagIndex.load(args.index).info()
+    index = RagIndex.load(args.index)
+    info = index.info()
+    try:  # Q-39: does the whole collection fit the answering LLM's context?
+        from .rag import Rag
+
+        info["long_context"] = Rag(index).long_context_check()
+    except Exception as exc:  # informational only
+        info["long_context"] = {"error": str(exc)}
     if args.json:
         print(json.dumps(info, default=str))
         return 0
@@ -472,6 +495,16 @@ def cmd_info(args) -> int:
         print(f"  pages (ColPali): {p['model']} ({p['pages']} pages of {p['documents']} documents, "
               f"{p['vectors']} patch vectors)")
     print(f"  sources: {', '.join(info['sources'])}   updated {info['updated']}")
+    lc = info.get("long_context") or {}
+    if "corpus_tokens" in lc:
+        if lc["fits"]:
+            verdict = (f"fits the {lc['llm']} limit of {lc['limit']:,}: try mw rag ask --mode full, or "
+                       "--long-context auto (compare with mw rag eval)")
+        elif lc["limit"]:
+            verdict = f"over the {lc['llm']} limit of {lc['limit']:,}: RAG it is"
+        else:
+            verdict = f"no long-context limit for {lc['llm']} on this machine"
+        print(f"  whole collection: about {lc['corpus_tokens']:,} LLM tokens; {verdict}")
     for path, err in (info.get("failed") or {}).items():
         print(f"  could not read {_rel(path)}: {err}")
     return 0
@@ -499,9 +532,26 @@ def _add_query_flags(p: argparse.ArgumentParser) -> None:
     g.add_argument("--llm-url", help="Ollama or OpenAI-compatible server URL")
     g.add_argument("--local-only", action="store_true",
                    help="auto never picks an API provider (documents stay on this machine)")
-    g.add_argument("--mode", choices=("auto", "fast", "agent"),
-                   help="fast: one search; agent: the LLM searches until it can answer; auto "
-                        "(default): fast, switching to agent when retrieval is weak")
+    g.add_argument("--mode", choices=("auto", "fast", "agent", "full"),
+                   help="fast: one search; agent: the LLM searches until it can answer; full: no "
+                        "search, the whole collection goes to the LLM; auto (default): fast, "
+                        "switching to agent when retrieval is weak")
+    g.add_argument("--long-context", choices=("off", "auto"),
+                   help="auto: answer from the whole collection (mode full) when it fits the LLM's "
+                        "long-context limit (mw rag info shows whether it does)")
+    g.add_argument("--long-context-tokens", type=int, metavar="N",
+                   help="long-context limit in estimated tokens (default: by provider)")
+    g.add_argument("--decompose", action="store_true",
+                   help="split a question with several conditions into sub-questions for reranking "
+                        "(one LLM call per search)")
+    g.add_argument("--abstain", action="store_true",
+                   help="check whether the sources are enough to answer; if not, search more, then say "
+                        "what is missing instead of guessing")
+    g.add_argument("--protocol", choices=("auto", "tools", "json"),
+                   help="how the agent calls search: native tool calls or JSON replies (auto: tools "
+                        "when the model supports them)")
+    g.add_argument("--no-exact-search", action="store_true",
+                   help="don't give the agent the exact-text tool (find_text)")
     g.add_argument("--reranker", metavar="NAME|llm|colbert|none",
                    help="cross-encoder (default BAAI/bge-reranker-base), llm / llm:listwise / "
                         "llm:pointwise (the LLM ranks passages), colbert[:MODEL] (late interaction), "
@@ -617,6 +667,8 @@ def add_rag_parser(sub) -> None:
     se.add_argument("--fusion", choices=("rrf", "weighted"))
     se.add_argument("--source", choices=("auto", "text", "pages", "both"))
     se.add_argument("--no-colbert", action="store_true")
+    se.add_argument("--exact", action="store_true",
+                    help="passages containing the exact text (case and spacing ignored), not a ranked search")
     se.add_argument("--json", action="store_true")
     se.set_defaults(func=cmd_search)
 
