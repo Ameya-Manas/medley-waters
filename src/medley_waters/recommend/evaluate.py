@@ -50,6 +50,8 @@ def score_histories(model, H: sp.csr_matrix, users: Optional[np.ndarray], *, all
     already-seen items (``exclude`` rows) removed. ``sequences``: the order of each history
     for sequential models (None = the model's own record of known users)."""
     kw = {"sequences": sequences} if sequences is not None and getattr(model, "uses_order", False) else {}
+    if getattr(model, "takes_exclude", False):
+        kw["exclude"] = exclude
     S = np.array(model.score(H, users, **kw), dtype=np.float32, copy=True)
     if cold is not None and not getattr(model, "handles_cold_items", False):
         cold.apply(S)
@@ -71,6 +73,7 @@ class EvalContext:
     cold: Any = None            # ColdItems or None
     batch: int = 1024
     seen: Optional[sp.csr_matrix] = None  # every training pair, liked or not: never recommended
+    exclude_seen: bool = True   # False when repeats are on (U-22): seen items may come back
 
     def describe(self) -> dict[str, Any]:
         T = self.truth[self.users]
@@ -82,7 +85,8 @@ class EvalContext:
 
 def ranking_metrics(top: np.ndarray, truth: sp.csr_matrix, k: int, n_allowed: int,
                     cold_items: Optional[np.ndarray] = None) -> dict[str, float]:
-    """Metrics for ``top`` (users x K item codes) against ``truth`` rows (same users)."""
+    """Metrics for ``top`` (users x K item codes, -1 = empty slot) against ``truth`` rows
+    (same users)."""
     n = top.shape[0]
     if n == 0:
         return {}
@@ -91,6 +95,7 @@ def ranking_metrics(top: np.ndarray, truth: sp.csr_matrix, k: int, n_allowed: in
     for r in range(n):
         row = truth.indices[truth.indptr[r]:truth.indptr[r + 1]]
         hits[r] = np.isin(top[r], row)
+    top_valid = top[top >= 0]
     n_rel = np.diff(truth.indptr).astype(np.float64)
     cap = np.minimum(n_rel, k)
     disc = 1.0 / np.log2(np.arange(2, k + 2))
@@ -101,7 +106,7 @@ def ranking_metrics(top: np.ndarray, truth: sp.csr_matrix, k: int, n_allowed: in
         f"recall@{k}": float(np.mean(hits.sum(1) / np.maximum(cap, 1))),
         f"precision@{k}": float(np.mean(hits.sum(1) / k)),
         f"hit_rate@{k}": float(np.mean(hits.any(1))),
-        f"coverage@{k}": float(len(np.unique(top)) / max(1, n_allowed)),
+        f"coverage@{k}": float(len(np.unique(top_valid)) / max(1, n_allowed)),
     }
     if cold_items is not None and cold_items.any():
         Tc = truth[:, np.where(cold_items)[0]]
@@ -116,15 +121,39 @@ def ranking_metrics(top: np.ndarray, truth: sp.csr_matrix, k: int, n_allowed: in
     return out
 
 
-def evaluate(model, ctx: EvalContext) -> dict[str, float]:
-    tops = []
+@dataclass
+class Candidates:
+    """A model's best ``M`` items for each evaluation user, with the mean and spread of its
+    scores over every recommendable item (to put models on one scale, U-25)."""
+    idx: np.ndarray    # users x M item codes, best first
+    val: np.ndarray    # users x M scores
+    mu: np.ndarray     # per user
+    sd: np.ndarray
+
+
+def evaluate(model, ctx: EvalContext, keep: int = 0):
+    """Ranking metrics of ``model`` on ``ctx``; with ``keep`` > 0 also its top-``keep``
+    candidates per evaluation user: (metrics, Candidates)."""
+    tops, idx, val, mu, sd = [], [], [], [], []
     for s in range(0, len(ctx.users), ctx.batch):
         u = ctx.users[s:s + ctx.batch]
         H = ctx.H[u]
-        seen = ctx.seen[u] if ctx.seen is not None else H
+        seen = (ctx.seen[u] if ctx.seen is not None else H) if ctx.exclude_seen else None
         S = score_histories(model, H, u, allowed=ctx.allowed, cold=ctx.cold, exclude=seen)
-        tops.append(top_k(S, ctx.k)[0])
+        i, v = top_k(S, max(ctx.k, keep))
+        tops.append(i[:, :ctx.k])
+        if keep:
+            fin = np.isfinite(S)
+            Sz = np.where(fin, S, 0.0)
+            cnt = np.maximum(fin.sum(1), 1)
+            m = Sz.sum(1) / cnt
+            idx.append(i[:, :keep].astype(np.int32)); val.append(v[:, :keep].astype(np.float32)); mu.append(m)
+            sd.append(np.sqrt(np.maximum((np.where(fin, (S - m[:, None]) ** 2, 0.0)).sum(1) / cnt, 1e-12)))
     if not tops:
-        return {}
-    return ranking_metrics(np.vstack(tops), ctx.truth[ctx.users], ctx.k, int(ctx.allowed.sum()),
-                           ctx.cold_items)
+        return ({}, None) if keep else {}
+    metrics = ranking_metrics(np.vstack(tops), ctx.truth[ctx.users], ctx.k, int(ctx.allowed.sum()),
+                              ctx.cold_items)
+    if not keep:
+        return metrics
+    return metrics, Candidates(np.vstack(idx), np.vstack(val), np.concatenate(mu).astype(np.float32),
+                               np.concatenate(sd).astype(np.float32))

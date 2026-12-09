@@ -7,6 +7,10 @@ history in time order. This page explains both, how they are trained, and what t
 measured on MovieLens-1M. The rules are SPEC U-17 to U-21; the code is
 [`recommend/neural.py`](../src/medley_waters/recommend/neural.py).
 
+> Since v0.13 `sasrec` uses eSASRec blocks (gated, SwiGLU) and, above 50,000 items, a
+> sampled softmax with mixed negatives instead of gBCE; `layers: classic` gives the model
+> described here. See [recommend-advanced-how-it-works.md](recommend-advanced-how-it-works.md#6-esasrec-and-hstu).
+
 - [1. Using them](#1-using-them)
 - [2. Two-tower](#2-two-tower)
 - [3. SASRec and the gSASRec loss](#3-sasrec-and-the-gsasrec-loss)

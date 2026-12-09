@@ -209,27 +209,106 @@ class TwoTower(RecModel):
         return self.V
 
 
+def _blocks(kind: str, d: int, heads: int, n: int, dropout: float, max_len: int, torch):
+    """Transformer blocks over a (batch, length, d) sequence with a causal mask.
+
+    - classic: the pre-norm encoder layer of SASRec (attention + GELU feed-forward).
+    - ligr (eSASRec, U-28): pre-norm attention and SwiGLU feed-forward, each added back
+      through a learned sigmoid gate: h = h + F(norm(h)) * sigmoid(h W).
+    - hstu (Zhai et al. 2024, U-29): pointwise attention, silu(QK' + relative position
+      bias) / n instead of a softmax, and the output gated by a fourth projection U.
+    """
+    nn = torch.nn
+    F = torch.nn.functional
+
+    class Classic(nn.Module):
+        def __init__(self):
+            super().__init__()
+            layer = nn.TransformerEncoderLayer(d, heads, 4 * d, dropout, batch_first=True, norm_first=True,
+                                               activation="gelu")
+            self.enc = nn.TransformerEncoder(layer, n, enable_nested_tensor=False)
+
+        def forward(self, x, causal):
+            return self.enc(x, mask=causal)
+
+    class LiGR(nn.Module):
+        def __init__(self):
+            super().__init__()
+            hid = int(8 * d / 3)
+            self.n1, self.n2 = nn.LayerNorm(d), nn.LayerNorm(d)
+            self.attn = nn.MultiheadAttention(d, heads, dropout=dropout, batch_first=True)
+            self.g1, self.g2 = nn.Linear(d, d), nn.Linear(d, d)
+            self.up, self.down = nn.Linear(d, 2 * hid), nn.Linear(hid, d)
+            self.drop = nn.Dropout(dropout)
+
+        def forward(self, x, causal):
+            h = self.n1(x)
+            a = self.attn(h, h, h, attn_mask=causal, need_weights=False)[0]
+            x = x + self.drop(a) * torch.sigmoid(self.g1(x))
+            u, v = self.up(self.n2(x)).chunk(2, dim=-1)
+            return x + self.drop(self.down(F.silu(u) * v)) * torch.sigmoid(self.g2(x))
+
+    class HSTU(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.heads = heads
+            self.n1, self.n2 = nn.LayerNorm(d), nn.LayerNorm(d)
+            self.f1, self.f2 = nn.Linear(d, 4 * d), nn.Linear(d, d)
+            self.rab = nn.Parameter(torch.zeros(heads, max_len))  # bias per relative distance
+            self.drop = nn.Dropout(dropout)
+
+        def forward(self, x, causal):
+            B, L, _ = x.shape
+            u, v, q, k = F.silu(self.f1(self.n1(x))).chunk(4, dim=-1)
+            sh = lambda t: t.view(B, L, self.heads, d // self.heads).transpose(1, 2)  # noqa: E731
+            q, k, v = sh(q), sh(k), sh(v)
+            dist = (torch.arange(L, device=x.device)[:, None] - torch.arange(L, device=x.device)[None, :])
+            bias = self.rab[:, dist.clamp(0, self.rab.shape[1] - 1)]
+            w = F.silu(q @ k.transpose(-1, -2) / math.sqrt(d // self.heads) + bias[None]) / L
+            w = w.masked_fill(causal[None, None], 0.0)
+            y = (self.drop(w) @ v).transpose(1, 2).reshape(B, L, d)
+            return x + self.drop(self.f2(self.n2(y) * u))
+
+    block = {"classic": None, "ligr": LiGR, "hstu": HSTU}[kind]
+    if block is None:
+        return Classic()
+
+    class Stack(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.layers = nn.ModuleList([block() for _ in range(n)])
+
+        def forward(self, x, causal):
+            for layer in self.layers:
+                x = layer(x, causal)
+            return x
+
+    return Stack()
+
+
 class SASRec(RecModel):
     name = "sasrec"
     uses_order = True
     defaults = {"dim": 64, "blocks": 2, "heads": 2, "max_len": 200, "dropout": 0.2, "epochs": 200,
-                "batch_size": 128, "lr": 0.001, "loss": "auto", "negatives": 256, "gbce_t": 0.75,
-                "full_softmax_max_items": 50_000, "max_minutes": None}
-    LOSSES = ("auto", "softmax", "sampled", "gbce")
+                "batch_size": 128, "lr": 0.001, "layers": "ligr", "loss": "auto", "negatives": 256,
+                "inbatch_share": 0.5, "gbce_t": 0.75, "full_softmax_max_items": 50_000, "max_minutes": None}
+    LOSSES = ("auto", "softmax", "mixed", "sampled", "gbce")
+    LAYERS = ("ligr", "classic", "hstu")
+    LARGE_CATALOGUE_LOSS = "mixed"
 
     def _build(self, n_items, torch):
         nn = torch.nn
         d, L = int(self.params["dim"]), int(self.params["max_len"])
         p = self.params
+        if p["layers"] not in self.LAYERS:
+            raise ValueError(f"{self.name} layers must be one of {self.LAYERS}")
 
         class Net(nn.Module):
             def __init__(self):
                 super().__init__()
                 self.item = nn.Embedding(n_items + 1, d, padding_idx=0)  # 0 = padding
                 self.pos = nn.Embedding(L, d)
-                layer = nn.TransformerEncoderLayer(d, int(p["heads"]), 4 * d, float(p["dropout"]),
-                                                   batch_first=True, norm_first=True, activation="gelu")
-                self.enc = nn.TransformerEncoder(layer, int(p["blocks"]), enable_nested_tensor=False)
+                self.enc = _blocks(p["layers"], d, int(p["heads"]), int(p["blocks"]), float(p["dropout"]), L, torch)
                 self.norm = nn.LayerNorm(d)
                 self.drop = nn.Dropout(float(p["dropout"]))
                 nn.init.normal_(self.item.weight, std=0.05)
@@ -241,7 +320,7 @@ class SASRec(RecModel):
                 causal = torch.triu(torch.ones(n, n, dtype=torch.bool, device=seq.device), 1)
                 # causal mask only (as in SASRec): left padding is zeros, and a key-padding
                 # mask would leave all-padding rows with nothing to attend to (NaN)
-                h = self.enc(self.drop(x), mask=causal)
+                h = self.enc(self.drop(x), causal)
                 return self.norm(h)
 
         return Net()
@@ -282,7 +361,7 @@ class SASRec(RecModel):
         import torch
 
         if self.params["loss"] not in self.LOSSES:
-            raise ValueError(f"sasrec loss must be one of {self.LOSSES}")
+            raise ValueError(f"{self.name} loss must be one of {self.LOSSES}")
         dev = torch_device(device)
         self.device_used = "gpu" if dev == "cuda" else "cpu"
         torch.manual_seed(seed)
@@ -292,7 +371,7 @@ class SASRec(RecModel):
         self.seqs = self.sequences_from(X, times)
         loss = self.params["loss"]
         if loss == "auto":
-            loss = "softmax" if n_items <= int(self.params["full_softmax_max_items"]) else "gbce"
+            loss = "softmax" if n_items <= int(self.params["full_softmax_max_items"]) else self.LARGE_CATALOGUE_LOSS
         self.loss_used = loss
         train = [s for s in self.seqs if len(s) >= 2]
         net = self._build(n_items, torch).to(dev)
@@ -321,6 +400,17 @@ class SASRec(RecModel):
                 if loss == "softmax":
                     logits = hv @ net.item.weight[1:].T
                     out = torch.nn.functional.cross_entropy(logits, tv - 1)
+                elif loss == "mixed":
+                    # eSASRec: sampled softmax, negatives shared by the batch: part uniform,
+                    # part other positions' targets (in-batch, so popular items appear more)
+                    kb = min(int(k * float(self.params["inbatch_share"])), len(tv))
+                    negs = torch.cat([torch.as_tensor(rng.integers(1, n_items + 1, k - kb), device=dev),
+                                      tv[torch.as_tensor(rng.permutation(len(tv))[:kb], device=dev)]])
+                    neg_s = hv @ net.item(negs).T
+                    neg_s = neg_s.masked_fill(negs[None, :] == tv[:, None], -1e9)
+                    pos_s = (hv * net.item(tv)).sum(-1)
+                    logits = torch.cat([pos_s[:, None], neg_s], 1)
+                    out = torch.nn.functional.cross_entropy(logits, torch.zeros(len(tv), dtype=torch.long, device=dev))
                 else:
                     neg = torch.as_tensor(rng.integers(1, n_items + 1, (len(tv), k)), device=dev)
                     pos_s = (hv * net.item(tv)).sum(-1)
@@ -397,3 +487,11 @@ def build_side(content, user_features, user_ids, n_users: int, n_items: int, dim
             if r is not None:
                 users[code] = user_features.M[r]
     return SideInfo(items=items, users=users)
+
+
+class HSTU(SASRec):
+    """U-29: SASRec's training with HSTU blocks (Zhai et al. 2024, "Actions speak louder than
+    words"): pointwise attention without a softmax and a gated output. Opt-in (not in auto
+    mode): it is built for very long histories and large catalogues on GPUs."""
+    name = "hstu"
+    defaults = {**SASRec.defaults, "layers": "hstu", "dim": 64, "heads": 2, "blocks": 2}

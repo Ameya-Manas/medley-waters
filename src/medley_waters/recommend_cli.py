@@ -45,7 +45,8 @@ def cmd_train(args) -> int:
         positive_threshold=args.positive_threshold, algorithm=args.algorithm,
         candidates=_list(args.candidates) or None, params=params, k=args.k, metric=args.metric,
         split=args.split, test_size=args.test_size, tune=args.tune, item_text=args.item_text,
-        neural=args.neural,
+        neural=args.neural, repeats=args.repeats, stage2=args.stage2, genre_col=args.genre_col,
+        item_text_model=args.item_text_model,
         cold_weight=args.cold_weight, device=args.device, seed=args.seed,
         verbose=not (args.json or args.quiet), data_name=args.interactions)
     out = args.out or f"mw-models/{_slug(stem)}-recommender-{time.strftime('%Y%m%d-%H%M%S')}"
@@ -64,7 +65,10 @@ def cmd_train(args) -> int:
     if v.get("eval_users"):
         how = {"time": f"time split: trained on the past, tested on the latest {v['test_size']:.0%}",
                "last": "each user's latest liked item held out (next-item)",
-               "random": f"random {v['test_size']:.0%} of each user's interactions"}[v["scheme"]]
+               "random": f"random {v['test_size']:.0%} of each user's interactions"}[v["scheme"].split()[0]]
+        if (r.get("repeats") or {}).get("on"):
+            how += (f"; repeats on: already-had items can come back "
+                    f"({v.get('test_pairs_repeating_a_training_pair', 0):.0%} of test pairs are repeats)")
         print(f"Validation: {how}; {v['eval_users']:,} users evaluated")
         cols = ["algorithm", r["metric"], f"recall@{r['k']}", f"coverage@{r['k']}", "fit_seconds"]
         cols = list(dict.fromkeys(cols))
@@ -76,6 +80,21 @@ def cmd_train(args) -> int:
     print(f"\nChose {r['algorithm']} ({r['metric']} = {r['metrics'].get(r['metric'], float('nan')):.4f}"
           + (f"; popularity baseline {r['baseline'].get(r['metric'], float('nan')):.4f}" if r.get("baseline") else "")
           + "), refitted on all interactions.")
+    st = r.get("stage2")
+    if st:
+        est = st["estimates"]
+        parts = [f"{x} {est[x].get(r['metric'], 0):.4f}" for x in ("blend", "ranker") if est.get(x)]
+        print(f"Second stage (cross-fitted {r['metric']}): {', '.join(parts)}; best single "
+              f"{est['best_single']['algorithm']} {est['best_single'].get(r['metric'], 0):.4f}; "
+              f"chosen: {st['chosen']}")
+    if r.get("rerank_tradeoff"):
+        for dial, rows in r["rerank_tradeoff"].items():
+            cells = []
+            for row in rows:
+                extra = row.get(f"intra_list_diversity@{r['k']}") if dial == "diversity" else row.get(f"miscalibration@{r['k']}")
+                cells.append(f"{row[dial]:g}: {row.get(r['metric'], 0):.3f}/{extra if extra is not None else float('nan'):.3f}")
+            what = "variety" if dial == "diversity" else "genre mismatch"
+            print(f"--{dial} dial ({r['metric']}/{what}): " + ", ".join(cells))
     if r.get("cold_users"):
         cu = r["cold_users"]
         m = r["metric"]
@@ -117,16 +136,17 @@ def cmd_predict(args) -> int:
     cols = _list(args.columns) or None
     if args.columns is None and not args.out:
         cols = rec.display_columns() or None
-    excl = not args.include_seen
+    excl = False if args.include_seen else (True if args.exclude_seen else None)
+    dials = {"diversity": args.diversity, "calibrate": args.calibrate}
     if args.items:
-        df = rec.recommend(items=_list(args.items), k=args.k, exclude_seen=excl, with_columns=cols)
+        df = rec.recommend(items=_list(args.items), k=args.k, exclude_seen=excl, with_columns=cols, **dials)
     elif args.user:
         users = [u for v in args.user for u in _list(v)]
-        df = rec.recommend(users[0], k=args.k, exclude_seen=excl, with_columns=cols) if len(users) == 1 \
-            else rec.recommend_many(users, k=args.k, exclude_seen=excl, with_columns=cols)
+        df = rec.recommend(users[0], k=args.k, exclude_seen=excl, with_columns=cols, **dials) if len(users) == 1 \
+            else rec.recommend_many(users, k=args.k, exclude_seen=excl, with_columns=cols, **dials)
     elif args.users or args.all_users:
         users = _read_users(args.users, rec.user_col) if args.users else list(rec.user_ids)
-        df = rec.recommend_many(users, k=args.k, exclude_seen=excl, with_columns=cols)
+        df = rec.recommend_many(users, k=args.k, exclude_seen=excl, with_columns=cols, **dials)
     else:
         raise ValueError("Say who to recommend for: --user ID, --users FILE, --all-users or --items ID,ID")
     if args.json:
@@ -265,6 +285,17 @@ def add_recommend_parser(sub) -> None:
                    help="include the neural models two_tower and sasrec in auto mode "
                         "(default: env MW_NEURAL, else auto = yes). On a CPU each trains for at most "
                         "10 minutes")
+    t.add_argument("--repeats", choices=("auto", "on", "off"), default="auto",
+                   help="may items a user already had be recommended again (shops, music)? auto = on "
+                        "when 20%%+ of events repeat an earlier user-item pair (default auto)")
+    t.add_argument("--stage2", choices=("auto", "off", "blend", "ranker"), default="auto",
+                   help="second stage over the best models' top 100: a blend or a LightGBM ranker; "
+                        "auto keeps one only when it measures 1%% better (default auto)")
+    t.add_argument("--genre-col", help="item file column with genres/categories for --calibrate "
+                                       "(default: detected by name)")
+    t.add_argument("--item-text-model", help="embedding model for item texts, e.g. qwen3 "
+                                             "(Qwen/Qwen3-Embedding-0.6B) or any sentence-transformers name; "
+                                             "default bge-small")
     t.add_argument("--test-size", type=float, default=0.2, help="share held out for testing (default 0.2)")
     t.add_argument("--tune", type=int, default=0, metavar="N",
                    help="also try N random hyperparameter settings per algorithm")
@@ -288,7 +319,13 @@ def add_recommend_parser(sub) -> None:
     p.add_argument("--all-users", action="store_true", help="every user in the training data")
     p.add_argument("--items", help="comma-separated item ids: recommend for this history (anonymous)")
     p.add_argument("-k", type=int, default=10, help="items per user (default 10)")
-    p.add_argument("--include-seen", action="store_true", help="allow items the user already had")
+    p.add_argument("--include-seen", action="store_true", help="allow items the user already had "
+                                                                "(default for models trained with repeats on)")
+    p.add_argument("--exclude-seen", action="store_true", help="never repeat items the user already had")
+    p.add_argument("--diversity", type=float, default=0.0,
+                   help="0..1: trade accuracy for variety within each list (MMR; default 0)")
+    p.add_argument("--calibrate", type=float, default=0.0,
+                   help="0..1: match each list's genres to the user's history (default 0)")
     p.add_argument("--columns", help="item file columns to add (default on screen: the title)")
     p.add_argument("-o", "--out", help="write a file (CSV, Parquet, JSON, JSONL; '-' = stdout)")
     p.add_argument("--json", action="store_true")

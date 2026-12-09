@@ -82,8 +82,20 @@ class ItemContent:
         return {"method": self.method, "model": self.model, "items_described": int(self.has.sum())}
 
 
+EMBEDDER_ALIASES = {"qwen3": "Qwen/Qwen3-Embedding-0.6B", "qwen3-4b": "Qwen/Qwen3-Embedding-4B",
+                    "qwen3-8b": "Qwen/Qwen3-Embedding-8B"}
+
+
+def resolve_embedder(name: Optional[str]) -> Optional[str]:
+    """U-30: an embedding model for item texts by short name (qwen3) or any
+    sentence-transformers name; None = the default (bge-small, SPEC N)."""
+    if not name:
+        return None
+    return EMBEDDER_ALIASES.get(str(name).lower(), str(name))
+
+
 def build_item_content(df: pd.DataFrame, id_col: str, code_of: dict[str, int], n_items: int,
-                       method: str = "auto") -> Optional[ItemContent]:
+                       method: str = "auto", model: Optional[str] = None) -> Optional[ItemContent]:
     if method not in ITEM_TEXT:
         raise ValueError(f"item_text must be one of {ITEM_TEXT}, got {method!r}")
     if method == "off" or df is None or len(df.columns) < 2:
@@ -97,12 +109,13 @@ def build_item_content(df: pd.DataFrame, id_col: str, code_of: dict[str, int], n
     texts = item_texts(df, id_col).tolist()
     from ..text.embed import embeddings_installed
 
+    model = resolve_embedder(model)
     if method == "auto":
-        method = "embeddings" if embeddings_installed() and len(texts) <= MAX_AUTO_EMBED_ITEMS else "tfidf"
+        method = "embeddings" if embeddings_installed() and (model or len(texts) <= MAX_AUTO_EMBED_ITEMS) else "tfidf"
     if method == "embeddings":
         from ..text.embed import default_model, embed
 
-        name = default_model()
+        name = model or default_model()
         vecs = embed(texts, name)
         full = np.zeros((n_items, vecs.shape[1]), dtype=np.float32)
         full[codes] = vecs
