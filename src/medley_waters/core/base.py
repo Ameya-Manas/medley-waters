@@ -28,6 +28,7 @@ if TYPE_CHECKING:
 
 log = logging.getLogger("medley_waters")
 MODEL_FILE = "model.pkl"
+DEFAULT_MAX_ROUNDS = 5000  # SPEC B-1: the most boosting rounds early stopping may reach
 
 
 class Estimator(abc.ABC):
@@ -124,6 +125,14 @@ class SklearnStyleEstimator(Estimator):
         # SPEC N-1: "tfidf" (D-3), "embeddings" or "both"; "auto" is resolved by auto_train
         self.text_features = "tfidf" if text_features in (None, "auto") else text_features
         self.embedding_model = embedding_model
+        # SPEC B-1: early stopping for gradient-boosted trees. Taken out of the params, which
+        # go to the library's constructor.
+        self.es_library = getattr(spec, "early_stopping", "") or ""
+        self.early_stopping = bool(self.params.pop("early_stopping", True)) if self.es_library else False
+        self.max_rounds = int(self.params.pop("max_rounds", DEFAULT_MAX_ROUNDS)) if self.es_library else None
+        self.best_rounds_ = None
+        self.native_categorical = bool(getattr(spec, "native_categorical", False))  # SPEC B-3
+        self.cat_features_: list[int] = []
         self.builder_ = None
         self.model_ = None
         self.prep_ = None
@@ -162,13 +171,33 @@ class SklearnStyleEstimator(Estimator):
             from ..data.features import feature_options
 
             skew = feature_options(getattr(self, "feature_engineering", True))["skew"]
+            native = getattr(self, "native_categorical", False)
             self.prep_ = build_preprocessor(
                 self.schema_, needs_scaling=self.needs_scaling, accepts_sparse=self.accepts_sparse,
                 skew_fix=skew, text_features=getattr(self, "text_features", "tfidf"),
                 embedding_model=getattr(self, "embedding_model", None),
+                native_categorical=native,
             )
-            return self.prep_.fit_transform(X)
-        return self.prep_.transform(X) if self.prep_ is not None else X
+            out = self.prep_.fit_transform(X)
+            self.cat_features_ = []
+            if native and "categorical" in getattr(self.prep_, "output_indices_", {}):
+                sl = self.prep_.output_indices_["categorical"]
+                self.cat_features_ = list(range(sl.start, sl.stop))
+            return self._native_frame(out)
+        return self._native_frame(self.prep_.transform(X)) if self.prep_ is not None else X
+
+    def _native_frame(self, Xt):
+        """SPEC B-3: categories as strings and every other feature as a float, in a
+        DataFrame, so CatBoost encodes the categories itself."""
+        cats = getattr(self, "cat_features_", None)
+        if not cats:
+            return Xt
+        df = pd.DataFrame(np.asarray(Xt, dtype=object))
+        df.columns = [f"f{i}" for i in range(df.shape[1])]
+        cat_cols = set(cats)
+        for i, c in enumerate(df.columns):
+            df[c] = df[c].astype(str) if i in cat_cols else pd.to_numeric(df[c], errors="coerce")
+        return df
 
     def _encode_y(self, y):
         from .targets import TargetEncoder
@@ -208,13 +237,28 @@ class SklearnStyleEstimator(Estimator):
             return "cpu"
         return "gpu"
 
-    def _make(self, device: str):
+    def _make(self, device: str, overrides: Optional[dict[str, Any]] = None):
+        extra = dict(overrides or {})
+        if getattr(self, "cat_features_", None):
+            extra.setdefault("cat_features", list(self.cat_features_))
         if device == "gpu" and self.gpu.factory:
             cls = import_path(self.gpu.factory)
-            return self._wrap(cls(**_accepted(cls, {**self.params, **self.gpu.params})))
+            return self._wrap(cls(**_accepted(cls, {**self.params, **self.gpu.params, **extra})))
         cls = import_path(self.factory) if isinstance(self.factory, str) else self.factory
-        params = {**self.params, **(self.gpu.params if device == "gpu" else {})}
+        params = {**self.params, **(self.gpu.params if device == "gpu" else {}), **extra}
         return self._wrap(cls(**params))
+
+    def _fit_on(self, device: str, Xt, yt):
+        """Build and fit the library model on one device. Gradient-boosted trees choose
+        their number of rounds by early stopping (SPEC B-1)."""
+        if yt is not None and getattr(self, "early_stopping", False):
+            from ..algorithms.boosting import fit_with_early_stopping, can_early_stop
+
+            if can_early_stop(self, yt):
+                return fit_with_early_stopping(self, device, Xt, yt)
+        model = self._make(device)
+        model.fit(Xt, yt)
+        return model
 
     def _wrap(self, model):
         """SPEC C-2: one model per label for algorithms without native multi-label."""
@@ -231,8 +275,7 @@ class SklearnStyleEstimator(Estimator):
         device = self._resolve_device()
         if device == "gpu":
             try:
-                self.model_ = self._make("gpu")
-                self.model_.fit(Xt, yt)
+                self.model_ = self._fit_on("gpu", Xt, yt)
                 self.device_used_ = "gpu"
                 return self
             except Exception as exc:  # SPEC H-4: never fail only because of the GPU
@@ -240,8 +283,7 @@ class SklearnStyleEstimator(Estimator):
                     raise
                 self.device_note_ = f"GPU fit failed, fell back to CPU: {exc}"[:300]
                 log.warning(self.device_note_)
-        self.model_ = self._make("cpu")
-        self.model_.fit(Xt, yt)
+        self.model_ = self._fit_on("cpu", Xt, yt)
         self.device_used_ = "cpu"
         return self
 

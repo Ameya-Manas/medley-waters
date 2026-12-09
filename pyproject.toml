@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "medley-waters"
-version = "0.14.0"
+version = "0.15.0"
 description = "ML Algo Junction: pick the algorithm that fits your application; train and serve it on Ray."
 requires-python = ">=3.10"
 dependencies = [
@@ -16,6 +16,8 @@ dependencies = [
   "pyarrow",
   "cloudpickle",
   "fsspec",
+  # Guided hyperparameter search (SPEC T-7): Optuna's TPE through Ray Tune
+  "optuna>=4.0",
   # Neural tabular models, part of the core (SPEC M). On Linux pip's default torch is the
   # CUDA build; a CPU-only machine can install torch from the PyTorch CPU index first.
   "torch>=2.3",

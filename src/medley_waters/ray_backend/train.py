@@ -13,6 +13,7 @@ Distributed tier (Ray Dataset, files, or data above the memory limit): see
 from __future__ import annotations
 
 import tempfile
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Optional
@@ -34,8 +35,11 @@ from .validation import (fold_predictions, groups_from, make_splits, oof_columns
                          summarize_folds, take)
 
 OOF_FILE = "oof.npy"
+FOLDS_DIR = "folds"
+FINAL_MODES = ("refit", "bag")
 
 DEFAULT_MEMORY_LIMIT = 2 * 1024**3  # 2 GB (SPEC D-6)
+CPU_RELEASE_WAIT_S = 2.0
 
 
 @dataclass
@@ -49,6 +53,10 @@ class TuneOptions:
     cpus_per_trial: float = 1
     gpus_per_trial: Optional[float] = None  # None = 1 when a GPU is usable, else 0 (SPEC H-3)
     time_budget_s: Optional[float] = None
+    # SPEC T-7: "auto" = "tpe" when Optuna is installed, else "random". "tpe" (Optuna's
+    # Tree-structured Parzen Estimator) learns from finished trials which regions score
+    # well; "random" samples independently. Both evaluate the default settings first.
+    search: str = "auto"
     extra: dict[str, Any] = field(default_factory=dict)  # passed to tune.TuneConfig
 
 
@@ -70,10 +78,12 @@ def _cv_trial(config: dict[str, Any], spec: AlgorithmSpec, build_opts: dict, dat
     the out-of-fold predictions for ensembling (V-4)."""
     X, y, encoder = data["X"], data["y"], data["encoder"]
     oof = np.zeros((_rows(X), oof_columns(spec.paradigm, encoder)))
-    fold_scores, est = [], None
+    fold_scores, est, fold_models = [], None, []
     for tr, va in data["splits"]:
         est = build_estimator(spec, config, build_opts)
         est.fit(take(X, tr), take(y, tr))
+        if data.get("keep_folds"):
+            fold_models.append(est)
         X_va, y_va = take(X, va), take(y, va)
         fold_scores.append(evaluate(spec.paradigm, est, X_va, y_va, data.get("extra", ())))
         oof[va] = fold_predictions(est, X_va, encoder)
@@ -81,6 +91,8 @@ def _cv_trial(config: dict[str, Any], spec: AlgorithmSpec, build_opts: dict, dat
     with tempfile.TemporaryDirectory() as tmp:
         est.save(tmp)  # last fold's model, used only when refit=False
         np.save(Path(tmp) / OOF_FILE, oof)
+        for i, fold_est in enumerate(fold_models):  # SPEC V-6: final="bag"
+            fold_est.save(Path(tmp) / FOLDS_DIR / str(i))
         tune.report({**scores, "gpu": float(est.device_used_ == "gpu")},
                     checkpoint=tune.Checkpoint.from_directory(tmp))
 
@@ -109,7 +121,22 @@ def build_estimator(spec: AlgorithmSpec, params: dict, build_opts: dict) -> Esti
         from ..text.embed import install
 
         install(ray.get(cache) if isinstance(cache, ray.ObjectRef) else cache)
+    threads = getattr(spec, "threads_param", "")
+    if threads and threads not in params:  # SPEC B-2: every CPU the Ray task holds
+        n = assigned_cpus()
+        if n:
+            params = {**params, threads: n}
     return spec.build(params, **opts)
+
+
+def assigned_cpus() -> int:
+    """Whole CPUs Ray assigned to the current task or actor; 0 outside Ray."""
+    try:
+        if not ray.is_initialized():
+            return 0
+        return max(1, int(ray.get_runtime_context().get_assigned_resources().get("CPU", 0)))
+    except Exception:
+        return 0
 
 
 def refit_resources(spec: AlgorithmSpec, build_opts: dict) -> dict:
@@ -117,20 +144,30 @@ def refit_resources(spec: AlgorithmSpec, build_opts: dict) -> dict:
     CPUs a heavy model asks for (SPEC N-7)."""
     gpu = (build_opts.get("device", "auto") != "cpu" and bool(spec.gpu and spec.gpu.installed)
            and cluster_gpus() > 0)
-    return {"num_gpus": 1 if gpu else 0, "num_cpus": trial_cpus(spec)}
+    return {"num_gpus": 1 if gpu else 0, "num_cpus": trial_cpus(spec, single=True)}
 
 
-def trial_cpus(spec: AlgorithmSpec, requested: float = 1) -> float:
+def trial_cpus(spec: AlgorithmSpec, requested: float = 1, single: bool = False) -> float:
     """CPUs per trial. A model that declares ``whole_node`` (a language model) gets the
     CPUs of the largest node that are free now (all of them on an idle machine), since its
-    threads would otherwise be capped at one. Asking only for free CPUs means a serving
-    replica or another job holding some never leaves the trial waiting forever."""
-    if not getattr(spec, "whole_node", False):
+    threads would otherwise be capped at one. So does a multi-threaded model (boosted
+    trees, SPEC B-2) when it is the only trial (``single``: a plain fit or a refit): a
+    search runs many one-CPU trials side by side instead. Asking only for free CPUs means
+    a serving replica or another job holding some never leaves the trial waiting forever."""
+    whole = getattr(spec, "whole_node", False) or (single and bool(getattr(spec, "threads_param", "")))
+    if not whole:
         return requested
     try:
         node_cpus = [n["Resources"].get("CPU", 0) for n in ray.nodes() if n.get("Alive")]
+        most = max(node_cpus) if node_cpus else 1
         free = int(ray.available_resources().get("CPU", 0))
-        return max(requested, min(max(node_cpus) if node_cpus else 1, free))
+        # Ray Tune releases a finished trial's CPUs a moment after fit() returns: wait
+        # briefly for them rather than give a refit one thread.
+        deadline = time.monotonic() + CPU_RELEASE_WAIT_S
+        while free < most and time.monotonic() < deadline:
+            time.sleep(0.1)
+            free = int(ray.available_resources().get("CPU", 0))
+        return max(requested, min(most, free))
     except Exception:
         return requested
 
@@ -171,6 +208,7 @@ def train(
     validation_size: float = 0.2,
     validation_data: Optional[tuple[Any, Any]] = None,
     refit: bool = True,
+    final: str = "refit",
     distributed: Optional[bool] = None,
     num_workers: Optional[int] = None,
     memory_limit_bytes: int = DEFAULT_MEMORY_LIMIT,
@@ -210,8 +248,14 @@ def train(
                   or "both" (SPEC N-1). "auto" = tfidf here; auto_train chooses on held-out
                   data (N-2)
     embedding_model  sentence-embedding model for text_features (default bge-small-en-v1.5)
+    final         the model returned after cross-validation (SPEC V-5, V-6): "refit" (default)
+                  trains the best configuration once more on all rows; "bag" keeps the k
+                  fold models and averages their predictions. "bag" needs CV; with a
+                  holdout it falls back to "refit"
     """
     paradigm = Paradigm.parse(paradigm)
+    if final not in FINAL_MODES:
+        raise ValueError(f"Unknown final {final!r}; options: {FINAL_MODES}")
     spec = REGISTRY.get(paradigm, algorithm)
     spec.build()  # fail fast on a missing optional dependency, before starting Ray
     policy = device_policy(device)
@@ -294,6 +338,7 @@ def train(
         data = {"X": X, "y": y, "splits": splits,
                 "encoder": TargetEncoder().fit(y, paradigm.value)}
         validation = {"scheme": "cv", "folds": n_folds, "grouped": group_values is not None}
+        data["keep_folds"] = final == "bag"
     elif validation_data is not None:
         X_tr, y_tr = X, y
         X_val, y_val = validation_data
@@ -324,11 +369,17 @@ def train(
         )
         space = {**search, **params}  # fixed params win over the search space
 
+    search_alg = None
+    if tune_options is not None and space != dict(params) and "search_alg" not in opts.extra:
+        search_alg = make_search_alg(opts.search, space, {**spec.default_params, **params},
+                                     metric, mode, random_state)
+
     trainable = tune.with_resources(
         tune.with_parameters(
             _trial, spec=spec, build_opts=build_opts, data=data,
         ),
-        {"cpu": trial_cpus(spec, opts.cpus_per_trial), "gpu": gpus_per_trial},
+        {"cpu": trial_cpus(spec, opts.cpus_per_trial, single=tune_options is None),
+         "gpu": gpus_per_trial},
     )
     tuner = tune.Tuner(
         trainable,
@@ -338,7 +389,7 @@ def train(
             # nothing to search (a pretrained model, SPEC M-2): one trial, not N identical ones
             num_samples=opts.num_samples if space != dict(params) or tune_options is None else 1,
             max_concurrent_trials=opts.max_concurrent_trials,
-            time_budget_s=opts.time_budget_s, **opts.extra,
+            time_budget_s=opts.time_budget_s, search_alg=search_alg, **opts.extra,
         ),
         run_config=tune.RunConfig(
             name=f"mw-{paradigm.value}-{algorithm}", storage_path=storage_path, verbose=verbose,
@@ -358,11 +409,23 @@ def train(
     if n_folds and best.checkpoint:
         with best.checkpoint.as_directory() as ckpt:
             oof = np.load(Path(ckpt) / OOF_FILE)
-    if refit:
+    if final == "bag":
+        validation["final"] = "bag" if n_folds else "refit"
+        if not n_folds:
+            validation["final_note"] = "bag needs cross-validation; refit on all rows instead"
+    if final == "bag" and n_folds:  # SPEC V-6: average the fold models, no refit
+        from ..core.targets import TargetEncoder
+        from .ensemble import FoldBagEstimator
+
+        with best.checkpoint.as_directory() as ckpt:
+            fold_dirs = sorted((Path(ckpt) / FOLDS_DIR).iterdir(), key=lambda p: int(p.name))
+            members = [Estimator.load(d) for d in fold_dirs]
+        estimator = FoldBagEstimator(members, algorithm, TargetEncoder().fit(y, paradigm.value))
+    elif refit:
         X_all, y_all = (X, y) if n_folds else (_concat(X_tr, X_val), _concat(y_tr, y_val))
         estimator = cloudpickle.loads(ray.get(
             _refit.options(num_gpus=gpus_per_trial,
-                           num_cpus=trial_cpus(spec, opts.cpus_per_trial)).remote(
+                           num_cpus=trial_cpus(spec, opts.cpus_per_trial, single=True)).remote(
                 spec, best.config, build_opts, X_all, y_all
             )
         ))
@@ -385,6 +448,67 @@ def train(
     if explain and refit:
         add_importance(model, X, None)
     return model
+
+
+SEARCHES = ("auto", "tpe", "random")
+
+
+def resolve_search(search: str) -> str:
+    """SPEC T-7: "tpe" or "random"."""
+    if search not in SEARCHES:
+        raise ValueError(f"Unknown search {search!r}; options: {SEARCHES}")
+    if search == "auto":
+        import importlib.util
+
+        return "tpe" if importlib.util.find_spec("optuna") is not None else "random"
+    return search
+
+
+def seed_point(space: dict[str, Any], defaults: dict[str, Any]) -> dict[str, Any]:
+    """SPEC T-7: the first configuration a search evaluates. For each searched setting:
+    the algorithm's default when it lies in the searched range, else the middle of the
+    range (geometric middle on a log scale) or the first choice."""
+    from ray.tune.search.sample import Categorical, Domain, Float, Integer
+
+    point = {}
+    for key, dom in space.items():
+        if not isinstance(dom, Domain):
+            continue
+        d = defaults.get(key, None)
+        if isinstance(dom, Categorical):
+            point[key] = d if key in defaults and d in dom.categories else dom.categories[0]
+        elif isinstance(dom, (Float, Integer)):
+            lo, hi = dom.lower, dom.upper
+            top = hi - 1 if isinstance(dom, Integer) else hi  # randint excludes its upper bound
+            ok = isinstance(d, (int, float)) and not isinstance(d, bool) and lo <= d <= top
+            if ok:
+                point[key] = int(d) if isinstance(dom, Integer) else float(d)
+            else:
+                log = type(dom.get_sampler()).__name__ == "LogUniform"
+                mid = float(np.sqrt(lo * top)) if log and lo > 0 else (lo + top) / 2
+                point[key] = int(round(mid)) if isinstance(dom, Integer) else mid
+        else:  # an unknown domain: let the search sample it, so no seed point
+            return {}
+    return point
+
+
+def make_search_alg(search: str, space: dict[str, Any], defaults: dict[str, Any], metric: str,
+                    mode: str, random_state: int = 0):
+    """Ray Tune search algorithm for SPEC T-7: Optuna TPE or random sampling, both starting
+    from the default settings."""
+    kind = resolve_search(search)
+    point = seed_point(space, defaults)
+    points = [point] if point else None
+    if kind == "tpe":
+        import optuna
+        from ray.tune.search.optuna import OptunaSearch
+
+        optuna.logging.set_verbosity(optuna.logging.WARNING)
+
+        return OptunaSearch(points_to_evaluate=points, seed=random_state)  # metric/mode: TuneConfig
+    from ray.tune.search.basic_variant import BasicVariantGenerator
+
+    return BasicVariantGenerator(points_to_evaluate=points, random_state=random_state)
 
 
 def text_build_opts(X, text_features: Optional[str], embedding_model: Optional[str],
