@@ -227,19 +227,30 @@ people). With Ollama 7-8B or an API model, measure it on your data with
 `--reranker Qwen/Qwen3-Reranker-0.6B` and `--embedder Qwen/Qwen3-Embedding-0.6B` now work
 (the reranker scores P("yes") from the model's answer to "does this passage meet the
 query?", as its model card describes; the embedder gets its query instruction). Measured
-on BEIR SciFact against the defaults (`benchmarks/rag_models.py`, first 100 test queries):
+on BEIR SciFact against the defaults (`benchmarks/rag_models.py`, first 50 test queries):
 
-| setup | nDCG@10 | recall@1 | recall@10 | MRR@10 |
-|---|---|---|---|---|
-| dense bge-small | 0.725 | 0.588 | 0.845 | 0.696 |
-| hybrid BM25 + bge-small, no reranker | 0.780 | 0.643 | 0.907 | 0.750 |
-| hybrid + bge-reranker-base (default) | 0.752 | 0.616 | 0.869 | 0.722 |
-| hybrid + Qwen3-Reranker-0.6B | QWEN_RERANK |
+| setup | nDCG@10 | recall@1 | recall@10 | MRR@10 | s / query (CPU) |
+|---|---|---|---|---|---|
+| dense bge-small | 0.782 | 0.659 | 0.906 | 0.751 | 0.04 |
+| hybrid BM25 + bge-small, no reranker | 0.847 | 0.749 | 0.921 | 0.834 | 0.02 |
+| hybrid + bge-reranker-base (default) | 0.796 | 0.665 | 0.894 | 0.770 | 8.2 |
+| hybrid + Qwen3-Reranker-0.6B | not finished | | | | over 70 |
+
+Two findings. First, Qwen3-Reranker-0.6B is impractical on a CPU: it reads every
+candidate as a 0.6B-parameter language model, and 50 queries had not finished after an
+hour (over 70 s per query, against 8 s for bge-reranker-base). It needs a GPU; the
+[independent comparison](https://arxiv.org/abs/2610.32318) that put it at 56.1 average
+nDCG@10 over ten collections is the number to check there. Second, on these 50 SciFact
+queries the default cross-encoder *lowered* nDCG@10 (0.847 -> 0.796); on the full 300
+queries in the ColBERT work it was also below the ColBERT reranker (0.717 vs 0.739).
+SciFact is scientific claims, far from the web questions bge-reranker was trained on, so
+this is one data set, not a verdict; but it is a reason to run `mw rag eval
+--reranker none` on your own documents.
 
 Qwen3-Embedding-0.6B was not measured on this CPU: indexing the 5,183 abstracts was on
 course for about 75 minutes (bge-small: about 4). On a GPU it is a reasonable
 `--embedder` to try (it beat bge for new-item text in the recommendation work, see
-`docs/recommend-advanced-how-it-works.md`).
+`docs/recommend-advanced-how-it-works.md`). Defaults stay as they are.
 
 ## What we chose not to build, and why
 
@@ -268,7 +279,7 @@ python benchmarks/agentic_rag.py agent --data data --work work --questions 12 \
 python benchmarks/agentic_rag.py decompose --data data --work work --questions 60
 python benchmarks/agentic_rag.py abstain --data data --work work --questions 15
 python benchmarks/agentic_rag.py fullcontext --articles Amazon_rainforest --data data --work work --questions 15
-python benchmarks/rag_models.py --data data/scifact --work work/scifact --queries 100
+python benchmarks/rag_models.py --data data/scifact --work work/scifact --queries 50
 ```
 
 With a GPU, or `--llm ollama:qwen3.5:4b` / `--llm anthropic`, the same scripts measure a
