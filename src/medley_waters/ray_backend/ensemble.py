@@ -168,6 +168,49 @@ class EnsembleEstimator(Estimator):
         return self.encoder.inverse(self.predict_encoded(X))
 
 
+class FoldBagEstimator(EnsembleEstimator):
+    """The k models cross-validation trained, one per fold, averaged (SPEC V-6).
+
+    Each saw (k-1)/k of the rows, and together they saw every row k-1 times. Averaging
+    them smooths their individual errors, like a small bagging ensemble, at k times the
+    prediction cost of one model. No refit on all rows is needed.
+    """
+
+    def __init__(self, members: list[Estimator], algorithm: str, encoder: TargetEncoder) -> None:
+        k = len(members)
+        super().__init__(members, [algorithm] * k, "average", np.full(k, 1 / k), None, encoder)
+        self.algorithm = algorithm
+        self.target_ = encoder  # a fold may not have seen every class
+
+    @property
+    def summary(self) -> None:  # a single algorithm, not an ensemble (info()["validation"])
+        return None
+
+    @property
+    def folds(self) -> int:
+        return len(self.members)
+
+    @property
+    def target_transform(self):
+        return getattr(self.members[0], "target_transform", None)
+
+    @property
+    def builder_(self):
+        return getattr(self.members[0], "builder_", None)
+
+    @property
+    def text_features(self):
+        return getattr(self.members[0], "text_features", "tfidf")
+
+    @property
+    def embedding_model(self):
+        return getattr(self.members[0], "embedding_model", None)
+
+    @property
+    def device_note_(self):
+        return getattr(self.members[0], "device_note_", None)
+
+
 @ray.remote
 def _refit_member(spec, params: dict, build_opts: dict, X, y) -> bytes:
     from .train import build_estimator
@@ -176,9 +219,11 @@ def _refit_member(spec, params: dict, build_opts: dict, X, y) -> bytes:
 
 
 def build_ensemble(paradigm: Paradigm, candidates: list[TrainedModel], X, y, *, metric: str,
-                   build_opts: dict, random_state: int = 0,
-                   extra=()) -> Optional[tuple[TrainedModel, dict]]:
+                   build_opts: dict, random_state: int = 0, extra=(),
+                   refit_members: bool = True) -> Optional[tuple[TrainedModel, dict]]:
     """Combine candidates that carry OOF predictions; refit members on all data in parallel.
+    With ``refit_members=False`` the candidates' own estimators are used as they are (their
+    fold-model averages, SPEC V-6).
 
     Returns (ensemble model, choice details), or None when fewer than two candidates
     have OOF predictions.
@@ -201,10 +246,13 @@ def build_ensemble(paradigm: Paradigm, candidates: list[TrainedModel], X, y, *, 
 
     from .train import refit_resources
 
-    specs = [REGISTRY.get(paradigm, m.algorithm) for m in members]
-    refs = [_refit_member.options(**refit_resources(spec, build_opts)).remote(
-                spec, m.params, build_opts, X, y) for spec, m in zip(specs, members)]
-    fitted = [cloudpickle.loads(b) for b in ray.get(refs)]
+    if refit_members:
+        specs = [REGISTRY.get(paradigm, m.algorithm) for m in members]
+        refs = [_refit_member.options(**refit_resources(spec, build_opts)).remote(
+                    spec, m.params, build_opts, X, y) for spec, m in zip(specs, members)]
+        fitted = [cloudpickle.loads(b) for b in ray.get(refs)]
+    else:
+        fitted = [m.estimator for m in members]
     est = EnsembleEstimator(fitted, [m.algorithm for m in members], choice["method"],
                             weights, choice["meta"], encoder)
     # OOF predictions of the chosen combiner (stack: its inner cross-validation), used

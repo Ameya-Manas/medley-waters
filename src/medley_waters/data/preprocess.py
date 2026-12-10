@@ -108,8 +108,11 @@ class SkewLog(BaseEstimator, TransformerMixin):
 def build_preprocessor(
     schema: dict[str, str], *, needs_scaling: bool, accepts_sparse: bool, skew_fix: bool = False,
     text_features: str = "tfidf", embedding_model: str | None = None,
+    native_categorical: bool = False,
 ) -> ColumnTransformer:
-    """text_features: "tfidf" (D-3), "embeddings" or "both" (SPEC N-1)."""
+    """text_features: "tfidf" (D-3), "embeddings" or "both" (SPEC N-1).
+    native_categorical: categories stay strings for a model that encodes them itself
+    (CatBoost, SPEC B-3); missing values become the category "__missing__"."""
     by_type: dict[str, list[str]] = {}
     for col, t in schema.items():
         by_type.setdefault(t, []).append(col)
@@ -132,7 +135,10 @@ def build_preprocessor(
         if needs_scaling:
             dt.append(StandardScaler())
         parts.append(("datetime", make_pipeline(*dt), by_type["datetime"]))
-    if by_type.get("categorical"):
+    if by_type.get("categorical") and native_categorical:
+        parts.append(("categorical", FunctionTransformer(_as_str, feature_names_out="one-to-one"),
+                      by_type["categorical"]))
+    elif by_type.get("categorical"):
         if needs_scaling:
             enc = OneHotEncoder(handle_unknown="infrequent_if_exist", min_frequency=5,
                                 max_categories=100, sparse_output=accepts_sparse)

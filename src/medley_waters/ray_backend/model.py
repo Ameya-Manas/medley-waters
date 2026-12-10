@@ -190,6 +190,7 @@ class TrainedModel:
             "text_features": _text_features(self.estimator),
             "text_check": self.text_check,
             "params": self.params,
+            "early_stopping": _early_stopping(self.estimator),
             "metrics": self.metrics,
             "features": self.estimator.feature_names_,
             "schema": self.estimator.schema_,
@@ -252,6 +253,15 @@ class TrainedModel:
             target_profile=meta.get("target_profile"), feature_check=meta.get("feature_check"),
             text_check=meta.get("text_check"), versions=meta.get("versions", {}),
         )
+
+
+def _early_stopping(est) -> Any:
+    """SPEC B-1: rounds chosen by early stopping; a list for fold averages and ensembles."""
+    members = getattr(est, "members", None)
+    if members is not None:
+        parts = [_early_stopping(m) for m in members]
+        return parts if any(p is not None for p in parts) else None
+    return getattr(est, "early_stopping_info_", None)
 
 
 def _member_transform(est) -> Optional[str]:

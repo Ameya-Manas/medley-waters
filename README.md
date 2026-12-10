@@ -111,6 +111,17 @@ TabM up to 20,000 rows, so runs stay bounded (100k and 1M rows with a GPU). `--n
 adds them whatever the size, `--neural off` leaves them out, and `--algorithm tabicl`
 or `--algorithm tabm` trains one alone.
 
+Gradient-boosted trees (LightGBM, XGBoost and CatBoost, all in auto mode with the
+`boosting` extra) choose their own number of trees by early stopping on a slice of their
+training rows, use every CPU when they train alone, and CatBoost encodes categorical
+columns itself. Two options change what training does with them:
+
+- `--tune N` starts from the default settings and then lets Optuna's TPE pick the next
+  settings to try from the scores so far (`--search random` for plain random sampling).
+- `--final bag` keeps the 5 models cross-validation already trained and averages them,
+  instead of training once more on all rows. Often slightly more accurate, 5 times slower
+  to predict. See [docs/tabular-how-it-works.md](docs/tabular-how-it-works.md).
+
 Example (Kaggle House Prices, scored on RMSE of log price):
 
 ```bash

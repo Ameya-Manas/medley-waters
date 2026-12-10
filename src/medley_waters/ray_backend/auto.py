@@ -25,9 +25,10 @@ from .validation import scores_from_oof
 
 LINEAR_TUNE_SAMPLES = 20  # linear models have one or two hyperparameters
 
-SHORTLIST = {
-    Paradigm.CLASSIFICATION: ["logistic_regression", "random_forest", "lightgbm", "xgboost"],
-    Paradigm.REGRESSION: ["ridge", "random_forest", "lightgbm", "xgboost"],
+SHORTLIST = {  # each is skipped when its library is not installed
+    Paradigm.CLASSIFICATION: ["logistic_regression", "random_forest", "lightgbm", "xgboost",
+                              "catboost"],
+    Paradigm.REGRESSION: ["ridge", "random_forest", "lightgbm", "xgboost", "catboost"],
 }
 # Extra regression candidates, added only when the target's shape calls for them (SPEC G-2)
 LOSS_CANDIDATES = {
@@ -85,7 +86,7 @@ def feature_check(paradigm: Paradigm, X, y, *, metric: str, available: set[str],
     if not groups or not refs:
         return given, None
 
-    opts = {k: v for k, v in train_kwargs.items() if k != "feature_engineering"}
+    opts = {k: v for k, v in train_kwargs.items() if k not in ("feature_engineering", "final")}
 
     def score(fe: dict) -> dict[str, float]:
         out = {}
@@ -146,7 +147,8 @@ def text_check(paradigm: Paradigm, X, y, *, metric: str, available: set[str],
     refs = [n for n in (tree, LINEAR_REFERENCE[paradigm]) if n and n in available]
     if not refs:
         return "tfidf", None
-    opts = {k: v for k, v in train_kwargs.items() if k not in ("text_features", "embedding_model")}
+    opts = {k: v for k, v in train_kwargs.items()
+            if k not in ("text_features", "embedding_model", "final")}
 
     def score(tf: str) -> dict[str, float]:
         return {name: float(train(paradigm, name, X, y, refit=False, metric=metric,
@@ -201,6 +203,7 @@ def auto_train(
     ensemble_size: int = 3,
     text_model: Optional[str | bool] = None,
     neural: Any = None,
+    search: str = "auto",
     **train_kwargs: Any,
 ) -> tuple[TrainedModel, pd.DataFrame]:
     """Compare a shortlist, optionally tune the winner, optionally ensemble the top
@@ -215,6 +218,7 @@ def auto_train(
     neural        neural tabular models TabICL and TabM (SPEC M-4): "auto" adds each one up
                   to its row limit, "on" adds them whatever the size, "off" never. None
                   (default): env MW_NEURAL, else "auto"
+    search        how tune_samples picks settings (SPEC T-7): "auto", "tpe" or "random"
     """
     paradigm = Paradigm.parse(paradigm)
     if metric is not None and METRIC_MODES.get(metric) is None:
@@ -332,7 +336,8 @@ def auto_train(
     tune_name = tunable[0] if tunable else None
     if tune_samples > 1 and tune_name:
         tuned = train(paradigm, tune_name, X, y, refit=False, params=candidate_params.get(tune_name),
-                      tune_options=TuneOptions(num_samples=tune_samples, metric=metric), **train_kwargs)
+                      tune_options=TuneOptions(num_samples=tune_samples, metric=metric, search=search),
+                      **train_kwargs)
         rows.append({"algorithm": f"{tune_name} (tuned)", **tuned.metrics,
                      "device": tuned.estimator.device_used_})
         if _better(tuned.metrics[metric], models[tune_name].metrics[metric], metric):
@@ -347,7 +352,7 @@ def auto_train(
         try:
             tuned = train(paradigm, blend_linear, X, y, refit=False,
                           tune_options=TuneOptions(num_samples=min(tune_samples, LINEAR_TUNE_SAMPLES),
-                                                   metric=metric), **train_kwargs)
+                                                   metric=metric, search=search), **train_kwargs)
             rows.append({"algorithm": f"{blend_linear} (tuned)", **tuned.metrics,
                          "device": tuned.estimator.device_used_})
             if _better(tuned.metrics[metric], models[blend_linear].metrics[metric], metric):
@@ -365,6 +370,8 @@ def auto_train(
                                     train_kwargs.get("column_types"))}
     best_single = models[winner]
     final: Optional[TrainedModel] = None
+    # SPEC V-6: with final="bag" every candidate already holds its averaged fold models
+    bagged = (best_single.validation or {}).get("final") == "bag"
 
     # 3. Optional ensemble of the top models, judged on out-of-fold predictions.
     if ensemble and ensemble_size > 1 and best_single.oof is not None:
@@ -376,7 +383,8 @@ def auto_train(
         encoder = TargetEncoder().fit(y, paradigm.value)
         single_oof = scores_from_oof(encoder, y, best_single.oof, extra)[metric]
         result = build_ensemble(paradigm, [models[n] for n in top], _features(best_single, X), y,
-                                metric=metric, build_opts=build_opts, extra=extra)
+                                metric=metric, build_opts=build_opts, extra=extra,
+                                refit_members=not bagged)
         if result is None:
             rows.append({"algorithm": "ensemble (no gain: the best mix was a single model)"})
         else:
@@ -386,7 +394,9 @@ def auto_train(
             if _better(ens.metrics[metric], single_oof, metric):
                 final = ens
 
-    # 4. Refit the chosen single model on all data.
+    # 4. Refit the chosen single model on all data (a fold-model average needs none).
+    if final is None and bagged:
+        final = best_single
     if final is None:
         spec = REGISTRY.get(paradigm, winner)
         est = cloudpickle.loads(ray.get(_refit_one.options(**refit_resources(spec, build_opts)).remote(

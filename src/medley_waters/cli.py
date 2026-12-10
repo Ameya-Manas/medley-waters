@@ -174,6 +174,8 @@ def cmd_train(args) -> int:
         distributed=distributed if in_memory else True, num_workers=args.workers,
         memory_limit_bytes=limit, random_state=args.seed, explain=args.explain,
     )
+    if args.final != "refit":  # SPEC V-6
+        common["final"] = args.final
     if args.text_features != "auto" or args.embedding_model:  # SPEC N-1
         from medley_waters.text.embed import resolve_text_features
 
@@ -226,9 +228,10 @@ def cmd_train(args) -> int:
                                      ensemble=not args.no_ensemble, ensemble_size=args.ensemble_size,
                                      feature_check=not args.no_feature_check,
                                      text_model=_text_model_option(args.text_model),
-                                     neural=args.neural, **common)
+                                     neural=args.neural, search=args.search, **common)
     else:
-        tune = mw.TuneOptions(num_samples=args.tune, metric=args.metric) if args.tune > 1 else None
+        tune = (mw.TuneOptions(num_samples=args.tune, metric=args.metric, search=args.search)
+                if args.tune > 1 else None)
         _print(args, f"Training {task}/{args.algorithm} ...")
         model = mw.train(task, args.algorithm, X, y, tune_options=tune, **common)
         board = pd.DataFrame([{"algorithm": args.algorithm, **model.metrics}])
@@ -562,6 +565,13 @@ def build_parser() -> argparse.ArgumentParser:
     t.add_argument("--candidates", help="comma-separated algorithms for --algorithm auto")
     t.add_argument("--tune", type=int, default=0, metavar="N",
                    help="hyperparameter search with N trials on the chosen algorithm")
+    t.add_argument("--search", choices=("auto", "tpe", "random"), default="auto",
+                   help="how --tune picks settings: tpe (Optuna, learns from earlier trials; "
+                        "default when installed) or random. Both try the defaults first")
+    t.add_argument("--final", choices=("refit", "bag"), default="refit",
+                   help="model kept after cross-validation: refit the best settings on all rows "
+                        "(default), or bag = average the fold models already trained (often a "
+                        "little more accurate, k times slower to predict)")
     t.add_argument("--metric", help="metric to optimise (default: rmse for regression, f1_macro for "
                                     "classification). Regression also takes mae, r2, rmsle "
                                     "(RMSE of log(1 + y), i.e. relative errors; trains on the log "

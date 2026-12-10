@@ -62,6 +62,14 @@ class AlgorithmSpec:
     # A heavy model (a language model) whose trials and refits take every CPU of a node,
     # so its threads are not capped at one (SPEC N-7)
     whole_node: bool = False
+    # Gradient-boosted trees (SPEC B): the library ("lightgbm", "xgboost", "catboost") whose
+    # early stopping the estimator uses (B-1); "" = none
+    early_stopping: str = ""
+    # Constructor param that sets the model's thread count ("n_jobs", "thread_count"). The
+    # model then uses every CPU its Ray trial holds, and a single fit holds a whole node (B-2)
+    threads_param: str = ""
+    # Categorical columns reach the model as strings, for its own encoding (CatBoost, B-3)
+    native_categorical: bool = False
 
     @property
     def key(self) -> str:
@@ -101,6 +109,8 @@ class AlgorithmSpec:
             if self.paradigm == Paradigm.CLASSIFICATION else None,
             "accepts_sparse": self.accepts_sparse,
             "loss": self.loss or None,
+            "early_stopping": bool(self.early_stopping),
+            "native_categorical": self.native_categorical,
         }
 
 

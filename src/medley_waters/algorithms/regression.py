@@ -71,7 +71,8 @@ register(AlgorithmSpec(
     description="XGBoost gradient-boosted trees. Strong tabular performance.",
     builder=sklearn_style("xgboost.XGBRegressor"),
     default_params={"n_estimators": 400, "learning_rate": 0.05, "max_depth": 6,
-                    "tree_method": "hist", "n_jobs": 1},
+                    "subsample": 1.0, "colsample_bytree": 1.0, "reg_lambda": 1.0,
+                    "tree_method": "hist"},
     search_space=lambda: {
         "learning_rate": _tune().loguniform(0.01, 0.3),
         "max_depth": _tune().randint(3, 10),
@@ -79,7 +80,7 @@ register(AlgorithmSpec(
         "colsample_bytree": _tune().uniform(0.6, 1.0),
         "reg_lambda": _tune().loguniform(1e-3, 10),
     },
-    requires=("xgboost",), tags=("missing-values", "gpu"), loss="squared_error",
+    requires=("xgboost",), early_stopping="xgboost", threads_param="n_jobs", tags=("missing-values", "gpu"), loss="squared_error",
     accepts_sparse=True, distributed=True,
     gpu=GpuSupport(params={"device": "cuda"}),
 ))
@@ -88,7 +89,9 @@ register(AlgorithmSpec(
     name="lightgbm", paradigm=R, family="boosting",
     description="LightGBM leaf-wise boosting. Fast on large tabular data.",
     builder=sklearn_style("lightgbm.LGBMRegressor"),
-    default_params={"n_estimators": 400, "learning_rate": 0.05, "n_jobs": 1, "verbose": -1},
+    default_params={"n_estimators": 400, "learning_rate": 0.05, "num_leaves": 31,
+                    "min_child_samples": 20, "subsample": 1.0, "subsample_freq": 1,
+                    "colsample_bytree": 1.0, "verbose": -1},
     search_space=lambda: {
         "learning_rate": _tune().loguniform(0.01, 0.3),
         "num_leaves": _tune().randint(15, 255),
@@ -96,7 +99,7 @@ register(AlgorithmSpec(
         "subsample": _tune().uniform(0.6, 1.0),
         "colsample_bytree": _tune().uniform(0.6, 1.0),
     },
-    requires=("lightgbm",), tags=("missing-values", "large-data"), loss="squared_error",
+    requires=("lightgbm",), early_stopping="lightgbm", threads_param="n_jobs", tags=("missing-values", "large-data"), loss="squared_error",
     accepts_sparse=True,
     gpu=GpuSupport(params={"device_type": "gpu"}),  # needs a GPU build; falls back to CPU (H-4)
 ))
@@ -105,13 +108,15 @@ register(AlgorithmSpec(
     name="catboost", paradigm=R, family="boosting",
     description="CatBoost ordered boosting. Best native handling of categorical features.",
     builder=sklearn_style("catboost.CatBoostRegressor"),
-    default_params={"iterations": 500, "learning_rate": 0.05, "verbose": False, "thread_count": 1},
+    default_params={"iterations": 500, "learning_rate": 0.05, "depth": 6, "l2_leaf_reg": 3.0,
+                    "verbose": False, "allow_writing_files": False},
     search_space=lambda: {
         "learning_rate": _tune().loguniform(0.01, 0.3),
         "depth": _tune().randint(4, 10),
         "l2_leaf_reg": _tune().loguniform(1, 10),
     },
-    requires=("catboost",), tags=("categorical",), loss="squared_error",
+    requires=("catboost",), early_stopping="catboost", threads_param="thread_count",
+    native_categorical=True, tags=("categorical",), loss="squared_error",
     gpu=GpuSupport(params={"task_type": "GPU"}),
 ))
 
@@ -165,8 +170,10 @@ def _lgbm_space():
     }
 
 
-_XGB = {"n_estimators": 400, "learning_rate": 0.05, "max_depth": 6, "tree_method": "hist", "n_jobs": 1}
-_LGBM = {"n_estimators": 400, "learning_rate": 0.05, "n_jobs": 1, "verbose": -1}
+_XGB = {"n_estimators": 400, "learning_rate": 0.05, "max_depth": 6, "subsample": 1.0,
+        "colsample_bytree": 1.0, "reg_lambda": 1.0, "tree_method": "hist"}
+_LGBM = {"n_estimators": 400, "learning_rate": 0.05, "num_leaves": 31, "min_child_samples": 20,
+         "subsample": 1.0, "subsample_freq": 1, "colsample_bytree": 1.0, "verbose": -1}
 
 register(AlgorithmSpec(
     name="lightgbm_tweedie", paradigm=R, family="boosting",
@@ -175,7 +182,7 @@ register(AlgorithmSpec(
     builder=sklearn_style("lightgbm.LGBMRegressor"),
     default_params={**_LGBM, "objective": "tweedie", "tweedie_variance_power": 1.5},
     search_space=lambda: {**_lgbm_space(), "tweedie_variance_power": _tune().uniform(1.1, 1.9)},
-    requires=("lightgbm",), tags=("missing-values", "zero-inflated", "non-negative"), loss="tweedie",
+    requires=("lightgbm",), early_stopping="lightgbm", threads_param="n_jobs", tags=("missing-values", "zero-inflated", "non-negative"), loss="tweedie",
     accepts_sparse=True,
     gpu=GpuSupport(params={"device_type": "gpu"}),
 ))
@@ -187,7 +194,7 @@ register(AlgorithmSpec(
     builder=sklearn_style("xgboost.XGBRegressor"),
     default_params={**_XGB, "objective": "reg:tweedie", "tweedie_variance_power": 1.5},
     search_space=lambda: {**_xgb_space(), "tweedie_variance_power": _tune().uniform(1.1, 1.9)},
-    requires=("xgboost",), tags=("missing-values", "zero-inflated", "non-negative", "gpu"),
+    requires=("xgboost",), early_stopping="xgboost", threads_param="n_jobs", tags=("missing-values", "zero-inflated", "non-negative", "gpu"),
     loss="tweedie", accepts_sparse=True,
     gpu=GpuSupport(params={"device": "cuda"}),
 ))
@@ -199,7 +206,7 @@ register(AlgorithmSpec(
     builder=scaled_loss("lightgbm.LGBMRegressor", "alpha"),
     default_params={**_LGBM, "objective": "huber", "alpha": "auto"},
     search_space=_lgbm_space,
-    requires=("lightgbm",), tags=("missing-values", "robust", "outliers"), loss="huber",
+    requires=("lightgbm",), early_stopping="lightgbm", threads_param="n_jobs", tags=("missing-values", "robust", "outliers"), loss="huber",
     accepts_sparse=True,
     gpu=GpuSupport(params={"device_type": "gpu"}),
 ))
@@ -211,7 +218,7 @@ register(AlgorithmSpec(
     builder=scaled_loss("xgboost.XGBRegressor", "huber_slope"),
     default_params={**_XGB, "objective": "reg:pseudohubererror", "huber_slope": "auto"},
     search_space=_xgb_space,
-    requires=("xgboost",), tags=("missing-values", "robust", "outliers", "gpu"), loss="huber",
+    requires=("xgboost",), early_stopping="xgboost", threads_param="n_jobs", tags=("missing-values", "robust", "outliers", "gpu"), loss="huber",
     accepts_sparse=True,
     gpu=GpuSupport(params={"device": "cuda"}),
 ))

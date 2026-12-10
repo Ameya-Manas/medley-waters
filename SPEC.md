@@ -1,6 +1,6 @@
 # Medley-Waters Specification
 
-Status: v0.16 draft · Scope: Regression, Classification, RAG (section Q), recommendation (section U) and an MCP server (section P). Clustering
+Status: v0.17 draft · Scope: Regression, Classification, RAG (section Q), recommendation (section U) and an MCP server (section P). Clustering
 must follow the same contracts when it arrives.
 
 Each rule is numbered so tests and pull requests can cite it ("implements D-3").
@@ -277,6 +277,14 @@ training, prediction, ensembles and serving share it. `feature_engineering=False
   in `driver_artifacts`): the snapshot waits for the previous copy and retries on a
   transient lock. Ray's temp folder can be moved with the `RAY_TMPDIR` environment
   variable.
+- **T-7 Search.** `TuneOptions.search` (CLI `--search`) picks how `--tune N` chooses
+  settings: `tpe` (Optuna's Tree-structured Parzen Estimator, which models which regions
+  of the space scored well in the finished trials) or `random` (independent samples).
+  `auto` (default) is `tpe` when Optuna is installed (it is a core dependency), else
+  `random`. Both MUST evaluate a seed configuration first: each searched setting at the
+  algorithm's default when the default lies in the searched range, else the middle of
+  the range (geometric middle on a log scale) or the first choice. So a search never
+  ends worse than the defaults it started from.
 
 ## 7a. Validation (V)
 
@@ -293,7 +301,14 @@ training, prediction, ensembles and serving share it. `feature_engineering=False
 - **V-4 Out-of-fold predictions.** Each CV trial keeps the predictions every row got
   from the fold that did not train on it (probabilities for classification). The best
   trial's are stored on the model (`oof.npy`) and drive ensembling (E).
-- **V-5 Final model.** After validation, the chosen configuration is refit on all rows.
+- **V-5 Final model.** After validation, the chosen configuration is refit on all rows
+  (`final="refit"`, the default), unless `final="bag"` (V-6).
+- **V-6 Fold-model averaging.** `final="bag"` (CLI `--final bag`) keeps the k models
+  cross-validation trained, one per fold, and averages their predictions (probabilities
+  for classification) instead of refitting. No refit runs; prediction costs k models.
+  In `auto_train` every candidate keeps its fold models and an ensemble combines them
+  without refitting. It needs cross-validation: with a holdout the model is refit and
+  `info()["validation"]` says why. `info()["validation"]["final"]` records which was used.
 
 ## 7b. Ensembling (E)
 
@@ -1140,6 +1155,30 @@ no extra beyond the core (PyTorch, SciPy); cold start uses sentence embeddings w
   with any sentence-transformers model; `qwen3` = Qwen/Qwen3-Embedding-0.6B (`qwen3-4b`,
   `qwen3-8b` larger). Default: the bge model of N-1.
 
+## 7l. Gradient-boosted trees (B)
+
+LightGBM, XGBoost and CatBoost, including the loss variants of section G.
+
+- **B-1 Early stopping.** Every fit chooses its own number of boosting rounds. It holds
+  out part of the rows it was given (10%; 20% below 2,000 rows; stratified by class with
+  at least one row of each class kept for training), adds rounds up to `max_rounds`
+  (default 5,000) until the held-out loss has not improved for a patience of
+  2.5 / learning_rate rounds (between 20 and 300), then refits on all its rows with the
+  best count scaled by rows / training rows. Above 50,000 rows the early-stopped model is
+  kept instead. The held-out rows come from the fit's own rows, so a cross-validation
+  fold's validation rows never choose the count. Skipped (fixed `n_estimators`) when
+  fewer than 30 rows would be held out, for multi-label models trained one per label
+  (C-2), and with `early_stopping=False`. `info()["early_stopping"]` reports the rounds
+  (a list for fold averages and ensembles). The distributed tier keeps its fixed rounds.
+- **B-2 Threads.** The model uses every CPU its Ray task holds (`n_jobs` /
+  `thread_count`). A single fit or refit holds every free CPU of a node; a search keeps
+  one CPU per trial so trials run side by side. A fixed thread param wins.
+- **B-3 CatBoost categories.** Categorical columns reach CatBoost as strings (missing =
+  `"__missing__"`), listed as `cat_features`, so it applies its own ordered target
+  statistics. Other tree models keep ordinal codes (D-3).
+- **B-4 Auto mode.** CatBoost is in the auto shortlist next to LightGBM and XGBoost
+  when installed (`boosting` extra).
+
 ## 8. Serving (S)
 
 - **S-1** One Ray Serve deployment serves any `TrainedModel`.
@@ -1165,7 +1204,8 @@ no extra beyond the core (PyTorch, SciPy); cold start uses sentence embeddings w
 - **L-4 Algorithm.** `--algorithm auto` (default) compares a shortlist with default
   hyperparameters on the same folds (V), optionally tunes the winner (`--tune N`),
   tries an ensemble of the top models (E), and refits the final model on all data.
-  `--cv N`, `--group-col COL`, `--no-ensemble` and `--ensemble-size K` adjust this.
+  `--cv N`, `--group-col COL`, `--no-ensemble`, `--ensemble-size K`, `--search
+  tpe|random` (T-7) and `--final refit|bag` (V-6) adjust this.
   `--algorithm NAME` trains one algorithm.
 - **L-5 Targets.** Several comma-separated target columns, or `--label-sep SEP` on one
   column, mean multi-label classification (section C).
@@ -1205,11 +1245,11 @@ no extra beyond the core (PyTorch, SciPy); cold start uses sentence embeddings w
   [--allow-remote] [--keep-jobs]` serves the tools of section P. It prints one line to
   stderr saying where it listens and which roots it may use.
 
-## 10. Out of scope for v0.16
+## 10. Out of scope for v0.17
 
 A graphical UI (planned after the CLI), neural tabular models on the distributed tier, TabPFN
 (its current weights are non-commercial and need a sign-in token),
-text features and language models on the distributed tier (N-9), Optuna search and ASHA,
+text features and language models on the distributed tier (N-9), ASHA early trial stopping,
 experiment tracking, multi-output regression, multi-label on the distributed tier, and the
 RAG items listed in Q-17, and for recommendation: semantic-id retrieval (TIGER), LLM
 reranking, graph models (LightGCN), bandits, rating prediction (RMSE), and interactions
