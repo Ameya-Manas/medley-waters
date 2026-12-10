@@ -1,6 +1,6 @@
 # Medley-Waters Specification
 
-Status: v0.17 draft · Scope: Regression, Classification, RAG (section Q), recommendation (section U) and an MCP server (section P). Clustering
+Status: v0.18 draft · Scope: Regression, Classification, RAG (section Q), recommendation (section U) and an MCP server (section P). Clustering
 must follow the same contracts when it arrives.
 
 Each rule is numbered so tests and pull requests can cite it ("implements D-3").
@@ -128,10 +128,11 @@ training, prediction, ensembles and serving share it. `feature_engineering=False
   by default: a candidate for F-10.
 - **F-9 Groups and options.** `feature_engineering` is `True` (defaults), `False` (all of
   section F and D-3a off) or a dict of overrides with the keys `split`, `id_groups`,
-  `ordinal`, `years`, `sums`, `skew` (booleans) and `ordinal_skip` (columns). Defaults: all on
-  except `sums`. A group given explicitly in the dict is never changed by F-10.
+  `ordinal`, `years`, `sums`, `skew`, `arithmetic`, `target_encoding`, `group_stats`
+  (booleans; the last three also `"trees"` / `"scaled"`, F-14) and `ordinal_skip` (columns). Defaults: all on
+  except `sums` and F-11..F-13. A group given explicitly in the dict is never changed by F-10.
 - **F-10 Feature check.** `auto_train` (`--algorithm auto`) first finds which of the groups
-  `ordinal`, `years` and `sums` produce features on the data. Each one is switched away from
+  `ordinal`, `years`, `sums` and those of F-11..F-13 produce features on the data. Each one is switched away from
   its default, one at a time, and scored on the same validation folds with a tree reference
   model (`lightgbm`, else `xgboost`, `hist_gradient_boosting`, `random_forest`) and a linear
   one (`ridge` / `logistic_regression`) at default settings. The switch is kept when the
@@ -139,6 +140,29 @@ training, prediction, ensembles and serving share it. `feature_engineering=False
   tuning, ensemble, refit) uses the result, recorded in `info()["feature_check"]` and
   printed by `mw train`. Data where no group applies costs nothing extra.
   `feature_check=False` (`--no-feature-check`) uses the defaults.
+- **F-11 Arithmetic pairs** (`arithmetic`, after TabPrep). Among the numeric columns with
+  more than 2 distinct values, the 10 with the strongest rank correlation to the target
+  are paired; a + b, a − b, b − a, a × b, a / b and b / a are scored the same way (on at
+  most 20,000 sampled training rows; multi-class uses one-vs-rest columns), and a new
+  column is kept only if it beats both parents. At most 20 are kept, best gain first.
+  Division by zero and gaps give missing values, filled with the training median.
+- **F-12 Target encoding** (`target_encoding`). Each category column, and each pair among
+  the 5 with the most levels (2 to 1,000 levels), is replaced by the average target of its
+  rows (one column per class for multi-class), with scikit-learn's TargetEncoder. During
+  fitting every row's value comes from the other 4 of 5 internal folds (cross-fitting), so
+  a row's own label never leaks into its feature; prediction uses all training rows.
+  Unseen categories get the overall average. Not for multi-label targets.
+- **F-13 Group deviations** (`group_stats`). For the 3 category columns with the fewest
+  levels (2 to 100) and the 5 numeric columns most related to the target: value minus the
+  training mean of its category (overall mean for an unseen category).
+- **F-14 Scope and check.** F-11..F-13 are built in preprocessing (D-3), from the labels of
+  the rows a fit receives, so cross-validation folds stay honest. Off by default; `True`,
+  `False`, `"trees"` (models without scaling) or `"scaled"` (linear, kernel and neural
+  models). Linear models get a signed log and standardisation of the new columns. F-10
+  tries each group that can apply (two numeric columns; a category column; both) and
+  decides **per kind of model**: a group is kept for trees if the tree reference improved
+  and for scaled models if the linear reference improved. `--features GROUPS` forces
+  groups on for every model.
 
 ## 3. Hardware (H): GPU when present, CPU otherwise
 
@@ -546,6 +570,16 @@ C). They are part of the core install (I-1) and compete in auto mode by default.
   training context and reloads the pretrained weights from the local Hugging Face cache
   (downloaded once), so a saved model stays small. Both load on a GPU only where one is
   available (S-3).
+
+- **M-6 TabICL context cache.** TabICL keeps a cache of its training context, built at
+  the first prediction (about the cost of one prediction) and never saved (rebuilt after
+  loading), so later predictions skip the training rows: measured on a CPU with 3,000
+  rows, a 10-row prediction went from 30 s to 0.15 s. `kv_cache="auto"` (default) keeps
+  the full key-value cache up to rows × views = 20,000, the smaller representation cache
+  up to 80,000, and none above; `"kv"`, `"repr"` or `False` force a choice. With a cache,
+  rows are scored in chunks of 500. On a CPU, ensemble views run one at a time
+  (`batch_size=1`), which bounds memory: 5,000 rows ran out of 15 GB with all views at
+  once, 7,000 rows peaked at 11 GB one at a time. The CPU row limit of M-4 stays 3,000.
 
 ## 7i. Retrieval-augmented generation (Q)
 
@@ -1245,7 +1279,7 @@ LightGBM, XGBoost and CatBoost, including the loss variants of section G.
   [--allow-remote] [--keep-jobs]` serves the tools of section P. It prints one line to
   stderr saying where it listens and which roots it may use.
 
-## 10. Out of scope for v0.17
+## 10. Out of scope for v0.18
 
 A graphical UI (planned after the CLI), neural tabular models on the distributed tier, TabPFN
 (its current weights are non-commercial and need a sign-in token),

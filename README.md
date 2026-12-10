@@ -122,6 +122,11 @@ columns itself. Two options change what training does with them:
   instead of training once more on all rows. Often slightly more accurate, 5 times slower
   to predict. See [docs/tabular-how-it-works.md](docs/tabular-how-it-works.md).
 
+Auto mode also tries three target-aware feature groups (arithmetic pairs of numeric
+columns, out-of-fold target encoding of categories, values relative to their category's
+mean) and keeps each only where cross-validation shows it helps, separately for tree
+models and for linear/neural models. `--features GROUPS` forces them on.
+
 Example (Kaggle House Prices, scored on RMSE of log price):
 
 ```bash

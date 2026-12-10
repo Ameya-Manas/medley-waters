@@ -257,7 +257,7 @@ class TextTransformerModel:
 class TextModelEstimator(SklearnStyleEstimator):
     """Rows in, one string per row, a fine-tuned language model out (SPEC N-6)."""
 
-    def _transform(self, X, fitting: bool = False):
+    def _transform(self, X, fitting: bool = False, y=None):  # y: unused (no F-11..F-13 here)
         import scipy.sparse as sp
 
         from ..data import infer_schema, to_frame

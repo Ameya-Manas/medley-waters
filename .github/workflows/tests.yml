@@ -20,7 +20,7 @@ jobs:
   test:
     name: ${{ matrix.os }} / py${{ matrix.python }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 50  # a stalled run stops here instead of using minutes for hours
+    timeout-minutes: 75  # a stalled run stops here instead of using minutes for hours (Windows needs ~55)
     strategy:
       fail-fast: false
       matrix:

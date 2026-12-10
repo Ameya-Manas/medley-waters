@@ -140,7 +140,7 @@ class SklearnStyleEstimator(Estimator):
         self.target_ = None
 
     # ---- data ---------------------------------------------------------------
-    def _transform(self, X, fitting: bool = False):
+    def _transform(self, X, fitting: bool = False, y=None):
         from ..data import build_preprocessor, infer_schema, to_frame
         from ..data.features import FeatureBuilder
 
@@ -168,17 +168,22 @@ class SklearnStyleEstimator(Estimator):
             self.schema_ = infer_schema(X, self.column_types)
             if not self.preprocess:
                 return X
-            from ..data.features import feature_options
+            from ..data.features import feature_options, group_applies
 
-            skew = feature_options(getattr(self, "feature_engineering", True))["skew"]
+            fe = feature_options(getattr(self, "feature_engineering", True))
+            skew = fe["skew"]
             native = getattr(self, "native_categorical", False)
             self.prep_ = build_preprocessor(
                 self.schema_, needs_scaling=self.needs_scaling, accepts_sparse=self.accepts_sparse,
                 skew_fix=skew, text_features=getattr(self, "text_features", "tfidf"),
                 embedding_model=getattr(self, "embedding_model", None),
-                native_categorical=native,
+                native_categorical=native, task=self.task if y is not None else None,
+                arithmetic=y is not None and group_applies(fe["arithmetic"], self.needs_scaling),
+                target_encoding=y is not None and group_applies(fe["target_encoding"],
+                                                                self.needs_scaling),
+                group_stats=y is not None and group_applies(fe["group_stats"], self.needs_scaling),
             )
-            out = self.prep_.fit_transform(X)
+            out = self.prep_.fit_transform(X, y) if y is not None else self.prep_.fit_transform(X)
             self.cat_features_ = []
             if native and "categorical" in getattr(self.prep_, "output_indices_", {}):
                 sl = self.prep_.output_indices_["categorical"]
@@ -270,8 +275,9 @@ class SklearnStyleEstimator(Estimator):
 
     # ---- estimator API ------------------------------------------------------
     def fit(self, X, y=None) -> "SklearnStyleEstimator":
-        Xt = self._transform(X, fitting=True)
         yt = self._encode_y(y) if y is not None else None
+        # the labels reach preprocessing for the target-aware features (SPEC F-11..F-13)
+        Xt = self._transform(X, fitting=True, y=yt)
         device = self._resolve_device()
         if device == "gpu":
             try:

@@ -1,6 +1,6 @@
-# How the tree models train (SPEC B, T-7, V-6)
+# How the tree models train (SPEC B, T-7, V-6, F-11..F-14, M-6)
 
-This page explains four changes to how medley-waters trains gradient-boosted trees
+This page explains the changes to how medley-waters trains gradient-boosted trees
 (LightGBM, XGBoost, CatBoost) and what they did on two real datasets. They came out of a
 research check in December 2026 that compared medley-waters with TabArena (a public
 benchmark that is kept up to date) and AutoGluon, the strongest open AutoML tool.
@@ -118,3 +118,64 @@ trial):
 
 TPE won 5 of 6 runs. It tends to try smaller learning rates once it sees they score
 well, and those need more trees, so its runs took a little longer.
+
+## 6. Target-aware features (`arithmetic`, `target_encoding`, `group_stats`)
+
+TabPrep (NeurIPS 2026) found that three generic kinds of engineered features close much
+of the gap between a plain model and a Kaggle solution with hand-made features. All
+three look at the target, so they are built inside each model's preprocessing from the
+rows that fit receives. In cross-validation that means each fold builds them from its own
+training rows only, and the score stays honest.
+
+- **Arithmetic pairs.** For the 10 numeric columns most related to the target, try a + b,
+  a − b, a × b and a / b. Keep a new column only if it tracks the target better (rank
+  correlation) than both of the columns it came from, at most 20. Trees split on one
+  column at a time, so a ratio such as "living area per room" is hard for them to build
+  from its parts, and a linear model cannot build it at all.
+- **Target encoding.** Replace each category, and each pair of categories, with the
+  average target of its rows. The catch is leakage: a row's own label would sit inside its
+  own feature. So during training each row's value comes from the other folds' rows only
+  (cross-fitting); new data uses all training rows.
+- **Group deviations.** A number minus the average of its category, e.g. a house's size
+  compared with the average size in its neighbourhood.
+
+They are off by default. Auto mode's feature check (F-10) tries each one with a tree
+reference model (LightGBM) and a linear one (ridge or logistic regression) on the same
+folds, and decides **per kind of model**: a group can be on for trees, for scaled models
+(linear, kernel and neural), for both or for neither. That matters: on Spaceship, the
+arithmetic and group features together lifted logistic regression from 0.778 to 0.795
+accuracy while slightly hurting LightGBM, so a single on/off decision would have been
+wrong for one of them. `mw info` and `mw train` show the decision. `--features arithmetic,target_encoding`
+forces groups on for every model.
+
+**Measured** (same three splits as above, compared with section 1-5's default):
+
+| | House Prices test log-RMSE | Spaceship test accuracy | Time (HP / ST) |
+|---|---|---|---|
+| Before (v0.14) | 0.1246 | 0.8037 | 61 s / 31 s |
+| Sections 1-5 | 0.1256 | 0.8095 | 160 s / 65 s |
+| + target-aware features | 0.1251 | 0.8133 | 207 s / 150 s |
+
+Spaceship gained another 0.4 points (1.0 over v0.14). House Prices stayed within noise,
+though its cross-validated score improved again (0.1230 to 0.1212). The extra time is
+the feature check itself: three more groups, each scored with two reference models.
+
+## 7. TabICL: cache the context once, predict fast after
+
+TabICL has no training step: it reads the training rows as context every time it
+predicts. That makes each prediction expensive, even for one row. TabICL can keep a cache
+of what it computed from the context. medley-waters now builds that cache at the first
+prediction (which costs about the same as one uncached prediction) and reuses it after.
+On a CPU with 3,000 rows, predicting 10 rows went from 30 seconds to 0.15 seconds. That
+matters for `mw serve` and for scoring a file in batches. The cache can be large (about
+800 MB at 3,000 rows), so it is never saved: a loaded model rebuilds it at its first
+prediction. Above about 5,000 rows a smaller cache is used, and above 20,000 none.
+
+On a CPU, TabICL now runs its 4 ensemble views one at a time, which is a little faster
+and needs far less memory. The 3,000-row limit for TabICL on a CPU in auto mode stays:
+5,000 rows ran out of 15 GB of memory with all views at once, and 7,000 rows still
+peaked at 11 GB one at a time and took about 3 minutes to score 1,500 rows. TabICL's
+held-out accuracy on Spaceship did keep rising with more rows (0.794 at 3,000, 0.808 at
+5,000, 0.813 at 7,000), so on a machine with plenty of memory,
+`MW_NEURAL_MAX_ROWS="tabicl=7000"` is worth trying. A GPU removes the problem (limit
+100,000).

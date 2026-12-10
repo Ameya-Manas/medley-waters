@@ -28,6 +28,9 @@ TASKS = ("auto", "regression", "classification")
 
 
 # ---- helpers ------------------------------------------------------------------
+TARGET_AWARE = ("arithmetic", "target_encoding", "group_stats")  # SPEC F-11..F-13
+
+
 class CLIError(Exception):
     pass
 
@@ -157,8 +160,12 @@ def cmd_train(args) -> int:
     if args.group_col and in_memory and args.group_col not in X.columns:
         raise CLIError(f"--group-col {args.group_col!r} is not a column of the dataset")
     fe: Any = not args.no_feature_engineering
-    if fe and (args.no_ordinal or args.ordinal_skip or args.no_skew_fix):
+    if fe and (args.no_ordinal or args.ordinal_skip or args.no_skew_fix or args.features):
         fe = {}
+        for group in _split_list(args.features) or []:  # SPEC F-11..F-13, forced on
+            if group not in TARGET_AWARE:
+                raise CLIError(f"--features: unknown group {group!r}; options: {', '.join(TARGET_AWARE)}")
+            fe[group] = True
         if args.no_ordinal:
             fe["ordinal"] = False
         if args.ordinal_skip:
@@ -298,8 +305,10 @@ def cmd_train(args) -> int:
     if fc:
         refs = " and ".join(fc["reference_models"])
         for g, r in fc["groups"].items():
-            gain = r["relative_gain"]
-            _print(args, f"  feature check, {g}: {'on' if r['on'] else 'off'} "
+            gain, on = r["relative_gain"], r["on"]
+            state = "on" if on is True else f"on for {'tree' if on == 'trees' else 'scaled'} models" \
+                if on else "off"
+            _print(args, f"  feature check, {g}: {state} "
                          f"(turning it {'on' if r['tried'] else 'off'} made {fc['metric']} "
                          f"{abs(gain):.2%} {'better' if gain > 0 else 'worse'} on average, {refs})")
     _print_text(args, info)
@@ -622,6 +631,11 @@ def build_parser() -> argparse.ArgumentParser:
                    help="comma-separated columns that are not ordered even if they look like a scale")
     t.add_argument("--no-skew-fix", action="store_true",
                    help="don't log-transform skewed numeric columns for linear/kernel/neural models")
+    t.add_argument("--features", metavar="GROUPS",
+                   help="force target-aware feature groups on: arithmetic (a+b, a-b, a*b, a/b of "
+                        "numeric pairs), target_encoding (category -> mean target, out-of-fold), "
+                        "group_stats (value minus its category's mean). Without it, auto mode "
+                        "tries each and keeps it only if cross-validation improves")
     t.add_argument("--no-feature-check", action="store_true",
                    help="with --algorithm auto: skip the cross-validated check that keeps optional "
                         "feature groups (ordered scales, years, name-based sums) only if they help")

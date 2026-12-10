@@ -29,7 +29,21 @@ MAX_SUM_MEMBERS = 20
 # Which engineered feature groups are on by default (SPEC F-9). Sums are candidates:
 # auto_train keeps them only when cross-validation says they help.
 DEFAULT_GROUPS = {"split": True, "id_groups": True, "ordinal": True, "years": True,
-                  "sums": False, "skew": True}
+                  "sums": False, "skew": True,
+                  # target-aware, built in preprocessing (SPEC F-11..F-13); off by default,
+                  # candidates for the feature check (F-10)
+                  "arithmetic": False, "target_encoding": False, "group_stats": False}
+
+
+TARGET_AWARE_GROUPS = ("arithmetic", "target_encoding", "group_stats")
+
+
+def group_applies(value: Any, needs_scaling: bool) -> bool:
+    """SPEC F-14: True, False, "trees" (models without scaling) or "scaled" (linear,
+    kernel and neural models)."""
+    if value in ("trees", "scaled"):
+        return (value == "scaled") == bool(needs_scaling)
+    return bool(value)
 
 
 def feature_options(options: Any) -> dict[str, Any]:
@@ -44,7 +58,13 @@ def feature_options(options: Any) -> dict[str, Any]:
             if unknown:
                 raise ValueError(f"Unknown feature_engineering keys {sorted(unknown)}; "
                                  f"options: {sorted(DEFAULT_GROUPS) + ['ordinal_skip']}")
-            out.update({k: bool(v) for k, v in options.items() if k in DEFAULT_GROUPS})
+            for k, v in options.items():
+                if k not in DEFAULT_GROUPS:
+                    continue
+                if k in TARGET_AWARE_GROUPS and v in ("trees", "scaled"):
+                    out[k] = v  # SPEC F-14: only for that kind of model
+                else:
+                    out[k] = bool(v)
     out["ordinal_skip"] = list((options or {}).get("ordinal_skip") or []) \
         if isinstance(options, dict) else []
     return out
