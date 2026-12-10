@@ -203,9 +203,13 @@ def test_f10_feature_check_and_e6_linear_member(monkeypatch):
                                  candidates=["ridge", "lightgbm", "random_forest"],
                                  ensemble_size=1 + 1, cv=3)
     fc = model.feature_check
-    assert fc and set(fc["groups"]) == {"ordinal", "years", "sums"}
+    # F-10 also tries the target-aware groups of F-11..F-14 (decided per model kind)
+    assert fc and set(fc["groups"]) == {"ordinal", "years", "sums", "arithmetic",
+                                        "target_encoding", "group_stats"}
     assert fc["reference_models"] == ["lightgbm", "ridge"]
     for g, r in fc["groups"].items():
+        if g in ("arithmetic", "target_encoding", "group_stats"):
+            continue  # covered in tests/test_target_aware_features.py
         assert r["tried"] != r["default"] and r["on"] == (r["tried"] if r["relative_gain"] > 0
                                                           else r["default"])
     assert model.info()["feature_check"]["chosen"]["sums"] == fc["groups"]["sums"]["on"]
@@ -228,7 +232,8 @@ def test_f10_no_cost_when_no_group_applies(monkeypatch):
     real = auto.train
     monkeypatch.setattr(auto, "train", lambda *a, **k: calls.append(a[1]) or real(*a, **k))
     rng = np.random.default_rng(0)
-    X = pd.DataFrame({"a": rng.normal(size=200), "b": rng.normal(size=200)})
+    # one numeric column: no ordinal, year, sum, arithmetic (needs two) or category group
+    X = pd.DataFrame({"a": rng.normal(size=200)})
     y = pd.Series(X["a"] * 2 + rng.normal(size=200))
     model, _ = mw.auto_train("regression", X, y, candidates=["ridge"], cv=3, ensemble=False)
     assert model.feature_check is None and calls == ["ridge"]
