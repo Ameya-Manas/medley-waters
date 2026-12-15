@@ -5,6 +5,19 @@ with the same three calls whatever the algorithm. Data can be any size and any
 mix of numbers, categories, dates and free text, and a GPU is used automatically
 when one is present. The rules are in [SPEC.md](SPEC.md).
 
+What is in it (v0.16.0):
+
+| Paradigm | Command | Section |
+|---|---|---|
+| Regression and classification (binary, multi-class, multi-label) on tables, text or both | `mw train`, `mw predict`, `mw serve` | [Command line](#command-line) |
+| Retrieval-augmented generation: ask your own documents | `mw rag` | [Ask your documents](#ask-your-documents-rag) |
+| Recommendation systems | `mw recommend` | [Recommend items](#recommend-items-recommendation-systems) |
+| Use all of the above from Claude, Cursor or VS Code | `mw mcp` | [MCP](#use-it-from-claude-or-another-ai-agent-mcp) |
+
+Python 3.10 or newer (tested on 3.13), Ray 2.50 or newer, on Linux and Windows
+(both tested in CI) and macOS.
+Installation is under [Install](#install).
+
 ## Command line
 
 ```bash
@@ -20,6 +33,7 @@ mw train tweets.csv --target target --metric f1 --text-model   # + a fine-tuned 
 mw serve mw-models/<model> --port 8000
 mw info mw-models/<model>   |   mw algorithms   |   mw doctor
 mw rag index ./docs   &&   mw rag ask "How long do refunds take?"   # ask your documents (RAG)
+mw recommend train ratings.csv   &&   mw recommend predict mw-models/<model> --user 42   # recommendations
 mw mcp --root .                                    # let Claude / Cursor / VS Code use all of this (MCP)
 ```
 
@@ -30,8 +44,10 @@ out-of-fold. `--cv N`, `--group-col COL` and `--no-ensemble` change that.
 Combined columns such as `Cabin = "B/0/P"` are split into typed parts, and ids like
 `0013_01` give group-size and member features automatically
 (`--no-feature-engineering` to turn off). `mw train --help` lists the options:
-`--algorithm`, `--tune N`, `--metric`, `--device`, `--drop`, `--text-columns`,
-`--validation-data`, `--ray-address` and more. Every command also takes `--json`.
+`--algorithm`, `--candidates`, `--tune N`, `--metric`, `--device`, `--drop`,
+`--id-columns`, `--text-columns`, `--column-type COL=TYPE`, `--ensemble-size K`,
+`--validation-data`, `--distributed`, `--ray-address`, `-o` and more. `--task` is
+optional: it is inferred from the target. Every command also takes `--json`.
 
 SHAP explanations are off by default (`pip install "medley-waters[explain]"`).
 `--explain` on `mw train` saves which columns drive the predictions to
@@ -62,7 +78,7 @@ Free-text columns (reviews, tweets, descriptions) get two optional upgrades from
   ensemble, and is kept only if it wins. It uses a GPU automatically and is slow without
   one (minutes per fold on a CPU even for a few thousand short texts).
 
-PyTorch itself comes with the core install (see the install commands under Python below).
+PyTorch itself comes with the core install (see [Install](#install) below).
 
 Binary targets also report `f1`, the F1 of the positive (second) class, which is what
 most competitions call "F1": `--metric f1 --tune-threshold` optimises it directly.
@@ -265,6 +281,20 @@ mw recommend train ratings.csv --items movies.csv --item-text-model qwen3
 [Repeats, sparse EASE, second stage, dials, eSASRec and HSTU: how they work and what
 they measured](docs/recommend-advanced-how-it-works.md).
 
+`mw recommend algorithms` lists every algorithm and `mw recommend info MODEL` describes a
+trained one. From Python:
+
+```python
+from medley_waters import recommend
+
+rec = recommend.train("ratings.csv", items="movies.csv")   # compare, pick, refit (Ray)
+rec.recommend(user="42")                 # top 10 for a known user (seen items left out)
+rec.recommend(items=["1193", "661"])     # for an anonymous history
+rec.similar("1193")                      # items like this one
+rec.save("mw-models/movies-recommender"); recommend.load("mw-models/movies-recommender")
+recommend.serve("mw-models/movies-recommender")   # Ray Serve endpoint
+```
+
 ## Use it from Claude or another AI agent (MCP)
 
 `mw mcp` is an [MCP](https://modelcontextprotocol.io) server: Claude Desktop, Claude
@@ -337,6 +367,12 @@ model.save("artifacts/churn")
 mw.serve("artifacts/churn", name="churn")            # Ray Serve: POST /churn
 ```
 
+`mw.auto_train(...)` is what `mw train` runs (compare, cross-validate, ensemble);
+`mw.load(path)` reloads a saved model. RAG and recommendations have their own modules,
+`medley_waters.rag` and `medley_waters.recommend` (examples in their sections above).
+
+## Install
+
 PyTorch is part of the core install (for the neural tabular models). On Linux, pip's
 default PyTorch is the CUDA build (2-3 GB); on a CPU-only Linux machine install the CPU
 build first (Windows and macOS get the small CPU build by default):
@@ -353,7 +389,7 @@ Full install (every optional feature) from a fresh clone:
 ```bash
 # CPU machine: the CPU build of PyTorch first (Linux), then everything except cuML
 pip install torch --index-url https://download.pytorch.org/whl/cpu
-pip install -e ".[boosting,explain,text,rag,mcp,excel,cloud,dev]"
+pip install -e ".[all,excel,cloud,dev]"
 
 # NVIDIA GPU machine (Linux): add "gpu" for cuML and "visual" for ColPali page-image search
 pip install -e ".[all,gpu,visual,excel,cloud,dev]"
@@ -377,12 +413,14 @@ GPU notes (Linux, NVIDIA):
 | `text` | sentence embeddings and fine-tuned language models (`--text-model`) |
 | `rag` | `mw rag`: embeddings, reranker, local LLM, FAISS, PDF/DOCX reading, Claude and OpenAI SDKs |
 | `mcp` | `mw mcp`: the MCP server for AI agents |
+| `tracing` | sending `mw rag` traces to OpenTelemetry or Langfuse (local traces need nothing) |
 | `visual` | `mw rag index --visual`: ColPali page-image search (colpali-engine, pypdfium2); not in `all` |
 | `excel` | reading `.xlsx` files |
 | `cloud` | `s3://`, `gs://`, `abfs://` data |
 | `gpu` | `boosting` + cuML (NVIDIA GPUs, Linux; not in `all`) |
 | `all` | `boosting` + `explain` + `text` + `rag` + `tracing` + `mcp` |
 | `dev` | pytest and test helpers |
+| `neural` | nothing: TabICL and TabM are now in the core; kept so old commands still work |
 
 ```bash
 python examples/quickstart.py
@@ -400,48 +438,81 @@ SPEC section CI). It only runs when started by hand, to save Actions minutes: Ac
 ```
 src/medley_waters/
   core/
-    paradigms.py      Paradigm enum: regression, classification (+ clustering reserved)
+    paradigms.py      Paradigm enum: regression, classification (+ clustering, rag reserved)
     base.py           Estimator interface: fit / predict / predict_proba / save / load
     registry.py       AlgorithmSpec + Registry, plugin entry points
+    targets.py        task detection from the labels, label encoding (multi-label too)
   algorithms/
     regression.py     built-in regression algorithms (one AlgorithmSpec each)
     classification.py built-in classification algorithms
+    boosting.py       early stopping for LightGBM, XGBoost and CatBoost
     neural.py         TabICL and TabM for both paradigms (SPEC M)
+    text.py           text_transformer: a fine-tuned language model (SPEC N)
   neural/
     tabicl_model.py   TabICL wrapper: device, threads, small saved models
     tabm_model.py     TabM training loop (early stopping, time budget)
     common.py         auto-mode row limits (--neural), shared torch helpers
+  text/
+    embed.py          sentence embeddings for free-text columns
+    finetune.py       fine-tuning a pretrained language model on your rows
   data/
     schema.py         any input -> DataFrame; column type inference
     preprocess.py     type-aware pipeline (impute, encode, TF-IDF, dates)
+    features.py       generic feature engineering (splits, ids, scales, years, sums)
+    interactions.py   target-aware features (arithmetic pairs, target encoding)
     io.py             load a dataset from a file, folder, glob or URI
   devices.py          GPU detection, device policy (auto/gpu/cpu), install hints
+  explain.py          SHAP explanations (--explain)
   cli.py              the `mw` command (thin layer over the Python API)
   rag_cli.py          the `mw rag` commands
-  mcp_server/         `mw mcp`: MCP server for AI agents (SPEC P)
-    server.py         the tools (RAG in process, tabular work as jobs)
-    jobs.py           background jobs: child processes, logs, cancel
-    paths.py          workspace roots: which paths a tool may touch
-  rag/                retrieval-augmented generation (SPEC Q)
-    config.py         RagConfig: every stage's settings, rag.yaml
-    loaders.py        PDF, DOCX, HTML, Markdown, text, CSV, JSON -> sections
-    chunking.py       recursive / fixed / page chunking, token estimates
-    index.py          incremental index; Ray tasks for parsing, Ray Data for embedding
-    embedders.py, bm25.py, store.py, retrieval.py   hybrid search + RRF + reranker
-    llm.py            Ollama, Hugging Face, Claude, OpenAI, extractive
-    pipeline.py       Rag: fast / agent / auto answering, caches, memory
-    memory.py         answer cache and conversation memory (SQLite)
-    evaluate.py       generated questions, recall@k, faithfulness
-    serve.py          Ray Serve deployment
+  recommend_cli.py    the `mw recommend` commands
   ray_backend/
-    auto.py           auto_train(): compare a shortlist, tune and refit the winner
-    train.py          train() and compare(): every fit is a Ray Tune trial
+    auto.py           auto_train(): compare a shortlist, tune, ensemble, refit or bag
+    train.py          train() and compare(): every fit is a Ray Tune trial (TPE search)
+    validation.py     k-fold / holdout / group splits, out-of-fold predictions
+    ensemble.py       average / weighted / stacked blends of the best models
+    threshold.py      decision threshold tuning (--tune-threshold)
     distributed.py    large data: Ray Data + Ray Train XGBoost
     metrics.py        per-paradigm metrics and default optimisation target
     model.py          TrainedModel: estimator + params + metrics, save/load
     serve.py          one Ray Serve deployment that serves any TrainedModel
-examples/quickstart.py
-tests/test_core.py
+    _compat.py        Windows fix for Ray Tune snapshots (SPEC T-6)
+  rag/                retrieval-augmented generation (SPEC Q)
+    config.py         RagConfig: every stage's settings, rag.yaml
+    loaders.py        PDF, DOCX, HTML, Markdown, text, CSV, JSON -> sections
+    chunking.py       recursive / fixed / page chunking, token estimates
+    contextual.py     contextual retrieval (--contextual)
+    index.py          incremental index; Ray tasks for parsing, Ray Data for embedding
+    embedders.py, bm25.py, store.py, retrieval.py   hybrid search + RRF + reranker
+    late_interaction.py  ColBERT and the MaxSim engine (--colbert)
+    visual.py         ColPali page-image search (--visual)
+    llm.py            Ollama, Hugging Face, Claude, OpenAI, extractive
+    prompts.py        answer, agent, rewrite and eval prompts
+    pipeline.py       Rag: fast / agent / auto / full answering, caches, memory
+    verify.py         sentence-level citation checks, sufficient context (--verify, --abstain)
+    memory.py         answer cache and conversation memory (SQLite)
+    trace.py          per-answer traces (mw rag trace), OpenTelemetry export
+    evaluate.py       generated questions, recall@k, faithfulness, LLM judge
+    storage.py        file helpers that behave the same on every OS
+    serve.py          Ray Serve deployment
+  recommend/          recommendation systems (SPEC U)
+    data.py           reading interaction logs, finding columns, explicit vs implicit, splits
+    models.py         popularity, item-kNN, EASE, ALS, BPR, repeat-purchase model
+    neural.py         two-tower, SASRec (eSASRec) and HSTU
+    cold.py           new items and new users (item and user columns)
+    stage2.py         blend of the best models and a LightGBM ranker
+    rerank.py         diversity and genre-balance dials
+    evaluate.py       ranking and ranking metrics (NDCG@10, recall, ...)
+    recommender.py    train, select, save and use a recommender
+    serve.py          Ray Serve deployment
+  mcp_server/         `mw mcp`: MCP server for AI agents (SPEC P)
+    server.py         the tools (RAG in process, tabular work as jobs)
+    jobs.py           background jobs: child processes, logs, cancel
+    paths.py          workspace roots: which paths a tool may touch
+benchmarks/           scripts that produced the measured numbers in docs/
+docs/                 step-by-step "how it works" guides with measurements
+examples/             quickstart.py, mixed_data.py
+tests/                pytest suite; the acceptance criteria for SPEC.md
 ```
 
 ### 1. One estimator interface
@@ -465,8 +536,9 @@ so it has its own module (`medley_waters.rag`) and serving payload.
 ### 3. Training on Ray
 ```
 driver ──ray.put(data)──▶ Ray Tune ──▶ N trials (Ray actors, cpu/gpu per trial)
-                                     └─ fit → score on holdout → checkpoint
-       ◀── best trial ── refit on train+val (Ray task) ──▶ TrainedModel
+                                     └─ fit per fold → out-of-fold predictions → score
+       ◀── leaderboard ── optional TPE tuning of the winner, ensemble of the top K
+       ◀── refit on all rows, or average the fold models (--final bag) ──▶ TrainedModel
 ```
 A single fit is just a 1-trial run, so "train", "tune" and "run on a cluster"
 share one code path. Pointing `ray.init(address=...)` at a cluster scales it out.
@@ -476,20 +548,24 @@ share one code path. Pointing `ray.init(address=...)` at a cluster scales it out
 - `GET /<name>` returns algorithm, metrics, features, classes
 - `POST /<name>` with `{"instances": [[...]] | [{...}], "return_proba": true}`
 
-## Algorithms in v0.1
+## Algorithms in v0.16
 
 | Family | Regression | Classification |
 |---|---|---|
 | Linear | ridge, elastic_net | logistic_regression |
 | Tree ensemble | random_forest | random_forest |
-| Gradient boosting | hist_gradient_boosting, xgboost, lightgbm, catboost* | same |
-| Other losses | lightgbm_tweedie, xgboost_tweedie, lightgbm_huber, xgboost_huber* | |
+| Gradient boosting | hist_gradient_boosting, xgboost\*, lightgbm\*, catboost\* | same |
+| Other losses | lightgbm_tweedie\*, xgboost_tweedie\*, lightgbm_huber\*, xgboost_huber\* | |
 | Kernel | svr | svc |
 | Neural | tabicl, tabm, mlp (sklearn) | same |
-| Language model | text_transformer** | text_transformer** |
+| Language model | text_transformer\*\* | text_transformer\*\* |
 
 \* optional install (`.[boosting]`); shows `available: false` until installed.
 \*\* optional install (`.[text]`); opt-in for `--algorithm auto` via `--text-model`.
+`mw algorithms` prints this list with what is installed on your machine.
+
+Recommendation (`mw recommend algorithms`): popularity, recent_popularity, item_knn,
+ease, sparse_ease, als, bpr, repeat_knn, two_tower, sasrec, and hstu (opt-in, for a GPU).
 
 ## Data, tasks and GPUs
 - **Any input:** NumPy, sparse, DataFrame, rows, records, a list of strings, a Ray
@@ -528,7 +604,9 @@ mw train ...
   multi-GPU; more foundation models as permissive licences appear.
 - **Distributed LightGBM** and hyperparameter search on the distributed tier.
 - Text embeddings and language models on the distributed tier.
-- **Smarter search:** Optuna or HyperOpt search plus ASHA early stopping.
+- **Early stopping of tuning trials** (ASHA) on top of the TPE search that `--tune` uses now.
+- **GPU-only tabular models** to measure on a real NVIDIA machine: TabDPT, RealMLP, and
+  Qwen3-Reranker / Qwen3-Embedding for `mw rag`.
 - **Clustering** as a plugin pack on the same registry.
 - **RAG:** see the [RAG roadmap](#rag-roadmap-optional-next-steps) below.
 - Model registry / experiment tracking (MLflow), then the no-code UI on top of
