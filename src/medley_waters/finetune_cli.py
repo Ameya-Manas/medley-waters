@@ -1,0 +1,220 @@
+"""`mw finetune ...`: fine-tune a small language model from the command line (SPEC FT, L-13)."""
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from typing import Any, Optional
+
+
+def _options(args) -> dict[str, Any]:
+    """Only the options the user gave; Settings holds the defaults."""
+    from dataclasses import fields
+
+    from .finetune.settings import Settings
+
+    given = {f.name: getattr(args, f.name) for f in fields(Settings)}
+    return {k: v for k, v in given.items() if v is not None and v is not False}
+
+
+def _show(event: dict[str, Any]) -> None:
+    from .finetune.progress import duration
+
+    if event.get("message"):
+        print(f"[{duration(event['seconds']):>8}] {event['message']}", flush=True)
+
+
+def _json(data: Any) -> int:
+    print(json.dumps(data, ensure_ascii=False, default=str))
+    return 0
+
+
+def print_comparison(c: dict[str, Any]) -> None:
+    from .finetune.evaluate import EXAMPLES, LABELS, ORIGINAL
+
+    names = {"loss": "loss (lower is better)", "exact_match": "exact match", "word_f1": "word overlap",
+             "custom": "your metric"}
+    metrics = list(next(iter(c["scores"].values())))
+    print(f"\nHeld-out test: {c['test_examples']:,} examples"
+          + (f", written answers for {c['generated_examples']:,}" if c["generated_examples"] else ""))
+    width = max(len(v) for v in LABELS.values()) + 2
+    cols = [names[m] + (" *" if m == c["primary_metric"] else "") for m in metrics]
+    print("  " + " " * width + "  ".join(f"{x:<22}" for x in cols))
+    for name, row in c["scores"].items():
+        print(f"  {LABELS[name]:<{width}}" + "  ".join(f"{row[m]:<22.4f}" for m in metrics))
+    print("  * decides the verdict")
+    for rival, rows in c["differences"].items():
+        d = rows[c["primary_metric"]]
+        print(f"Fine-tuned vs {LABELS[rival]}: {d['verdict']} ({d['difference']:+.4f}, 95% interval "
+              f"{d['low']:+.4f} to {d['high']:+.4f})")
+    print(c["advice"])
+
+
+def cmd_check(args) -> int:
+    from . import finetune
+    from .finetune.progress import duration
+
+    r = finetune.check(args.data, show=None if args.json else _show, **_options(args))
+    if args.json:
+        return _json(r)
+    t, h, e, tok = r["training"], r["hardware"], r["examples"], r["tokens"]
+    print(f"\nModel:     {r['model']} with LoRA" + (", 4-bit" if h["quantized"] else ""))
+    print(f"Examples:  {e['train']:,} to train, {e['valid']:,} to pick the best checkpoint, {e['test']:,} to test")
+    print(f"Length:    typically {tok['median_example']:,} tokens, limit {tok['max_length']:,}"
+          + _too_long(tok))
+    mem = f", {h['peak_memory_gb']:.1f} GB of memory at peak" if h["peak_memory_gb"] else ""
+    print(f"Hardware:  {h['gpu'] or 'CPU'}, {h['precision']}{mem}")
+    print(f"Training:  up to about {duration(t['estimated_training_seconds'])} for {t['planned_updates']:,} updates, "
+          "plus the comparison with the original model")
+    print("Nothing was trained. Next: mw finetune train " + str(args.data))
+    return 0
+
+
+def _too_long(tok: dict[str, Any]) -> str:
+    n = sum(tok["left_out_too_long"].values())
+    return f" ({n:,} longer example(s) left out)" if n else ""
+
+
+def cmd_train(args) -> int:
+    from . import finetune
+    from .finetune.progress import duration
+
+    show = None if args.json or args.quiet else _show
+    if args.resume:
+        extra = sorted(set(_options(args)) - {"max_hours"})
+        if extra or args.out:
+            raise ValueError("--resume keeps the settings of the run; only --max-hours can be given with it")
+        model = finetune.resume(args.resume, args.data, show=show, max_hours=args.max_hours)
+    else:
+        if not args.data:
+            raise ValueError("Give the data file (or --resume RUN)")
+        model = finetune.train(args.data, out=args.out, show=show, **_options(args))
+    if args.json:
+        return _json({**model.report, "model_path": str(model.folder)})
+    r = model.report
+    t = r["training"]
+    print(f"\n{r['base_model']} fine-tuned on {r['examples']['train']:,} examples in {duration(t['seconds'])}; "
+          f"stopped after {t['updates']:,} updates ({t['stopped_because']}), kept update {t['best_update']:,}")
+    if sum(r["tokens"]["left_out_too_long"].values()):
+        print("Length limit" + _too_long(r["tokens"]) + f": {r['tokens']['max_length']:,} tokens")
+    print_comparison(r["comparison"])
+    print(f"\nSaved to {model.folder}")
+    print("Next:")
+    print(f"  mw finetune predict {model.folder} new_questions.csv -o answers.csv")
+    if model.merged_path:
+        print(f'  mw rag ask "..." --llm hf:{model.merged_path}')
+    print(f"  {model.folder / 'test_answers.jsonl'}: the models' test answers side by side")
+    return 0
+
+
+def cmd_predict(args) -> int:
+    from . import finetune
+    from .cli import _write
+
+    model = finetune.load(args.model)
+
+    def tick(done: int) -> None:
+        print(f"\r{done:,} answered", end="", file=sys.stderr, flush=True)
+
+    df = model.predict(args.data, max_new_tokens=args.max_new_tokens, batch_size=args.batch_size, device=args.device,
+                       on_batch=tick if sys.stderr.isatty() else None)
+    _write(df, args.out)
+    if args.out != "-":
+        if args.json:
+            return _json({"path": args.out, "rows": len(df), "answer_column": model.shape.answer_col})
+        print(f"\rWrote {len(df):,} answers to {args.out} (column '{model.shape.answer_col}')", file=sys.stderr)
+    return 0
+
+
+def cmd_eval(args) -> int:
+    from . import finetune
+
+    model = finetune.load(args.model)
+    c = model.evaluate(args.data, metric=args.metric, generate=args.generate, device=args.device,
+                       show=None if args.json else lambda m: print(m, flush=True))
+    if args.json:
+        return _json(c)
+    print_comparison(c)
+    return 0
+
+
+def cmd_info(args) -> int:
+    from . import finetune
+
+    i = finetune.load(args.model).info()
+    if args.json:
+        return _json(i)
+    t, h = i["training"], i["hardware"]
+    print(f"{i['base_model']} fine-tuned with {i['method'].upper()} (LoRA rank {t['lora_rank']})")
+    print(f"data:      {i['data']['source'] or 'a table in memory'}; {i['data']['description']}")
+    print(f"examples:  {i['examples']['train']:,} train, {i['examples']['valid']:,} validation, "
+          f"{i['examples']['test']:,} test")
+    print(f"training:  {t['updates']:,} updates, best at {t['best_update']:,}, stopped: {t['stopped_because']}")
+    print(f"hardware:  {h['gpu'] or 'CPU'}, {h['precision']}" + (", 4-bit" if h["quantized"] else ""))
+    print(f"model:     {i['merged'] or 'adapter only (needs ' + i['base_model'] + ')'}")
+    print_comparison(i["comparison"])
+    return 0
+
+
+def cmd_options(args) -> int:
+    from .finetune import describe_options
+
+    rows = describe_options()
+    if args.json:
+        return _json(rows)
+    for r in rows:
+        print(f"  {r['flag']:<15} {r['help']}")
+    return 0
+
+
+def add_finetune_parser(sub) -> None:
+    from .finetune.settings import add_arguments
+
+    f = sub.add_parser("finetune", help="fine-tune a small language model on your own question-answer examples",
+                       description="Adapt a small open language model to your examples with LoRA, then measure "
+                                   "whether it beats the original model.")
+    fs = f.add_subparsers(dest="finetune_command", required=True)
+
+    c = fs.add_parser("check", help="read the data, test memory and estimate the time; trains nothing")
+    c.add_argument("data", help="file, folder or glob with a question and an answer column, or chat messages")
+    add_arguments(c)
+    c.set_defaults(func=cmd_check)
+
+    t = fs.add_parser("train", help="fine-tune and compare with the original model",
+                      description="Only DATA is required. Columns are recognised by name: prompt/completion, "
+                                  "question/answer, instruction/input/output, or messages.")
+    t.add_argument("data", nargs="?", help="file, folder or glob (csv, jsonl, parquet, xlsx...)")
+    add_arguments(t)
+    t.add_argument("--resume", metavar="RUN", help="continue an interrupted run from its last checkpoint")
+    t.add_argument("-o", "--out", help="model folder (default mw-models/<data>-sft-<time>)")
+    t.add_argument("-q", "--quiet", action="store_true")
+    t.set_defaults(func=cmd_train)
+
+    p = fs.add_parser("predict", help="answer the questions in a file")
+    p.add_argument("model", help="folder from mw finetune train")
+    p.add_argument("data", help="file with the same question column (or messages)")
+    p.add_argument("-o", "--out", default="answers.csv", help="output file (.csv, .parquet, .json, .jsonl) or '-'")
+    p.add_argument("--max-new-tokens", type=int, help="longest answer in tokens (default: from the training answers)")
+    p.add_argument("--batch-size", type=int, default=8)
+    p.set_defaults(func=cmd_predict)
+
+    e = fs.add_parser("eval", help="repeat the comparison with the original model on other examples")
+    e.add_argument("model")
+    e.add_argument("data", help="file with questions and answers")
+    e.add_argument("--metric", metavar="FILE.py:FUNCTION", help="your own score: function(answer, row)")
+    e.add_argument("--generate", type=int, metavar="N", help="examples to write answers for (default 200)")
+    e.set_defaults(func=cmd_eval)
+
+    i = fs.add_parser("info", help="describe a fine-tuned model")
+    i.add_argument("model")
+    i.set_defaults(func=cmd_info)
+
+    o = fs.add_parser("options", help="list the training options (--json for a UI or an agent)")
+    o.set_defaults(func=cmd_options)
+
+    for sp in (p, e):
+        sp.add_argument("--device", choices=("auto", "gpu", "cpu"), help="default auto (env MW_DEVICE)")
+    for sp in (c, t):
+        sp.add_argument("-v", "--verbose", action="store_true", help="show Ray logs")
+    for sp in (c, t, p, e, i, o):
+        sp.add_argument("--json", action="store_true", help="print one JSON object")

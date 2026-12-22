@@ -7,6 +7,7 @@
     mw algorithms [--task classification]
     mw doctor
     mw rag index ./docs  |  mw rag ask "question"   (retrieval-augmented generation, SPEC Q)
+    mw finetune train examples.csv   fine-tune a small language model (SPEC FT)
     mw mcp [--root DIR]  MCP server for AI agents (Claude Desktop/Code, Cursor...; SPEC P)
 
 Everything except DATA and --target has a default. The CLI only parses
@@ -711,6 +712,10 @@ def build_parser() -> argparse.ArgumentParser:
 
     add_recommend_parser(sub)
 
+    from .finetune_cli import add_finetune_parser
+
+    add_finetune_parser(sub)
+
     m = sub.add_parser("mcp", help="MCP server so AI agents (Claude, Cursor, VS Code) can use mw",
                        description="Serve medley-waters tools over the Model Context Protocol. "
                                    "An MCP client starts this command; it talks over stdin/stdout "
@@ -747,6 +752,8 @@ def main(argv: Optional[list[str]] = None) -> int:
     try:
         if args.command == "rag" and args.rag_command == "serve":
             _init_ray(None, False)
+        if args.command == "finetune" and args.finetune_command in ("check", "train"):
+            _init_ray(None, args.verbose)
         if args.command in ("train", "predict", "serve") and (args.command != "predict" or args.ray_address):
             _init_ray(args.ray_address, args.verbose)
         return args.func(args)

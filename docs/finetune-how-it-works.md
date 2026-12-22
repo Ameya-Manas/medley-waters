@@ -1,0 +1,168 @@
+# How LLM fine-tuning works (`mw finetune`)
+
+`mw finetune` takes a file of example questions and answers, adapts a small open
+language model to them, and measures whether that was worth it. This page explains each
+step. The rules are SPEC section FT; the code is
+[`medley_waters/finetune/`](../src/medley_waters/finetune/).
+
+- [1. Using it](#1-using-it)
+- [2. When fine-tuning helps, and when it does not](#2-when-fine-tuning-helps-and-when-it-does-not)
+- [3. What training changes: LoRA](#3-what-training-changes-lora)
+- [4. From your rows to tokens](#4-from-your-rows-to-tokens)
+- [5. Making it fit your GPU](#5-making-it-fit-your-gpu)
+- [6. Training and when it stops](#6-training-and-when-it-stops)
+- [7. Did it work?](#7-did-it-work)
+- [8. Measured](#8-measured)
+- [9. If the result is poor](#9-if-the-result-is-poor)
+
+---
+
+## 1. Using it
+
+```bash
+pip install -e ".[finetune]"                   # Python 3.11 or newer
+mw finetune check support.csv                  # reads the data, tests memory, estimates time
+mw finetune train support.csv                  # trains, then compares with the original model
+mw finetune predict MODEL new_questions.csv -o answers.csv
+mw rag ask "..." --llm hf:MODEL/merged         # the tuned model answers from your documents
+```
+
+The file needs a question and an answer column (`question`/`answer`,
+`prompt`/`completion`, `instruction`/`input`/`output`...) or a `messages` column with
+whole conversations. For other names: `--prompt-col ticket --answer-col category`.
+
+The default model, Qwen3.5-2B, needs an NVIDIA GPU
+([Unsloth lists 5 GB](https://unsloth.ai/docs/models/qwen3.5/fine-tune) of memory for it,
+9B needs 22 GB). Without a GPU everything runs with Qwen3.5-0.8B, slowly: use `check` first
+to see the estimate. Kaggle offers free 16 GB GPUs;
+[`examples/finetune_kaggle.ipynb`](../examples/finetune_kaggle.ipynb) is a ready notebook.
+
+## 2. When fine-tuning helps, and when it does not
+
+Fine-tuning teaches **behaviour**: a fixed output format, your categories, your tone, a
+narrow task done the same way every time. It is a poor way to teach **facts**: a model
+that saw a price list during training will still mix prices up. For facts that live in
+documents, use `mw rag`, which looks them up.
+
+Often the cheapest alternative is good enough: put a few examples in the prompt. That is
+why every run also tests that (section 7).
+
+## 3. What training changes: LoRA
+
+A 2-billion-parameter model has 2 billion numbers. Changing all of them needs several
+times the model's size in memory. LoRA leaves them frozen and adds two thin matrices next
+to each linear layer:
+
+```
+output = W·x + 2 · B·(A·x)        W: frozen, e.g. 2048 x 2048
+                                  A: 16 x 2048, B: 2048 x 16   (the trained part)
+```
+
+The change `B·A` can only have rank 16 (`--rank`), which is far less freedom than a full
+update but enough for small and medium datasets. `B` starts at zero, so training starts
+exactly at the original model.
+
+mw puts LoRA on **every** linear layer except the final output layer.
+[LoRA Without Regret](https://thinkingmachines.ai/blog/lora/) found that adapting only the
+attention layers, a common shortcut, does worse, and that LoRA wants about ten times the
+learning rate of full fine-tuning. Hence the 2e-4 default.
+
+At the end the two matrices are multiplied out and added to `W`. The result in `merged/`
+is an ordinary model that needs no LoRA software. `adapter/` holds just the matrices.
+
+## 4. From your rows to tokens
+
+Chat models expect a precise layout, their *chat template*. For Qwen3.5:
+
+```
+<|im_start|>user
+Where is my order?<|im_end|>
+<|im_start|>assistant
+<think>
+
+</think>
+
+You can track it under...<|im_end|>
+```
+
+- **One format everywhere.** The same code builds the prompt for training, testing and
+  prediction. A mismatch here is a classic reason why a tuned model disappoints in use.
+- **Only the answer is graded.** The question's tokens are context; their loss is masked
+  out. The closing `<|im_end|>` is graded, or the model would never learn to stop.
+- **Conversations** train every assistant turn. Qwen3.5 removes the empty `<think>` block
+  from older turns, so the history looks different from what the model wrote at the time.
+  mw notices this and makes one example per turn, each behind the prompt it will really see.
+- **Too long means left out**, and counted in the report. Cutting an example would remove
+  the end of its answer.
+
+**The split.** 80% trains, 10% picks the best checkpoint, 10% is the final test. Rows that
+ask the same question always land on the same side, because a model tested on a question
+it trained on looks better than it is.
+
+## 5. Making it fit your GPU
+
+Rather than guess from a table, mw tries: one real forward and backward pass on your
+longest examples. If memory runs out it halves the number of examples processed at once
+(8, 4, 2, 1) and adds up their gradients, so each update still sees 16 examples and the
+result stays comparable. If one example does not fit, it loads the model in 4-bit
+(QLoRA). [Unsloth advises against 4-bit](https://unsloth.ai/docs/models/qwen3.5/fine-tune)
+for Qwen3.5 because it loses more quality than usual, so that is the last resort, not the
+default.
+
+**Half precision.** Newer GPUs compute in bf16. The T4 has no bf16 hardware, but PyTorch
+imitates it slowly and answers "supported" when asked. mw asks for real support and uses
+fp16 on such cards. fp16 covers a smaller range of numbers, so the trainer scales the loss
+up and skips the odd update that overflows; the LoRA weights themselves stay in 32-bit.
+
+If the GPU fails, mw stops instead of quietly moving to the CPU, where the same run could
+take days.
+
+## 6. Training and when it stops
+
+Up to 3 passes over the data. Twelve times per run the model is checked on the validation
+examples and saved. Training stops after three checks without improvement, and the best
+checkpoint is the one kept: a model that starts memorising gets better on its training
+data and worse on everything else.
+
+- `--max-hours 8` stops early enough to still run the test and save.
+- `mw finetune train --resume RUN` continues after a crash or a closed notebook, and ends
+  where an uninterrupted run would have.
+
+## 7. Did it work?
+
+Three contestants answer the same test examples:
+
+| Contestant | What it tells you |
+|---|---|
+| Original model | What you had before |
+| Original model + 3 examples in the prompt | What you get without any training |
+| Fine-tuned model | What training added |
+
+Three scores: the **loss** (how surprised the model is by the right answer; lower is
+better), **exact match**, and **word overlap**. Exact match decides for short answers such
+as categories. Word overlap decides for longer ones, but it cannot tell a good paraphrase
+from a bad answer, so read `test_answers.jsonl`, or bring your own score:
+
+```python
+# my_metrics.py          mw finetune train tickets.csv --metric my_metrics.py:right_team
+def right_team(answer, row):
+    return float(answer.split(":")[0] == row["team"])      # higher is better
+```
+
+Each difference has a **95% interval**: the test is re-drawn 4,000 times from the same
+questions to see how much the result depends on which questions were picked. Only when the
+whole interval is on one side of zero does mw say "better" or "worse".
+
+## 8. Measured
+
+MEASURED_HERE
+
+## 9. If the result is poor
+
+- **Read `test_answers.jsonl` first.** Wrong labels in the data are the most common cause.
+- **More and more varied examples** beat every setting. A few hundred clean ones is a good
+  start.
+- **"No clear difference" with a small test:** give a larger `--eval-data`.
+- **Validation loss rises early:** lower `--lr` to 1e-4.
+- **Many examples and the loss is still falling at the end:** `--rank 32` or `--epochs 5`.
+- **Same task, larger model:** `--model Qwen/Qwen3.5-4B`.

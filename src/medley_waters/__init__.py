@@ -21,8 +21,9 @@ from .ray_backend import ModelDeployment, auto_train, TrainedModel, TuneOptions,
 from .ray_backend import serve_model as serve
 from . import rag  # noqa: E402  (retrieval-augmented generation, SPEC Q; models load lazily)
 from . import recommend  # noqa: E402  (recommendation systems, SPEC U)
+from . import finetune  # noqa: E402  (LLM fine-tuning, SPEC FT)
 
-__version__ = "0.16.0"
+__version__ = "0.17.0"
 
 
 def list_algorithms(
@@ -40,6 +41,6 @@ load = TrainedModel.load
 
 __all__ = [
     "AlgorithmSpec", "Estimator", "GpuSupport", "hardware", "ModelDeployment", "Paradigm", "REGISTRY",
-    "SklearnStyleEstimator", "TrainedModel", "auto_train", "TuneOptions", "compare", "get_algorithm",
+    "SklearnStyleEstimator", "TrainedModel", "auto_train", "TuneOptions", "compare", "finetune", "get_algorithm",
     "list_algorithms", "load", "rag", "recommend", "register", "serve", "shutdown", "train",
 ]
