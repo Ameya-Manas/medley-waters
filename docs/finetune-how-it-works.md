@@ -65,7 +65,7 @@ exactly at the original model.
 mw puts LoRA on **every** linear layer except the final output layer.
 [LoRA Without Regret](https://thinkingmachines.ai/blog/lora/) found that adapting only the
 attention layers, a common shortcut, does worse, and that LoRA wants about ten times the
-learning rate of full fine-tuning. Hence the 2e-4 default.
+learning rate of full fine-tuning. The default is 5e-4, chosen by the comparison in section 8.
 
 At the end the two matrices are multiplied out and added to `W`. The result in `merged/`
 is an ordinary model that needs no LoRA software. `adapter/` holds just the matrices.
@@ -155,9 +155,42 @@ whole interval is on one side of zero does mw say "better" or "worse".
 
 ## 8. Measured
 
-Nothing here ran on a GPU yet. These are small CPU runs with SmolLM2-135M, a model about
-fifteen times smaller than the default. They show that the machinery works and which way the
-settings push, not what the default model achieves.
+### The default model on a GPU
+
+Qwen3.5-2B on one Tesla T4 (16 GB) with `examples/finetune_kaggle.ipynb`, on "Is this tweet
+about a real disaster?": 2,389 tweets to train, 298 to pick the checkpoint, 298 to test (200 of
+them with written answers). Learning rate 2e-4, the default at the time.
+
+| | loss | exact match | F1 |
+|---|---|---|---|
+| original model | 1.118 | 71.0% | 0.50 |
+| original + 3 examples in prompt | 0.258 | 78.5% | 0.65 |
+| fine-tuned | 0.248 | 81.5% | 0.72 |
+
+- **Clearly better than the original model:** +10.5 points, 95% interval +5 to +16.5.
+- **No clear difference from three examples in the prompt:** +3 points, interval -2 to +8.
+  For a yes/no question that the model already half knows, prompting gets most of the gain.
+- **A classifier is the better tool here.** `mw train` reached F1 0.79 to 0.81 on this
+  dataset, by cross-validation on all 7,613 tweets, so with more data and a different test.
+  Fine-tuning an LLM earns its cost when the answer is text, not one of two labels.
+- **Cost:** 9 minutes in all, 6 of them training; 5.0 GB of GPU memory in fp16. It stopped after
+  148 of 448 updates because the validation loss no longer improved, and kept update 37.
+
+**Learning rate**, same model, about 360 training tweets, 300 other tweets to test:
+
+| learning rate | seed 0 | seed 1 |
+|---|---|---|
+| 2e-4 | 0.288 | 0.268 |
+| 5e-4 | 0.255 | 0.249 |
+
+5e-4 won both times here and in all three small-model pairs below, so it became the default.
+All five pairs use the same dataset, short answers and few examples. With thousands of
+examples or long answers, compare it with `--lr 2e-4`.
+
+### A tiny model on a CPU
+
+SmolLM2-135M is about fifteen times smaller than the default. These runs show that the
+machinery works and which way the settings push, not what the default model achieves.
 
 **An easy task it can learn.** 240 made-up support tickets, each to be answered with a team
 name: 192 to train, 24 to pick the checkpoint, 24 to test, under 4 minutes.
@@ -188,9 +221,7 @@ of about 0.34, so anything near that has learned little.
 
 - **Smaller batches helped on small data**, because they give more updates. That is why mw
   uses 4 below 200 training examples, 8 below 800 and 16 above.
-- **5e-4 beat 2e-4 in all three pairs.** The default stays at 2e-4 until the same comparison
-  has run on the default model: a tiny model often needs a larger step. If you have a few
-  hundred examples, `--lr 5e-4` is worth a try.
+- **5e-4 beat 2e-4 in all three pairs**, as it did with the default model above.
 - **The best update usually came early.** After it the model memorises the training tweets,
   which is why mw keeps the update with the best validation loss, not the last.
 - With one or two seeds, differences of 0.02 or less mean nothing: changing only the seed

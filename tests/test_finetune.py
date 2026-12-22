@@ -361,7 +361,7 @@ def test_info_and_errors(trained, work, capsys):
 
 def test_ft4_options_have_one_description(capsys):
     rows = {r["name"]: r for r in describe_options()}
-    assert rows["quantize"]["choices"] == ["auto", "none", "4bit"] and rows["lr"]["default"] == 2e-4
+    assert rows["quantize"]["choices"] == ["auto", "none", "4bit"] and rows["lr"]["default"] == 5e-4
     assert main(["finetune", "options", "--json"]) == 0
     assert len(json.loads(capsys.readouterr().out)) == len(rows)
     with pytest.raises(FinetuneError, match="--lr must be above 0"):

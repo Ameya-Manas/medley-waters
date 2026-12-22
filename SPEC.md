@@ -1305,7 +1305,7 @@ fine-tuning (SFT) with LoRA on one GPU or on the CPU. Code: `medley_waters.finet
 **Running**
 
 - **FT-25 Defaults.** Qwen3.5-2B on a GPU, Qwen3.5-0.8B without one. LoRA on every linear
-  layer except the output layer, rank 16, alpha twice the rank; AdamW, learning rate 2e-4, warm-up then cosine;
+  layer except the output layer, rank 16, alpha twice the rank; AdamW, learning rate 5e-4, warm-up then cosine;
   up to 3 epochs, 12 validation checks, stop after 3 without improvement, best checkpoint
   kept. Batch size 16; 8 below 800 and 4 below 200 training examples.
 - **FT-26 Time budget.** `--max-hours` counts from the start of the command. Training stops

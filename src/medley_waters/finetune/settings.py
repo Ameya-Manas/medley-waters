@@ -54,7 +54,7 @@ class Settings:
                                        "each test answer; returns a number, higher is better")
     epochs: float = _opt(3.0, "most passes over the data; stops earlier when validation loss stops "
                               "improving", minimum=0.01)
-    lr: float = _opt(2e-4, "learning rate", minimum=0.0)
+    lr: float = _opt(5e-4, "learning rate", minimum=0.0)
     rank: int = _opt(16, "LoRA rank: the size of the trained adapter", minimum=1)
     max_length: Optional[int] = _opt(None, "longest example in tokens; longer ones are left out, never cut "
                                            f"(default: fits 99%% of the data, up to {MAX_LENGTH_CAP:,})", minimum=16)
