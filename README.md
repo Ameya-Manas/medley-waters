@@ -5,14 +5,15 @@ with the same three calls whatever the algorithm. Data can be any size and any
 mix of numbers, categories, dates and free text, and a GPU is used automatically
 when one is present. The rules are in [SPEC.md](SPEC.md).
 
-What is in it (v0.16.0):
+What is in it (v0.17.0):
 
 | Paradigm | Command | Section |
 |---|---|---|
 | Regression and classification (binary, multi-class, multi-label) on tables, text or both | `mw train`, `mw predict`, `mw serve` | [Command line](#command-line) |
 | Retrieval-augmented generation: ask your own documents | `mw rag` | [Ask your documents](#ask-your-documents-rag) |
 | Recommendation systems | `mw recommend` | [Recommend items](#recommend-items-recommendation-systems) |
-| Use all of the above from Claude, Cursor or VS Code | `mw mcp` | [MCP](#use-it-from-claude-or-another-ai-agent-mcp) |
+| Fine-tune a small language model on your own question-answer examples | `mw finetune` | [Fine-tune a model](#fine-tune-a-language-model) |
+| Use tabular models, RAG and recommendations from Claude, Cursor or VS Code | `mw mcp` | [MCP](#use-it-from-claude-or-another-ai-agent-mcp) |
 
 Python 3.10 or newer (tested on 3.13), Ray 2.50 or newer, on Linux and Windows
 (both tested in CI) and macOS.
@@ -34,6 +35,7 @@ mw serve mw-models/<model> --port 8000
 mw info mw-models/<model>   |   mw algorithms   |   mw doctor
 mw rag index ./docs   &&   mw rag ask "How long do refunds take?"   # ask your documents (RAG)
 mw recommend train ratings.csv   &&   mw recommend predict mw-models/<model> --user 42   # recommendations
+mw finetune train support.csv                      # adapt a small language model to your examples
 mw mcp --root .                                    # let Claude / Cursor / VS Code use all of this (MCP)
 ```
 
@@ -295,6 +297,39 @@ rec.save("mw-models/movies-recommender"); recommend.load("mw-models/movies-recom
 recommend.serve("mw-models/movies-recommender")   # Ray Serve endpoint
 ```
 
+## Fine-tune a language model
+
+```bash
+mw finetune check support.csv        # reads the data, tests memory, estimates time; trains nothing
+mw finetune train support.csv        # LoRA fine-tuning, then a comparison with the original model
+mw finetune predict mw-models/<model> new_questions.csv -o answers.csv   # all columns + the answer
+mw finetune eval mw-models/<model> more_examples.csv                     # compare again on other data
+mw rag ask "..." --llm hf:mw-models/<model>/merged                       # use it in RAG
+```
+
+Give it a file with a question and an answer column (`question`/`answer`,
+`prompt`/`completion`, `instruction`/`input`/`output`; others with `--prompt-col` and
+`--answer-col`) or a `messages` column of conversations. mw tests what fits your GPU,
+trains Qwen3.5-2B (or `--model NAME`) with LoRA, and then lets three contestants answer the
+same held-out questions: the original model, the original model with a few of your examples
+in its prompt, and the fine-tuned one. The verdict comes with a 95% interval, and says so
+when fine-tuning was not needed.
+
+`--max-hours H` keeps a run inside a time limit, and `--resume RUN` continues an interrupted
+one. It needs Python 3.11 and, for the default model, an NVIDIA GPU (Unsloth lists 5 GB of
+memory for it); without one a smaller model trains slowly on the CPU.
+[examples/finetune_kaggle.ipynb](examples/finetune_kaggle.ipynb) runs it on Kaggle's free
+GPUs. How it works, step by step: [docs/finetune-how-it-works.md](docs/finetune-how-it-works.md).
+
+```python
+from medley_waters import finetune
+
+finetune.check("support.csv")                          # what fits, how long it takes
+model = finetune.train("support.csv", max_hours=2)
+model.report["comparison"]["advice"]
+model.predict("new_questions.csv")                     # a DataFrame
+```
+
 ## Use it from Claude or another AI agent (MCP)
 
 `mw mcp` is an [MCP](https://modelcontextprotocol.io) server: Claude Desktop, Claude
@@ -369,7 +404,7 @@ mw.serve("artifacts/churn", name="churn")            # Ray Serve: POST /churn
 
 `mw.auto_train(...)` is what `mw train` runs (compare, cross-validate, ensemble);
 `mw.load(path)` reloads a saved model. RAG and recommendations have their own modules,
-`medley_waters.rag` and `medley_waters.recommend` (examples in their sections above).
+`medley_waters.rag`, `medley_waters.recommend` and `medley_waters.finetune` (examples in their sections above).
 
 ## Install
 
@@ -413,12 +448,13 @@ GPU notes (Linux, NVIDIA):
 | `text` | sentence embeddings and fine-tuned language models (`--text-model`) |
 | `rag` | `mw rag`: embeddings, reranker, local LLM, FAISS, PDF/DOCX reading, Claude and OpenAI SDKs |
 | `mcp` | `mw mcp`: the MCP server for AI agents |
+| `finetune` | `mw finetune`: TRL, PEFT, Datasets, bitsandbytes (Python 3.11 or newer) |
 | `tracing` | sending `mw rag` traces to OpenTelemetry or Langfuse (local traces need nothing) |
 | `visual` | `mw rag index --visual`: ColPali page-image search (colpali-engine, pypdfium2); not in `all` |
 | `excel` | reading `.xlsx` files |
 | `cloud` | `s3://`, `gs://`, `abfs://` data |
 | `gpu` | `boosting` + cuML (NVIDIA GPUs, Linux; not in `all`) |
-| `all` | `boosting` + `explain` + `text` + `rag` + `tracing` + `mcp` |
+| `all` | `boosting` + `explain` + `text` + `rag` + `tracing` + `mcp` + `finetune` |
 | `dev` | pytest and test helpers |
 | `neural` | nothing: TabICL and TabM are now in the core; kept so old commands still work |
 
@@ -466,6 +502,7 @@ src/medley_waters/
   cli.py              the `mw` command (thin layer over the Python API)
   rag_cli.py          the `mw rag` commands
   recommend_cli.py    the `mw recommend` commands
+  finetune_cli.py     the `mw finetune` commands
   ray_backend/
     auto.py           auto_train(): compare a shortlist, tune, ensemble, refit or bag
     train.py          train() and compare(): every fit is a Ray Tune trial (TPE search)
@@ -505,13 +542,23 @@ src/medley_waters/
     evaluate.py       ranking and ranking metrics (NDCG@10, recall, ...)
     recommender.py    train, select, save and use a recommender
     serve.py          Ray Serve deployment
+  finetune/           LLM fine-tuning (SPEC FT)
+    settings.py       every option once: flags, saved settings, JSON description
+    data.py           recognising columns, cleaning, leak-free split
+    chat.py           chat template -> tokens; which tokens count in the loss
+    hardware.py       precision, fit test, model loading (4-bit too)
+    worker.py         the Ray Train job: fit, baseline, train (TRL), test, save
+    launch.py         check(), train(), resume(): start the job, build the report
+    evaluate.py       three-way comparison, scores, bootstrap intervals, verdict
+    model.py          a saved model: predict, evaluate, info
+    progress.py       progress.jsonl
   mcp_server/         `mw mcp`: MCP server for AI agents (SPEC P)
     server.py         the tools (RAG in process, tabular work as jobs)
     jobs.py           background jobs: child processes, logs, cancel
     paths.py          workspace roots: which paths a tool may touch
 benchmarks/           scripts that produced the measured numbers in docs/
 docs/                 step-by-step "how it works" guides with measurements
-examples/             quickstart.py, mixed_data.py
+examples/             quickstart.py, mixed_data.py, finetune_kaggle.ipynb
 tests/                pytest suite; the acceptance criteria for SPEC.md
 ```
 
@@ -548,7 +595,7 @@ share one code path. Pointing `ray.init(address=...)` at a cluster scales it out
 - `GET /<name>` returns algorithm, metrics, features, classes
 - `POST /<name>` with `{"instances": [[...]] | [{...}], "return_proba": true}`
 
-## Algorithms in v0.16
+## Algorithms in v0.17
 
 | Family | Regression | Classification |
 |---|---|---|
@@ -608,6 +655,8 @@ mw train ...
 - **GPU-only tabular models** to measure on a real NVIDIA machine: TabDPT, RealMLP, and
   Qwen3-Reranker / Qwen3-Embedding for `mw rag`.
 - **Clustering** as a plugin pack on the same registry.
+- **Fine-tuning:** two GPUs, `mw finetune serve` and MCP tools; then DPO, GRPO, and models
+  split across GPUs.
 - **RAG:** see the [RAG roadmap](#rag-roadmap-optional-next-steps) below.
 - Model registry / experiment tracking (MLflow), then the no-code UI on top of
   `list_algorithms()` + `train()` + `serve()`.

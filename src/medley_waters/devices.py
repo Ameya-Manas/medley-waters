@@ -132,6 +132,9 @@ def backends() -> dict[str, dict[str, Any]]:
     out["python_docx"] = {"installed": has("docx")}
     out["anthropic"] = {"installed": has("anthropic")}
     out["openai"] = {"installed": has("openai")}
+    # SPEC FT: LLM fine-tuning ("finetune" extra)
+    for mod in ("trl", "peft", "bitsandbytes"):
+        out[mod] = {"installed": has(mod)}
     return out
 
 

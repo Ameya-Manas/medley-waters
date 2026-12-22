@@ -1,0 +1,218 @@
+"""Start a fine-tuning run as a Ray Train job (SPEC FT-5) and turn its folder into a model."""
+from __future__ import annotations
+
+import json
+import os
+import re
+import shutil
+import tempfile
+import time
+from pathlib import Path
+from typing import Any, Callable, Optional
+
+from .data import FEW_EXAMPLES, Examples, load_examples, split_examples
+from .model import REPORT, FineTunedModel, load
+from .progress import Follow, Progress
+from .settings import (DEFAULT_MODEL_CPU, DEFAULT_MODEL_GPU, FinetuneError, Settings, call_score, load_function,
+                       require_finetune)
+
+STATE = "run.json"  # what --resume needs
+
+
+def train(data: Any, *, out: Optional[str | Path] = None, show: Optional[Callable[[dict], None]] = None,
+          **options: Any) -> FineTunedModel:
+    """Fine-tune on `data` (a file or a DataFrame) and compare with the original model.
+
+    `options` are the fields of `Settings`. `show` receives each progress event (FT-4).
+    """
+    folder, settings, prepared = _plan(data, options, out)
+    folder.mkdir(parents=True, exist_ok=True)
+    if any((folder / f).exists() for f in (STATE, REPORT)):
+        raise FinetuneError(f"{folder} already holds a run; choose another --out, or continue it with --resume {folder}")
+    state = {"settings": settings.to_dict(), "data": prepared["data"]}
+    (folder / STATE).write_text(json.dumps(state, indent=2, default=str), encoding="utf-8")
+    return _finish(folder, settings, prepared, _launch(folder, settings, prepared, "train", show))
+
+
+def resume(run: str | Path, data: Any = None, *, show: Optional[Callable[[dict], None]] = None,
+           max_hours: Optional[float] = None) -> FineTunedModel:
+    """Continue an interrupted run from its last checkpoint, with the same settings and data."""
+    folder = Path(run).absolute()  # the job runs in another process, with its own working directory
+    if (folder / REPORT).exists():
+        raise FinetuneError(f"{folder} is already finished; see: mw finetune info {folder}")
+    if not (folder / STATE).exists():
+        raise FinetuneError(f"{folder} is not a fine-tuning run")
+    state = json.loads((folder / STATE).read_text(encoding="utf-8"))
+    settings = Settings.from_dict(state["settings"])
+    settings.max_hours = max_hours  # the budget is per session
+    source = data if data is not None else state["data"]["source"]
+    if source is None:
+        raise FinetuneError("This run was started from a table in memory; pass the same data again to resume it")
+    settings.validate()
+    require_finetune()
+    prepared = _prepare(source, settings)
+    if prepared["data"]["fingerprint"] != state["data"]["fingerprint"]:
+        raise FinetuneError("The data has changed since this run started, so it cannot be resumed; start a new run")
+    return _finish(folder, settings, prepared, _launch(folder, settings, prepared, "train", show, resuming=True))
+
+
+def check(data: Any, *, show: Optional[Callable[[dict], None]] = None, **options: Any) -> dict[str, Any]:
+    """Everything up to the first training step: what the data holds, what fits, how long it takes."""
+    folder, settings, prepared = _plan(data, options, tempfile.mkdtemp(prefix="mw-finetune-check-"))
+    try:
+        result = _launch(folder, settings, prepared, "check", show)
+        return {"model": settings.model, "data": prepared["data"], **result}
+    finally:
+        shutil.rmtree(folder, ignore_errors=True)
+
+
+# ---- before the job ----------------------------------------------------------------
+def _device(settings: Settings) -> str:
+    from ..devices import device_policy, gpu_available_here
+
+    policy = "cpu" if settings.gpus == "0" else device_policy(settings.device)
+    if policy == "cpu":
+        return "cpu"
+    if gpu_available_here():
+        return "cuda"
+    if policy == "gpu" or settings.gpus == "1":
+        raise FinetuneError("No GPU found (mw doctor shows what mw can see)")
+    return "cpu"
+
+
+def _plan(data: Any, options: dict[str, Any], out: Optional[str | Path]) -> tuple[Path, Settings, dict[str, Any]]:
+    try:
+        settings = Settings(**options)
+    except TypeError as exc:
+        raise FinetuneError(f"Unknown option: {str(exc).split('argument')[-1].strip()}") from exc
+    settings.validate()
+    require_finetune()
+    device = _device(settings)  # a missing GPU should show before anything is written
+    if settings.model is None:
+        settings.model = DEFAULT_MODEL_GPU if device == "cuda" else DEFAULT_MODEL_CPU
+    if settings.metric:
+        settings.metric = _absolute_metric(settings.metric)
+    if settings.eval_data:
+        settings.eval_data = str(Path(settings.eval_data).absolute())
+    if Path(settings.model).is_dir():
+        settings.model = str(Path(settings.model).absolute())
+    prepared = _prepare(data, settings)
+    if settings.metric:  # a mistake in the user's function should show now, not after training
+        first = prepared["split"]["test"][0]
+        call_score(load_function(settings.metric), first.answer, first.row)
+    if out is None:
+        stem = "data" if prepared["data"]["source"] is None else Path(str(data).rstrip("/\\")).stem.split("*")[0]
+        slug = re.sub(r"[^A-Za-z0-9._-]+", "-", stem).strip("-") or "data"
+        out = Path("mw-models") / f"{slug}-{settings.method}-{time.strftime('%Y%m%d-%H%M%S')}"
+    return Path(out).absolute(), settings, prepared
+
+
+def _absolute_metric(spec: str) -> str:
+    load_function(spec)
+    path, _, name = spec.rpartition(":")
+    return f"{Path(path).absolute()}:{name}"
+
+
+def _prepare(data: Any, s: Settings) -> dict[str, Any]:
+    examples = load_examples(data, s.prompt_col, s.answer_col, s.system)
+    test: Optional[Examples] = None
+    if s.eval_data:
+        test = load_examples(s.eval_data, s.prompt_col, s.answer_col, s.system)
+    split = split_examples(examples.examples, s.seed, test.examples if test else None)
+    source = None if examples.source is None else os.path.abspath(examples.source)
+    info = {"source": source, "rows": examples.rows, "usable": len(examples.examples),
+            "dropped": examples.dropped, "shape": examples.shape.kind, "columns": examples.shape.columns,
+            "answer_column": examples.shape.answer_col, "description": examples.shape.describe(),
+            "few_examples": len(examples.examples) < FEW_EXAMPLES,
+            "fingerprint": examples.fingerprint() + (test.fingerprint() if test else ""),
+            "test_from": s.eval_data or "held out from the data",
+            "split": {k: len(v) for k, v in split.items()}}
+    if test:
+        held = {e.group() for e in test.examples}
+        info["training_rows_also_in_eval_data"] = sum(e.group() in held for e in examples.examples)
+    return {"data": info, "split": split, "shape": examples.shape}
+
+
+# ---- the job -----------------------------------------------------------------------
+def _launch(folder: Path, settings: Settings, prepared: dict[str, Any], mode: str,
+            show: Optional[Callable[[dict], None]], resuming: bool = False) -> dict[str, Any]:
+    import ray
+    from ray.train import FailureConfig, RunConfig, ScalingConfig
+    from ray.train.torch import TorchTrainer
+
+    from .worker import OUTCOME, run
+
+    if not ray.is_initialized():
+        ray.init(include_dashboard=False, log_to_driver=False, ignore_reinit_error=True)
+    device = _device(settings)
+    (folder / OUTCOME).unlink(missing_ok=True)
+    free = ray.cluster_resources().get("CPU", 1)
+    # Ray Train keeps one CPU for its own controller.
+    cpus = max(1, int(free) - 1)
+    config = {"folder": str(folder), "settings": settings.to_dict(), "split": prepared["split"], "device": device,
+              "mode": mode, "resume": resuming, "started": time.time(), "threads": min(cpus, os.cpu_count() or 1)}
+    info = prepared["data"]
+    lost = sum(info["dropped"].values())
+    note = f"; {lost:,} left out ({', '.join(f'{n:,} {w}' for w, n in info['dropped'].items())})" if lost else ""
+    storage = tempfile.mkdtemp(prefix="mw-ray-")
+    with Follow(folder, show):
+        progress = Progress(folder, config["started"])
+        progress.write("data", f"{info['description']}. {info['usable']:,} usable examples{note}")
+        if info["few_examples"]:
+            progress.write("data", f"Warning: fewer than {FEW_EXAMPLES} examples, so expect an uncertain result",
+                           warning=True)
+        trainer = TorchTrainer(
+            run, train_loop_config=config,
+            scaling_config=ScalingConfig(num_workers=1, use_gpu=device == "cuda",
+                                         resources_per_worker={"CPU": cpus, **({"GPU": 1} if device == "cuda" else {})}),
+            run_config=RunConfig(name="mw-finetune", storage_path=storage,
+                                 failure_config=FailureConfig(max_failures=0)))
+        try:
+            trainer.fit()
+        except Exception as exc:
+            if not (folder / OUTCOME).exists():
+                hint = f" Resume with: mw finetune train --resume {folder}" if _has_checkpoint(folder) else ""
+                raise RuntimeError(f"The training job failed: {_cause(exc)}.{hint}") from exc
+        finally:
+            shutil.rmtree(storage, ignore_errors=True)
+    outcome = json.loads((folder / OUTCOME).read_text(encoding="utf-8"))
+    (folder / OUTCOME).unlink(missing_ok=True)
+    if not outcome.pop("ok"):
+        raise FinetuneError(outcome["error"])
+    return outcome
+
+
+def _has_checkpoint(folder: Path) -> bool:
+    from .worker import CHECKPOINTS
+
+    return any((folder / CHECKPOINTS).glob("checkpoint-*"))
+
+
+def _cause(exc: BaseException) -> str:
+    failures = getattr(exc, "worker_failures", None)
+    if failures:
+        exc = next(iter(failures.values()))
+    lines = [ln for ln in str(exc).strip().splitlines() if ln.strip()]
+    return (lines[-1].strip() if lines else type(exc).__name__).rstrip(".")
+
+
+def _finish(folder: Path, settings: Settings, prepared: dict[str, Any], result: dict[str, Any]) -> FineTunedModel:
+    from importlib.metadata import version
+
+    from .worker import BASELINE, CHECKPOINTS, write_json
+
+    versions = {}
+    for p in ("medley-waters", "ray", "torch", "transformers", "trl", "peft"):
+        try:
+            versions[p] = version(p)
+        except Exception:
+            versions[p] = None
+    report = {"kind": "finetune", "base_model": settings.model, "method": settings.method, "data": prepared["data"],
+              "settings": settings.to_dict(), **result, "versions": versions}
+    write_json(folder / REPORT, report)
+    shutil.rmtree(folder / CHECKPOINTS, ignore_errors=True)
+    for f in (STATE, BASELINE, "fit.json"):
+        (folder / f).unlink(missing_ok=True)
+    return load(folder)
+
+

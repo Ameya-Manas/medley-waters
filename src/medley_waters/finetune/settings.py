@@ -1,0 +1,167 @@
+"""Settings of a fine-tuning run (SPEC FT-3, FT-4, FT-12, FT-19, FT-24).
+
+`Settings` is the one place options are declared: the command line, the saved
+`settings.json` and `describe_options()` (for an agent or a UI) all come from it.
+"""
+from __future__ import annotations
+
+import importlib.util
+import inspect
+import sys
+from dataclasses import MISSING, asdict, dataclass, field, fields
+from pathlib import Path
+from typing import Any, Callable, Optional
+
+DEFAULT_MODEL_GPU = "Qwen/Qwen3.5-2B"
+DEFAULT_MODEL_CPU = "Qwen/Qwen3.5-0.8B"
+METHODS = ("sft", "dpo", "grpo")
+BUILT = ("sft",)
+MAX_LENGTH_CAP = 2048
+INSTALL = 'pip install "medley-waters[finetune]"'
+
+
+class FinetuneError(ValueError):
+    """A problem the user can fix; shown as one line."""
+
+
+def require_finetune() -> None:
+    """FT-19: a clear message instead of an import error."""
+    if sys.version_info < (3, 11):
+        raise FinetuneError("mw finetune needs Python 3.11 or newer (TRL and PEFT do); this is "
+                            f"Python {sys.version_info[0]}.{sys.version_info[1]}")
+    missing = [m for m in ("torch", "transformers", "trl", "peft", "datasets")
+               if importlib.util.find_spec(m) is None]
+    if missing:
+        raise ImportError(f'mw finetune needs the "finetune" extra (missing: {", ".join(missing)}): {INSTALL}')
+
+
+def _opt(default: Any, help: str, **meta: Any) -> Any:
+    return field(default=default, metadata={"help": help, **meta})
+
+
+@dataclass
+class Settings:
+    model: Optional[str] = _opt(None, f"Hugging Face text-generation model with a chat template (default "
+                                      f"{DEFAULT_MODEL_GPU}; {DEFAULT_MODEL_CPU} without a GPU)")
+    method: str = _opt("sft", "training method; dpo and grpo are planned", choices=METHODS)
+    prompt_col: Optional[str] = _opt(None, "question column (default: detected by name)")
+    answer_col: Optional[str] = _opt(None, "answer column (default: detected by name)")
+    system: Optional[str] = _opt(None, "system prompt used in training, evaluation and prediction "
+                                       "(rows with their own system message keep it)")
+    eval_data: Optional[str] = _opt(None, "file with your own held-out examples for the final test "
+                                          "(default: 10%% of the data)")
+    metric: Optional[str] = _opt(None, "your own score, FILE.py:FUNCTION. Called as function(answer, row) for "
+                                       "each test answer; returns a number, higher is better")
+    epochs: float = _opt(3.0, "most passes over the data; stops earlier when validation loss stops "
+                              "improving", minimum=0.01)
+    lr: float = _opt(5e-4, "learning rate", minimum=0.0)
+    rank: int = _opt(16, "LoRA rank: the size of the trained adapter", minimum=1)
+    max_length: Optional[int] = _opt(None, "longest example in tokens; longer ones are left out, never cut "
+                                           f"(default: fits 99%% of the data, up to {MAX_LENGTH_CAP:,})", minimum=16)
+    batch_size: Optional[int] = _opt(None, "examples per weight update (default 16; 8 or 4 on small data)",
+                                     minimum=1)
+    quantize: str = _opt("auto", "auto: 4-bit only when the model does not fit otherwise",
+                         choices=("auto", "none", "4bit"))
+    gpus: str = _opt("auto", "GPUs to train on; one for now", choices=("auto", "0", "1"))
+    device: Optional[str] = _opt(None, "default auto (env MW_DEVICE)", choices=("auto", "gpu", "cpu"))
+    max_hours: Optional[float] = _opt(None, "time budget: training stops early enough to still evaluate "
+                                            "and save", minimum=0.0)
+    generate: int = _opt(200, "test examples for which each model writes an answer (0 = compare the loss "
+                              "only)", minimum=0)
+    adapter_only: bool = _opt(False, "save only the small LoRA adapter, not the merged model")
+    seed: int = _opt(0, "random seed for the split, the examples in the prompt and training")
+
+    def validate(self) -> "Settings":
+        for f in fields(self):
+            v = getattr(self, f.name)
+            if v is None:
+                continue
+            choices, low = f.metadata.get("choices"), f.metadata.get("minimum")
+            if choices and v not in choices:
+                raise FinetuneError(f"{flag(f.name)} must be one of {', '.join(choices)}, got {v!r}")
+            if low is not None and (v < low or (low == 0.0 and isinstance(low, float) and v <= 0)):
+                raise FinetuneError(f"{flag(f.name)} must be {'above 0' if low == 0.0 else f'at least {low}'}, got {v}")
+        if self.method not in BUILT:
+            raise FinetuneError(f"--method {self.method} is planned but not built yet; only sft is available")
+        return self
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, d: dict[str, Any]) -> "Settings":
+        known = {f.name for f in fields(cls)}
+        return cls(**{k: v for k, v in d.items() if k in known})
+
+
+def flag(name: str) -> str:
+    return "--" + name.replace("_", "-")
+
+
+def _type(f) -> type:
+    t = str(f.type)
+    return bool if "bool" in t else int if "int" in t else float if "float" in t else str
+
+
+def describe_options() -> list[dict[str, Any]]:
+    """Every training option as JSON-ready data (FT-4)."""
+    out = []
+    for f in fields(Settings):
+        m = dict(f.metadata)
+        row = {"name": f.name, "flag": flag(f.name), "type": _type(f).__name__,
+               "default": None if f.default is MISSING else f.default,
+               "help": m.pop("help").replace("%%", "%")}
+        if m.get("choices"):
+            row["choices"] = list(m["choices"])
+        if m.get("minimum") is not None:
+            row["minimum"] = m["minimum"]
+        out.append(row)
+    return out
+
+
+def add_arguments(parser) -> None:
+    """The same options as command-line flags."""
+    for f in fields(Settings):
+        kw: dict[str, Any] = {"help": f.metadata["help"], "default": None, "dest": f.name}
+        if _type(f) is bool:
+            kw["action"] = "store_true"
+        else:
+            kw["type"] = _type(f)
+            if f.metadata.get("choices"):
+                kw["choices"] = f.metadata["choices"]
+            else:
+                kw["metavar"] = {"eval_data": "FILE", "metric": "FILE.py:FUNCTION", "model": "NAME",
+                                 "max_hours": "H", "prompt_col": "COL", "answer_col": "COL",
+                                 "system": "TEXT"}.get(f.name, "N")
+        parser.add_argument(flag(f.name), **kw)
+
+
+def load_function(spec: str, option: str = "--metric") -> Callable[[str, dict], float]:
+    """Load FILE.py:FUNCTION. It runs the user's own code (FT-12, FT-24)."""
+    path, sep, name = spec.rpartition(":")
+    if not sep or not path.endswith(".py") or not name:
+        raise FinetuneError(f"{option} takes FILE.py:FUNCTION, got {spec!r}")
+    if not Path(path).is_file():
+        raise FinetuneError(f"{option}: no file at {path}")
+    module_spec = importlib.util.spec_from_file_location("mw_user_metric", path)
+    module = importlib.util.module_from_spec(module_spec)
+    try:
+        module_spec.loader.exec_module(module)
+    except Exception as exc:
+        raise FinetuneError(f"{option}: {path} failed to load: {type(exc).__name__}: {exc}") from exc
+    fn = getattr(module, name, None)
+    if not callable(fn):
+        raise FinetuneError(f"{option}: {path} has no function {name!r}")
+    if len(inspect.signature(fn).parameters) < 2:
+        raise FinetuneError(f"{option}: {name} must take two arguments, (answer, row)")
+    return fn
+
+
+def call_score(fn: Callable, answer: str, row: dict, option: str = "--metric") -> float:
+    try:
+        value = float(fn(answer, dict(row)))
+    except Exception as exc:
+        raise FinetuneError(f"{option}: your function failed on an answer: {type(exc).__name__}: {exc}") from exc
+    if value != value:
+        raise FinetuneError(f"{option}: your function returned NaN")
+    return value

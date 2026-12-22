@@ -1,6 +1,6 @@
 # Medley-Waters Specification
 
-Status: v0.18 draft · Scope: Regression, Classification, RAG (section Q), recommendation (section U) and an MCP server (section P). Clustering
+Status: v0.18 draft · Scope: Regression, Classification, RAG (section Q), recommendation (section U), LLM fine-tuning (section FT) and an MCP server (section P). Clustering
 must follow the same contracts when it arrives.
 
 Each rule is numbered so tests and pull requests can cite it ("implements D-3").
@@ -201,8 +201,9 @@ training, prediction, ensembles and serving share it. `feature_engineering=False
   | `text` | `sentence-transformers`, `transformers`, `torch` (section N). pip's default `torch` on Linux is the CUDA build; a CPU-only machine can install `torch` from the PyTorch CPU index first |
   | `rag` | section Q: `sentence-transformers`, `transformers`, `faiss-cpu`, `pypdf`, `python-docx`, `anthropic`, `openai` |
   | `mcp` | section P: the MCP Python SDK (`mcp` 2.x) |
+  | `finetune` | section FT: `trl`, `peft`, `datasets`, `bitsandbytes` (Python 3.11+; installs nothing on 3.10) |
   | `visual` | Q-30: `rag`, plus `colpali-engine` (ColPali-family models) and `pypdfium2` (PDF page rendering). ColBERT (Q-25) needs only `rag` |
-  | `all` | `boosting`, `explain`, `text`, `rag`, `tracing`, `mcp`: everything except `gpu` (I-6) and `visual` (slow without a GPU; install `".[all,visual]"`) |
+  | `all` | `boosting`, `explain`, `text`, `rag`, `tracing`, `mcp`, `finetune`: everything except `gpu` (I-6) and `visual` (slow without a GPU; install `".[all,visual]"`) |
 - **I-3** `python -m medley_waters doctor` prints the detected hardware, the
   installed backends, and the exact `pip install` command that would enable the
   missing GPU backends for this machine.
@@ -1213,6 +1214,105 @@ LightGBM, XGBoost and CatBoost, including the loss variants of section G.
 - **B-4 Auto mode.** CatBoost is in the auto shortlist next to LightGBM and XGBoost
   when installed (`boosting` extra).
 
+## 7m. LLM fine-tuning (FT)
+
+`mw finetune` adapts a small open language model to example questions and answers and
+reports whether the result beats the original model. This version does supervised
+fine-tuning (SFT) with LoRA on one GPU or on the CPU. Code: `medley_waters.finetune`.
+
+**Commands and outputs**
+
+- **FT-1 Python.** Everything the commands do is available as `medley_waters.finetune`
+  (`check`, `train`, `resume`, `load`, `describe_options`).
+- **FT-2 Prediction.** `predict` writes every input column unchanged, then the answer under
+  the training file's answer column name (replacing an input column of that name). A row
+  with an empty question gets an empty answer.
+- **FT-3 Run folder.** `adapter/` (the LoRA weights), `merged/` (an ordinary Hugging Face
+  model; left out with `--adapter-only`), `report.json` with the exact settings,
+  `test_answers.jsonl` and `progress.jsonl`. The merge starts from the original weights in
+  their own precision, also after 4-bit training. `mw rag --llm hf:RUN/merged` MUST work.
+- **FT-4 Structure for an agent or UI.** Every command takes `--json`. `progress.jsonl` has
+  one object per event (stage, seconds; in training also step, steps, loss or validation
+  loss, seconds left). Options are declared once (`Settings`): the flags, the saved
+  settings and `mw finetune options --json` all come from it.
+- **FT-5 Ray.** Training and `check` run as a Ray Train `TorchTrainer` job with one worker,
+  which owns the GPU for the whole run.
+
+**Data**
+
+- **FT-6 Shapes.** Detected from column names: question + answer (`prompt`/`completion`,
+  `question`/`answer`, `instruction`/`input`/`output` and similar) or conversations
+  (`messages`, `conversations`; also as JSON text in a CSV). `--prompt-col` and
+  `--answer-col` override. An unclear file is an error that lists its columns. Values
+  keep the spelling of the file (D-4).
+- **FT-7 Other methods' data.** Preference data (`chosen`/`rejected`) and questions without
+  answers are recognised and MUST be refused by name (DPO, GRPO: planned).
+- **FT-8 Loss.** Only the assistant's tokens count, including the end-of-turn token.
+- **FT-9 Length.** An example longer than `--max-length` is left out and counted, never cut.
+  Default: the longest example when it is at most 512 tokens or 1.5 times the 99th
+  percentile, otherwise the 99th percentile; at most 2,048 and what the model can read.
+- **FT-10 Leaks.** Exact duplicates are removed. Rows with the same first question (ignoring
+  case and spacing) stay on one side of every split. Training rows whose question is in
+  `--eval-data` are removed.
+- **FT-11 Too little data.** Fewer than 20 usable examples is an error, fewer than 200 a
+  warning.
+- **FT-12 User code.** `--metric FILE.py:FUNCTION` runs the user's own Python. Tools for
+  agents (P) MUST NOT accept it without an explicit start-up flag.
+
+**Hardware**
+
+- **FT-13 Fit test.** Before training, one real forward and backward pass on the longest
+  examples, holding the optimizer's memory. Out of memory: half the batch, down to one
+  example (the effective batch size stays the same through accumulation), then 4-bit
+  (`--quantize auto`), then an error that names a smaller model.
+- **FT-14 No silent CPU fallback** (an exception to H-4): a GPU failure stops the run, since
+  the CPU could take days. The CPU is used when chosen or when there is no GPU, and the
+  estimated time is printed first.
+- **FT-15 Precision.** bf16 only where the GPU supports it natively; otherwise fp16, or
+  fp32 when fp16 overflows on the first example. PyTorch's default check also accepts
+  emulated bf16 (T4, V100) and MUST NOT be used. Adapter weights train in fp32, except
+  with 4-bit on a bf16 GPU, where TRL uses bf16.
+- **FT-16 Nothing is tied to one card.** Batch, precision and quantization come from the
+  detected device and the fit test.
+- **FT-17 Several GPUs.** Planned; `--gpus` accepts `auto`, `0` and `1` for now.
+- **FT-18 One prompt format.** Training, evaluation and prediction build prompts with the
+  model's own chat template, thinking off. Where a template rewrites earlier turns (Qwen3.5
+  drops their thinking block), each assistant turn is its own training example, so every
+  answer is trained behind the prompt it will see in use.
+- **FT-19 Python 3.11.** TRL and PEFT need it. On 3.10 the command says so and the rest of
+  medley-waters works.
+
+**Comparison**
+
+- **FT-20 Contestants and data.** The original model, the original model with up to three
+  training examples in its prompt, and the fine-tuned model answer the same held-out
+  examples. 80% of the data trains, 10% (at most 500) picks the best checkpoint and stops
+  training early, 10% (at most 1,000) is the test. `--eval-data` replaces the test.
+- **FT-21 Scores.** Loss per answer token on every test example; exact match and word
+  overlap (F1) on greedy answers to up to `--generate` (200) of them. Exact match decides
+  when the median answer has at most 5 words, word overlap otherwise, loss when nothing is
+  generated.
+- **FT-22 Uncertainty.** Each difference has a 95% interval from a paired bootstrap over
+  questions. The verdict is `better` or `worse` only when the interval excludes zero and
+  there are at least 10 questions, otherwise `no clear difference`. With fewer than 10 the
+  command prints that there are too few to tell instead of an interval.
+- **FT-23 Answers to read.** `test_answers.jsonl` holds every generated test answer of all
+  contestants side by side.
+- **FT-24 Own metric.** `function(answer, row) -> number`, higher is better; `row` holds all
+  columns of the example. It decides the verdict. It is called once before training, so a
+  mistake shows immediately.
+
+**Running**
+
+- **FT-25 Defaults.** Qwen3.5-2B on a GPU, Qwen3.5-0.8B without one. LoRA on every linear
+  layer except the output layer, rank 16, alpha twice the rank; AdamW, learning rate 5e-4, warm-up then cosine;
+  up to 3 epochs, 12 validation checks, stop after 3 without improvement, best checkpoint
+  kept. Batch size 16; 8 below 800 and 4 below 200 training examples.
+- **FT-26 Time budget.** `--max-hours` counts from the start of the command. Training stops
+  early enough to score and save, using the time the original model's test took.
+- **FT-27 Resume.** `--resume RUN` continues from the last checkpoint with the same settings
+  and MUST end where an uninterrupted run would. Changed data is refused.
+
 ## 8. Serving (S)
 
 - **S-1** One Ray Serve deployment serves any `TrainedModel`.
@@ -1275,6 +1375,9 @@ LightGBM, XGBoost and CatBoost, including the loss variants of section G.
   [-k 10] [-o FILE]`, `mw recommend similar MODEL ITEM`, `mw recommend info`,
   `mw recommend algorithms` and `mw recommend serve` (section U). On screen, predictions
   show the item file's title column; `--columns` picks others.
+- **L-13 Fine-tuning.** `mw finetune check DATA`, `mw finetune train DATA` (or `--resume RUN`),
+  `mw finetune predict MODEL DATA [-o FILE]`, `mw finetune eval MODEL DATA`,
+  `mw finetune info MODEL` and `mw finetune options` (section FT). Only the data is required.
 - **L-11 MCP.** `mw mcp [--root DIR]... [--http [--host] [--port]] [--max-jobs N]
   [--allow-remote] [--keep-jobs]` serves the tools of section P. It prints one line to
   stderr saying where it listens and which roots it may use.
@@ -1287,5 +1390,7 @@ text features and language models on the distributed tier (N-9), ASHA early tria
 experiment tracking, multi-output regression, multi-label on the distributed tier, and the
 RAG items listed in Q-17, and for recommendation: semantic-id retrieval (TIGER), LLM
 reranking, graph models (LightGCN), bandits, rating prediction (RMSE), and interactions
-larger than memory.
+larger than memory. For fine-tuning: DPO, GRPO, several GPUs, Unsloth, full fine-tuning
+without LoRA, plain-text pretraining, images, tool calls, data larger than memory, an LLM
+judge, search over settings, GGUF export, `mw finetune serve` and MCP tools.
 Each will be added as a numbered rule before it is built.

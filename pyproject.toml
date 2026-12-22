@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "medley-waters"
-version = "0.16.0"
+version = "0.17.0"
 description = "ML Algo Junction: pick the algorithm that fits your application; train and serve it on Ray."
 requires-python = ">=3.10"
 license = "Apache-2.0"
@@ -61,9 +61,15 @@ visual = ["medley-waters[rag]", "colpali-engine>=0.3.18,<0.4", "pypdfium2>=4.30"
 tracing = ["opentelemetry-sdk>=1.25", "opentelemetry-exporter-otlp-proto-http>=1.25"]
 # MCP server for AI agents (SPEC P): `mw mcp`. SDK 2.x keeps stray output off the stdio wire.
 mcp = ["mcp>=2.0,<3"]
+# Fine-tuning small language models (SPEC FT): TRL (training), PEFT (LoRA), bitsandbytes (4-bit).
+# They need Python 3.11, so on 3.10 the extra installs nothing and mw finetune says why (FT-19).
+# trl below 2: its 2.0 removes options this code uses.
+finetune = ["trl>=1.20,<2; python_version >= '3.11'", "peft>=0.19; python_version >= '3.11'",
+            "datasets>=4.7; python_version >= '3.11'", "bitsandbytes>=0.46; python_version >= '3.11'",
+            "transformers>=5.2; python_version >= '3.11'", "torch>=2.6; python_version >= '3.11'"]
 # "all" leaves out "gpu" and "visual": cuML pulls several GB of CUDA libraries and only helps on an NVIDIA
 # machine. Add it there: pip install -e ".[all,gpu]" (SPEC I-6).
-all = ["medley-waters[boosting,explain,text,rag,tracing,mcp]"]
+all = ["medley-waters[boosting,explain,text,rag,tracing,mcp,finetune]"]
 excel = ["openpyxl"]
 cloud = ["s3fs", "gcsfs", "adlfs"]
 dev = ["pytest", "requests", "shap>=0.46", "matplotlib", "pyyaml", "opentelemetry-sdk>=1.25",
