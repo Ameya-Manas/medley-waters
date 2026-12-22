@@ -150,7 +150,7 @@ def _launch(folder: Path, settings: Settings, prepared: dict[str, Any], mode: st
     # Ray Train keeps one CPU for its own controller.
     cpus = max(1, int(free) - 1)
     config = {"folder": str(folder), "settings": settings.to_dict(), "split": prepared["split"], "device": device,
-              "mode": mode, "resume": resuming, "started": time.time(), "threads": max(1, os.cpu_count() or 1)}
+              "mode": mode, "resume": resuming, "started": time.time(), "threads": min(cpus, os.cpu_count() or 1)}
     info = prepared["data"]
     lost = sum(info["dropped"].values())
     note = f"; {lost:,} left out ({', '.join(f'{n:,} {w}' for w, n in info['dropped'].items())})" if lost else ""

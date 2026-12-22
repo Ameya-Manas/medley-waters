@@ -395,6 +395,7 @@ def test_resume_continues_from_the_last_checkpoint(trained, work, options, monke
     with pytest.raises(FinetuneError, match="data has changed"):
         finetune.resume(folder, changed)
     baseline = json.loads((folder / "baseline.json").read_text())["original"]["scores"]["exact_match"]
+    folder = folder.rename(work / "moved")  # e.g. copied into a new notebook session
     model = finetune.resume(folder)
     t = model.report["training"]
     assert t["resumed"] and t["validation_history"][0]["update"] > 0

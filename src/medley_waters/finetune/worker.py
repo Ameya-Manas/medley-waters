@@ -362,7 +362,9 @@ class Job:
             metric_for_best_model="eval_loss", greater_is_better=False, logging_steps=max(1, every // 4),
             report_to="none", disable_tqdm=True, seed=self.s.seed, data_seed=self.s.seed, max_length=None,
             packing=False, pad_to_multiple_of=8 if gpu else None, dataloader_pin_memory=gpu,
-            dataset_kwargs={"skip_prepare_dataset": True})
+            dataset_kwargs={"skip_prepare_dataset": True}, restore_callback_states_from_checkpoint=bool(last))
+        if last:
+            _relocate(Path(last))
 
         def dataset(items) -> Dataset:
             return Dataset.from_dict({"input_ids": [x.input_ids for x in items], "labels": [x.labels for x in items]})
@@ -429,6 +431,18 @@ class Job:
         free_memory()
         if not self.s.adapter_only:
             merge(self.s.model, self.folder / "adapter", self.folder / "merged", self.tok)
+
+
+def _relocate(checkpoint: Path) -> None:
+    """The trainer remembers its best checkpoint by full path. Point it at the same folder
+    here, in case the run was copied (another notebook session or machine)."""
+    path = checkpoint / "trainer_state.json"
+    state = json.loads(path.read_text(encoding="utf-8"))
+    best = state.get("best_model_checkpoint")
+    if best and not Path(best).exists():
+        name = best.replace("\\", "/").rsplit("/", 1)[-1]
+        state["best_model_checkpoint"] = str(checkpoint.parent / name)
+        write_json(path, state)
 
 
 def merge(base: str, adapter: Path, out: Path, tok) -> None:
