@@ -37,7 +37,7 @@ def train(data: Any, *, out: Optional[str | Path] = None, show: Optional[Callabl
 def resume(run: str | Path, data: Any = None, *, show: Optional[Callable[[dict], None]] = None,
            max_hours: Optional[float] = None) -> FineTunedModel:
     """Continue an interrupted run from its last checkpoint, with the same settings and data."""
-    folder = Path(run)
+    folder = Path(run).absolute()  # the job runs in another process, with its own working directory
     if (folder / REPORT).exists():
         raise FinetuneError(f"{folder} is already finished; see: mw finetune info {folder}")
     if not (folder / STATE).exists():

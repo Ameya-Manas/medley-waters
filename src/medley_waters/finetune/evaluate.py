@@ -154,6 +154,9 @@ def generate_answers(model, chat: Chat, contexts: list[list[dict]], max_new_toke
 
 
 # ---- statistics --------------------------------------------------------------------
+MIN_QUESTIONS = 10
+
+
 def paired_difference(a: np.ndarray, b: np.ndarray, groups: list[str], higher: bool, seed: int = 0,
                       rounds: int = 4000) -> dict[str, Any]:
     """Mean of b - a with a 95% bootstrap interval (FT-22). Questions, not rows, are
@@ -167,7 +170,7 @@ def paired_difference(a: np.ndarray, b: np.ndarray, groups: list[str], higher: b
     means = sums[pick].sum(1) / counts[pick].sum(1)
     low, high = (float(x) for x in np.quantile(means, [0.025, 0.975]))
     # With a handful of questions a bootstrap interval is far too narrow to trust.
-    enough = len(codes) >= 10
+    enough = len(codes) >= MIN_QUESTIONS
     good, bad = (low > 0, high < 0) if higher else (high < 0, low > 0)
     verdict = "better" if good and enough else "worse" if bad and enough else "no clear difference"
     return {"difference": float(diff.mean()), "low": low, "high": high, "questions": len(codes),

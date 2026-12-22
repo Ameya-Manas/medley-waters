@@ -30,7 +30,7 @@ def _json(data: Any) -> int:
 
 
 def print_comparison(c: dict[str, Any]) -> None:
-    from .finetune.evaluate import EXAMPLES, LABELS, ORIGINAL
+    from .finetune.evaluate import LABELS, MIN_QUESTIONS
 
     names = {"loss": "loss (lower is better)", "exact_match": "exact match", "word_f1": "word overlap",
              "custom": "your metric"}
@@ -45,6 +45,10 @@ def print_comparison(c: dict[str, Any]) -> None:
     print("  * decides the verdict")
     for rival, rows in c["differences"].items():
         d = rows[c["primary_metric"]]
+        if d["questions"] < MIN_QUESTIONS:
+            print(f"Fine-tuned vs {LABELS[rival]}: too few test questions to tell ({d['questions']}; at least "
+                  f"{MIN_QUESTIONS} are needed), difference {d['difference']:+.4f}")
+            continue
         print(f"Fine-tuned vs {LABELS[rival]}: {d['verdict']} ({d['difference']:+.4f}, 95% interval "
               f"{d['low']:+.4f} to {d['high']:+.4f})")
     print(c["advice"])

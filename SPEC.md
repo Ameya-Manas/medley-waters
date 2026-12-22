@@ -1294,7 +1294,8 @@ fine-tuning (SFT) with LoRA on one GPU or on the CPU. Code: `medley_waters.finet
   generated.
 - **FT-22 Uncertainty.** Each difference has a 95% interval from a paired bootstrap over
   questions. The verdict is `better` or `worse` only when the interval excludes zero and
-  there are at least 10 questions, otherwise `no clear difference`.
+  there are at least 10 questions, otherwise `no clear difference`. With fewer than 10 the
+  command prints that there are too few to tell instead of an interval.
 - **FT-23 Answers to read.** `test_answers.jsonl` holds every generated test answer of all
   contestants side by side.
 - **FT-24 Own metric.** `function(answer, row) -> number`, higher is better; `row` holds all

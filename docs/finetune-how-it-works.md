@@ -155,7 +155,46 @@ whole interval is on one side of zero does mw say "better" or "worse".
 
 ## 8. Measured
 
-MEASURED_HERE
+Nothing here ran on a GPU yet. These are small CPU runs with SmolLM2-135M, a model about
+fifteen times smaller than the default. They show that the machinery works and which way the
+settings push, not what the default model achieves.
+
+**An easy task it can learn.** 240 made-up support tickets, each to be answered with a team
+name: 192 to train, 24 to pick the checkpoint, 24 to test, under 4 minutes.
+
+| | loss | exact match |
+|---|---|---|
+| original model | 6.64 | 0.00 |
+| original + examples in prompt | 0.41 | 0.29 |
+| fine-tuned | 0.0009 | 1.00 |
+
+The tickets followed a pattern, so real data will not look this clean.
+
+**Real, noisy data.** "Is this tweet about a real disaster?", 192 tweets to train, 24 to pick
+the checkpoint, the same 200 to test. Always answering with the base rate would score a loss
+of about 0.34, so anything near that has learned little.
+
+| batch | learning rate | rank | seed | test loss | best update |
+|---|---|---|---|---|---|
+| 16 | 2e-4 | 16 | 0 | 0.369 | 6 of 41 |
+| 8 | 2e-4 | 16 | 0 | 0.346 | 12 of 81 |
+| 4 | 2e-4 | 16 | 0 | 0.327 | 26 of 162 |
+| 4 | 2e-4 | 16 | 1 | 0.306 | 13 of 162 |
+| 8 | 1e-4 | 16 | 0 | 0.355 | 12 of 81 |
+| 8 | 5e-4 | 16 | 0 | 0.315 | 60 of 81 |
+| 4 | 5e-4 | 16 | 0 | 0.292 | 26 of 162 |
+| 4 | 5e-4 | 16 | 1 | 0.275 | 78 of 162 |
+| 8 | 2e-4 | 64 | 0 | 0.332 | 6 of 81 |
+
+- **Smaller batches helped on small data**, because they give more updates. That is why mw
+  uses 4 below 200 training examples, 8 below 800 and 16 above.
+- **5e-4 beat 2e-4 in all three pairs.** The default stays at 2e-4 until the same comparison
+  has run on the default model: a tiny model often needs a larger step. If you have a few
+  hundred examples, `--lr 5e-4` is worth a try.
+- **The best update usually came early.** After it the model memorises the training tweets,
+  which is why mw keeps the update with the best validation loss, not the last.
+- With one or two seeds, differences of 0.02 or less mean nothing: changing only the seed
+  moved the loss by that much.
 
 ## 9. If the result is poor
 
@@ -163,6 +202,7 @@ MEASURED_HERE
 - **More and more varied examples** beat every setting. A few hundred clean ones is a good
   start.
 - **"No clear difference" with a small test:** give a larger `--eval-data`.
-- **Validation loss rises early:** lower `--lr` to 1e-4.
+- **Validation loss rises early:** normal on small data, and mw already kept the best update.
+  More examples help most.
 - **Many examples and the loss is still falling at the end:** `--rank 32` or `--epochs 5`.
 - **Same task, larger model:** `--model Qwen/Qwen3.5-4B`.

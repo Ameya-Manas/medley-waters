@@ -291,6 +291,21 @@ def test_ft4_progress_is_structured(trained):
     assert steps and {"step", "steps", "seconds", "seconds_left"} <= set(steps[-1])
 
 
+def test_ft22_few_questions_are_called_out(capsys):
+    from medley_waters.finetune_cli import print_comparison
+
+    diff = {"difference": -0.5, "low": -0.8, "high": -0.2, "verdict": "no clear difference"}
+    c = {"primary_metric": "loss", "test_examples": 6, "generated_examples": 0, "advice": "",
+         "scores": {"original": {"loss": 1.0}, "tuned": {"loss": 0.5}}, "differences": {"original": {"loss": diff}}}
+    diff["questions"] = 6
+    print_comparison(c)
+    text = capsys.readouterr().out
+    assert "too few test questions to tell (6;" in text and "interval" not in text
+    diff["questions"] = 60
+    print_comparison(c)
+    assert "95% interval" in capsys.readouterr().out
+
+
 def test_ft2_predict_keeps_columns_and_names_the_answer(trained, work, capsys):
     new = orders().drop(columns="answer").iloc[:6].copy()
     new.loc[new.index[2], "question"] = None
@@ -396,7 +411,8 @@ def test_resume_continues_from_the_last_checkpoint(trained, work, options, monke
         finetune.resume(folder, changed)
     baseline = json.loads((folder / "baseline.json").read_text())["original"]["scores"]["exact_match"]
     folder = folder.rename(work / "moved")  # e.g. copied into a new notebook session
-    model = finetune.resume(folder)
+    monkeypatch.chdir(work)
+    model = finetune.resume("moved")  # a relative path must reach the job, which runs elsewhere
     t = model.report["training"]
     assert t["resumed"] and t["validation_history"][0]["update"] > 0
     assert model.report["comparison"]["scores"]["original"]["exact_match"] == pytest.approx(np.mean(baseline))
