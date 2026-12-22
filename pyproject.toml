@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=68"]
+requires = ["setuptools>=77"]  # 77 reads the license fields below
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -7,6 +7,8 @@ name = "medley-waters"
 version = "0.16.0"
 description = "ML Algo Junction: pick the algorithm that fits your application; train and serve it on Ray."
 requires-python = ">=3.10"
+license = "Apache-2.0"
+license-files = ["LICENSE", "NOTICE"]
 dependencies = [
   "ray[data,train,tune,serve]>=2.50",
   "scikit-learn>=1.4",

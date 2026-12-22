@@ -635,3 +635,10 @@ Further options, each to be measured with `mw rag eval` before it becomes a defa
 - **Reasoning query rewrites:** for "why/how" questions, let the LLM write out its
   reasoning as the search query (large gains on the BRIGHT benchmark with a strong LLM).
 - Also still open: Chroma as a vector store.
+
+## License
+
+[Apache License 2.0](LICENSE). Copyright 2026 C Ameya Manas.
+
+The models and datasets that mw downloads have their own licenses; check them before
+commercial use.
