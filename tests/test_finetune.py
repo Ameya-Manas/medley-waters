@@ -320,6 +320,38 @@ def test_ft2_predict_keeps_columns_and_names_the_answer(trained, work, capsys):
     assert list(finetune.load(trained.folder).predict(orders().iloc[:2]).columns) == ["sku", "question", "answer"]
 
 
+def test_ft3_merging_does_not_round_the_training_away(trained, work):
+    import torch
+    from transformers import AutoModelForCausalLM, AutoTokenizer
+    from medley_waters.finetune.worker import merge
+    from medley_waters.rag.llm import _gpu_dtype
+
+    base, out = work / "base-bf16", work / "merged-from-bf16"  # most models are published in bf16
+    tok = AutoTokenizer.from_pretrained(trained.report["base_model"])
+    AutoModelForCausalLM.from_pretrained(trained.report["base_model"], dtype=torch.bfloat16).save_pretrained(str(base))
+    tok.save_pretrained(str(base))
+    merge(str(base), trained.folder / "adapter", out, tok)
+    merged = AutoModelForCausalLM.from_pretrained(str(out), dtype="auto")
+    assert merged.dtype == torch.float16 == _gpu_dtype(str(out)) and _gpu_dtype(str(base)) == torch.bfloat16
+
+    from peft import PeftModel
+    exact = PeftModel.from_pretrained(AutoModelForCausalLM.from_pretrained(str(base), dtype=torch.float32),
+                                      str(trained.folder / "adapter")).merge_and_unload().state_dict()
+    for name, saved in merged.state_dict().items():
+        limit = exact[name].abs() * 2 ** -10 + 1e-6  # fp16 rounding; bf16 would be 8 times coarser
+        assert ((saved.float() - exact[name]).abs() <= limit).all(), name
+
+
+def test_ft3_answers_come_from_the_tested_model(trained, monkeypatch):
+    fresh = finetune.load(trained.folder)
+    assert hasattr(fresh._ready()[0], "peft_config")  # the original plus the adapter
+    away = finetune.load(trained.folder)
+    away.report = {**away.report, "base_model": "/no/such/model"}
+    assert not hasattr(away._ready()[0], "peft_config")  # the original is gone: the merged copy
+    chat = [[{"role": "user", "content": orders()["question"][0]}]]
+    assert fresh.answer(chat) == away.answer(chat)
+
+
 def test_ft3_merged_model_works_as_a_rag_llm(trained):
     from medley_waters.rag.llm import HFLLM
 
@@ -420,6 +452,234 @@ def test_resume_continues_from_the_last_checkpoint(trained, work, options, monke
     assert t["updates"] == whole["training"]["updates"]
     assert model.report["comparison"]["scores"]["tuned"]["loss"] == pytest.approx(
         whole["comparison"]["scores"]["tuned"]["loss"], rel=0.02)
+
+
+# ---- FT-17: several GPUs -----------------------------------------------------------------
+def test_ft17_how_many_processes(monkeypatch):
+    from medley_waters.finetune import launch
+
+    monkeypatch.setattr(launch, "_visible_gpus", lambda: 2)
+    monkeypatch.setattr(launch.sys, "platform", "linux")
+    count = lambda gpus: launch._workers(Settings(gpus=gpus).validate(), "cuda")  # noqa: E731
+    assert (count("auto"), count("1"), count(2)) == (2, 1, 2)
+    assert launch._workers(Settings(), "cpu") == 1
+    with pytest.raises(FinetuneError, match="--gpus 3: this machine has 2 GPUs"):
+        count("3")
+    with pytest.raises(FinetuneError, match="auto or a number"):
+        count("two")
+    monkeypatch.setattr(launch.sys, "platform", "win32")
+    assert count("auto") == 1
+    with pytest.raises(FinetuneError, match="Linux only"):
+        count("2")
+
+
+def test_ft17_visible_gpus_follow_the_environment(monkeypatch):
+    from medley_waters import devices
+    from medley_waters.finetune import launch
+
+    monkeypatch.setattr(devices, "local_gpus", lambda: [{"name": "T4"}] * 4)
+    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+    assert launch._visible_gpus() == 4
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0,2")
+    assert launch._visible_gpus() == 2
+
+
+def test_ft17_the_batch_is_shared_not_multiplied(monkeypatch):
+    from medley_waters.finetune.team import Team
+    from medley_waters.finetune.worker import effective_batch
+
+    assert [effective_batch(None, n, 2) for n in (100, 500, 5000)] == [4, 8, 16]
+    assert effective_batch(None, 5000, 3) == 15 and effective_batch(1, 5000, 2) == 2
+    items = list(range(7))
+    parts = [Team(r, 3).share(items) for r in range(3)]
+    assert sorted(sum(parts, [])) == items
+    monkeypatch.setattr(Team, "gather", lambda self, value: parts)
+    assert Team(1, 3).merge(parts[1]) == items
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="several GPUs are supported on Linux only")
+def test_ft17_two_processes_train_like_one(trained, work, options, monkeypatch):
+    """Two CPU processes stand in for two GPUs: same batches, same losses, same answers."""
+    from medley_waters.finetune import launch
+
+    monkeypatch.setattr(launch, "_workers", lambda settings, device: 2)
+    events = []
+    r = finetune.train(str(work / "orders.csv"), out=work / "pair", show=events.append, adapter_only=True,
+                       **options).report
+    one = trained.report
+    assert (r["hardware"]["processes"], one["hardware"]["processes"]) == (2, 1)
+    assert r["training"]["batch_size"] == one["training"]["batch_size"] == 8
+    losses = [[h["validation_loss"] for h in x["training"]["validation_history"]] for x in (r, one)]
+    assert losses[0] == pytest.approx(losses[1], rel=0.02)
+    assert r["comparison"]["scores"]["original"]["loss"] == pytest.approx(one["comparison"]["scores"]["original"]["loss"])
+    assert r["comparison"]["scores"]["tuned"] == pytest.approx(one["comparison"]["scores"]["tuned"], rel=0.02)
+    answers = [(work / d / "test_answers.jsonl").read_text() for d in ("pair", "model")]
+    assert answers[0] == answers[1]
+    said = [e["message"] for e in events if e["message"]]
+    assert len(said) == len(set(said))  # only one process reports
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="several GPUs are supported on Linux only")
+def test_ft17_a_problem_in_one_process_stops_all(trained, work, options, monkeypatch):
+    from medley_waters.finetune import launch
+
+    (work / "late.py").write_text("calls = []\ndef score(answer, row):\n    calls.append(1)\n"
+                                  "    if len(calls) > 3:\n        raise ValueError('boom')\n    return 1.0\n")
+    monkeypatch.setattr(launch, "_workers", lambda settings, device: 2)
+    with pytest.raises(FinetuneError, match="boom"):  # only the first process runs the metric
+        finetune.train(str(work / "orders.csv"), out=work / "stopped", metric=f"{work / 'late.py'}:score", **options)
+
+
+def test_ft27_a_resumed_run_keeps_its_batch(tmp_path):
+    from medley_waters.finetune.team import Team
+    from medley_waters.finetune.worker import Job
+
+    job = Job({"folder": str(tmp_path), "settings": Settings(batch_size=4).to_dict(), "split": {}, "device": "cpu",
+               "started": 0.0, "resume": True})
+    job.train_items = [None] * 100
+    (tmp_path / "fit.json").write_text(json.dumps({"four_bit": False, "micro_batch": 2, "batch": 8}))
+    job.team = Team(0, 2)
+    job.set_batch()
+    assert (job.batch, job.share) == (8, 4)
+    job.team = Team(0, 3)
+    with pytest.raises(FinetuneError, match="3 GPUs cannot share equally.*--gpus 1"):
+        job.set_batch()
+
+
+# ---- FT-28 .. FT-30: serving -------------------------------------------------------------
+def test_ft28_requests(trained):
+    from medley_waters.finetune.serving import Requests
+
+    r = Requests(trained, "orders")
+    user = {"role": "user", "content": "hi"}
+    assert r.parse({"question": "hi"}) == ([[user]], r.default_new, "question")
+    assert r.parse({"questions": ["hi", "hi"], "max_new_tokens": 5}) == ([[user], [user]], 5, "questions")
+    assert r.parse({"instances": [{"question": "hi", "sku": "1"}]})[0] == [[user]]
+    assert r.parse_openai({"messages": [{"role": "user", "content": [{"type": "text", "text": "hi"}]}],
+                           "max_tokens": 7}) == ([user], 7)
+    for body, why in [({}, "exactly one of"), ({"question": "a", "messages": []}, "exactly one of"), ([], "exactly one of"),
+                      ({"question": " "}, "non-empty text"), ({"questions": "hi"}, "non-empty list"),
+                      ({"messages": [{"role": "assistant", "content": "x"}]}, "ends with a user message"),
+                      ({"instances": [{"sku": "1"}]}, "column 'question'"),
+                      ({"question": "a", "max_new_tokens": 10**9}, "from 1 to 2048")]:
+        with pytest.raises(FinetuneError, match=why):
+            r.parse(body)
+    with pytest.raises(FinetuneError, match="Streaming"):
+        r.parse_openai({"messages": [user], "stream": True})
+    trained.settings.system = "Be brief"
+    try:
+        assert r.parse({"question": "hi"})[0][0][0] == {"role": "system", "content": "Be brief"}
+    finally:
+        trained.settings.system = None
+
+
+def test_ft28_serve_over_http(trained):
+    import socket
+
+    import requests
+    from ray import serve
+
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+    serve.start(http_options={"host": "127.0.0.1", "port": port})
+    try:
+        finetune.serve(trained.folder, name="orders", device="cpu")
+        web, url = requests.Session(), f"http://127.0.0.1:{port}/orders"
+        web.trust_env = False  # no proxy for this machine
+        ask = lambda body, path="": web.post(url + path, json=body, timeout=60)  # noqa: E731
+        asked = ["order 3 small red lamp in the city", "order 4 large blue desk in the city"]
+        assert ask({"question": asked[0]}).json() == {"answer": "red | lamp"}
+        assert ask({"questions": asked}).json() == {"answers": ["red | lamp", "blue | desk"]}
+        assert web.get(url, timeout=60).json()["kind"] == "finetune"
+        chat = ask({"model": "orders", "messages": [{"role": "user", "content": asked[1]}]}, "/v1/chat/completions").json()
+        assert chat["choices"][0]["message"] == {"role": "assistant", "content": "blue | desk"}
+        assert chat["choices"][0]["finish_reason"] == "stop"
+        assert web.get(url + "/v1/models", timeout=60).json()["data"][0]["id"] == "orders"
+        bad = ask({"nothing": 1})
+        assert bad.status_code == 400 and "exactly one of" in bad.json()["error"]
+        assert web.post(url, data="{oops", timeout=60).status_code == 400
+        assert callable(finetune.serve)  # not replaced by a module of the same name
+    finally:
+        serve.shutdown()
+
+
+# ---- FT-31, P-10: MCP tools --------------------------------------------------------------
+def _mcp(root, calls, **kwargs):
+    """[(tool, arguments)] -> results, over an in-process client."""
+    import asyncio
+
+    pytest.importorskip("mcp.server.mcpserver")
+    from mcp import Client
+
+    from medley_waters.mcp_server import Workspace, build_server
+
+    server = build_server(Workspace(roots=[root]), **kwargs)
+
+    async def go():
+        async with Client(server) as c:
+            tools = {t.name: t for t in (await c.list_tools()).tools}
+            return tools, [await c.call_tool(name, args) for name, args in calls]
+
+    try:
+        return asyncio.run(go())
+    finally:
+        server.jobs.shutdown()
+
+
+def test_ft31_tools_offer_every_option(work):
+    from dataclasses import fields
+
+    tools, _ = _mcp(work, [])
+    offered = set(tools["finetune_train"].input_schema["properties"])
+    assert {f.name for f in fields(Settings)} - {"model"} <= offered and "llm" in offered
+    assert tools["finetune_check"].annotations.read_only_hint and not tools["finetune_train"].annotations.read_only_hint
+
+
+def test_p10_tools_refuse_code_and_outside_paths(work, tmp_path):
+    (work / "m.py").write_text("def score(answer, row):\n    return 1.0\n")
+    (tmp_path / "x.csv").write_text("question,answer\na,b\n")
+    foreign = work / "foreign"
+    foreign.mkdir()
+    state = {"settings": {"metric": str(work / "m.py") + ":score", "model": "a/b"}, "data": {"source": str(tmp_path / "x.csv")}}
+    (foreign / "run.json").write_text(json.dumps(state))
+    _, results = _mcp(work, [
+        ("finetune_train", {"data": "orders.csv", "metric": "m.py:score"}),
+        ("finetune_train", {"data": str(tmp_path / "x.csv")}),
+        ("finetune_check", {"data": "orders.csv", "llm": str(tmp_path)}),
+        ("finetune_check", {"data": "orders.csv", "eval_data": str(tmp_path / "x.csv")}),
+        ("finetune_train", {"resume": "foreign"}),
+        ("finetune_train", {"resume": "foreign", "lr": 0.1}),
+        ("finetune_train", {}),
+        ("finetune_predict", {"model": "foreign", "questions": ["a"]}),
+        ("finetune_predict", {"model": "model"})])
+    texts = [r.content[0].text for r in results]
+    assert all(r.is_error for r in results), texts
+    for text, why in zip(texts, ["--allow-code", "outside the workspace", "outside the workspace", "outside the workspace",
+                                 "--allow-code", "keeps the settings", "Give data", "unfinished run", "either data or questions"]):
+        assert why in text
+    _, (r,) = _mcp(work, [("finetune_train", {"resume": "foreign"})], allow_code=True)
+    assert r.is_error and "outside the workspace" in r.content[0].text
+
+
+def test_ft31_train_and_predict_as_jobs(trained, work, tiny_model):
+    args = {"data": "orders.csv", "llm": tiny_model, "lr": 0.005, "rank": 32, "batch_size": 8, "epochs": 1.0, "generate": 8,
+            "device": "cpu", "adapter_only": True, "out": "by-agent", "wait_seconds": 240}
+    asked = ["order 3 small red lamp in the city", "order 4 large blue desk in the city"]
+    _, (train, answers, info, wrong) = _mcp(work, [
+        ("finetune_train", args),
+        ("finetune_predict", {"model": "model", "questions": asked, "wait_seconds": 200}),
+        ("model_info", {"model": "by-agent"}),
+        ("predict", {"model": "model", "data": "orders.csv"})])
+    job = train.structured_content
+    assert job["status"] == "succeeded", job
+    assert job["result"]["verdict"]["original"] and job["result"]["advice"]
+    assert any("Scoring the fine-tuned model" in line for line in job["log_tail"] + [open(job["log_file"]).read()])
+    rows = answers.structured_content
+    assert rows["status"] == "succeeded", rows
+    assert [r["answer"] for r in rows["result"]["preview"]] == ["red | lamp", "blue | desk"]
+    assert info.structured_content["kind"] == "finetune"
+    assert wrong.is_error and "use finetune_predict" in wrong.content[0].text
 
 
 def test_max_hours_stops_training_but_still_reports(work, options):

@@ -41,7 +41,9 @@ class FineTunedModel:
 
     # ---- loading -----------------------------------------------------------------------
     def _ready(self, device: Optional[str] = None):
-        """The tuned model and its chat format, loaded once, on a GPU when there is one."""
+        """The tuned model and its chat format, loaded once, on a GPU when there is one. It is
+        the original model plus the adapter, exactly what was tested; the merged copy is for
+        other programs, and used here only if the original cannot be loaded."""
         if self._tuned is None:
             require_finetune()
             from ..devices import device_policy, gpu_available_here
@@ -51,15 +53,26 @@ class FineTunedModel:
             use_gpu = device_policy(device) != "cpu" and gpu_available_here()
             self._precision = pick_precision("cuda" if use_gpu else "cpu")
             self._chat = Chat(load_tokenizer(str(self.folder / "adapter")))
-            if self.merged_path:
+            try:
+                original = load_model(self.report["base_model"], self._precision)
+            except OSError:  # no internet and not in the cache, or a local model that was moved
+                if not self.merged_path:
+                    raise
                 self._tuned = load_model(str(self.merged_path), self._precision)
             else:
                 from peft import PeftModel
 
-                self._tuned = PeftModel.from_pretrained(load_model(self.report["base_model"], self._precision),
-                                                        str(self.folder / "adapter"))
+                self._tuned = PeftModel.from_pretrained(original, str(self.folder / "adapter"))
             self._tuned.eval()
         return self._tuned, self._chat, self._precision
+
+    def count_tokens(self, text: str) -> int:
+        return len(self._ready()[1].ids(text))
+
+    def warm_up(self, device: Optional[str] = None) -> "FineTunedModel":
+        """Load the weights now instead of at the first question."""
+        self._ready(device)
+        return self
 
     # ---- predicting --------------------------------------------------------------------
     def answer(self, conversations: list[list[dict[str, str]]], max_new_tokens: Optional[int] = None,

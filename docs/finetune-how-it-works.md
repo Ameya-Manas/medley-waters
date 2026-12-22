@@ -13,7 +13,8 @@ step. The rules are SPEC section FT; the code is
 - [6. Training and when it stops](#6-training-and-when-it-stops)
 - [7. Did it work?](#7-did-it-work)
 - [8. Measured](#8-measured)
-- [9. If the result is poor](#9-if-the-result-is-poor)
+- [9. Using it from other programs](#9-using-it-from-other-programs)
+- [10. If the result is poor](#10-if-the-result-is-poor)
 
 ---
 
@@ -70,6 +71,14 @@ learning rate of full fine-tuning. The default is 5e-4, chosen by the comparison
 At the end the two matrices are multiplied out and added to `W`. The result in `merged/`
 is an ordinary model that needs no LoRA software. `adapter/` holds just the matrices.
 
+Merging has a trap. Most models are published in bf16, which keeps about 3 digits per
+number, and LoRA often changes a weight by less than that: rounded back to bf16, the change
+disappears. On a small model trained for 5 updates, a merged bf16 copy gave the right first
+word a probability of 27% instead of 64%. So mw stores the merged copy in fp16, which has the
+same size and more digits (the probabilities then differ by about 0.1%), and `mw finetune
+predict` and `serve` use the original model plus the adapter, exactly what was tested. If you
+load `merged/` in another program, choose fp16 or fp32 there.
+
 ## 4. From your rows to tokens
 
 Chat models expect a precise layout, their *chat template*. For Qwen3.5:
@@ -117,6 +126,22 @@ up and skips the odd update that overflows; the LoRA weights themselves stay in 
 If the GPU fails, mw stops instead of quietly moving to the CPU, where the same run could
 take days.
 
+### Several GPUs
+
+On Linux, mw starts one process per GPU (`--gpus auto`). Each holds the whole model and
+takes its share of every update: with a batch of 16 and two GPUs, each computes the
+gradient of 8 examples, PyTorch averages the two, and both copies make the same step. That
+is the same arithmetic as one GPU doing 8 + 8, so batch size, learning rate and number of
+updates stay as they were. A common alternative gives every GPU a full batch. That makes
+fewer, larger steps and quietly changes the result.
+
+- The test questions are divided among the GPUs too.
+- Two GPUs are not twice as fast: loading, averaging and saving take the same time as before.
+- This helps with speed, not size: the model must still fit on each GPU. Splitting one model
+  across GPUs is a later step.
+- With different cards in one machine the smallest decides what fits and the slowest sets
+  the pace. `--gpus 1` or `CUDA_VISIBLE_DEVICES` picks one.
+
 ## 6. Training and when it stops
 
 Up to 3 passes over the data. Twelve times per run the model is checked on the validation
@@ -126,7 +151,7 @@ data and worse on everything else.
 
 - `--max-hours 8` stops early enough to still run the test and save.
 - `mw finetune train --resume RUN` continues after a crash or a closed notebook, and ends
-  where an uninterrupted run would have.
+  where an uninterrupted run would have, even with another number of GPUs (`--gpus`).
 
 ## 7. Did it work?
 
@@ -227,7 +252,42 @@ of about 0.34, so anything near that has learned little.
 - With one or two seeds, differences of 0.02 or less mean nothing: changing only the seed
   moved the loss by that much.
 
-## 9. If the result is poor
+**Two processes against one.** On the CPU, with a tiny model made for the tests, two
+processes sharing each batch gave the same validation loss at every check and the same
+answers as one. The time saved needs real GPUs and has not been measured yet.
+
+## 9. Using it from other programs
+
+`mw finetune serve MODEL` loads the model once and answers over HTTP:
+
+```bash
+curl -X POST http://localhost:8000/support-sft -H 'Content-Type: application/json' \
+     -d '{"question": "Where is my order?"}'        # {"answer": "..."}
+```
+
+`questions` takes a list, `messages` a conversation, and `instances` rows with the columns of
+the training file. Questions that arrive within a few hundredths of a second are answered
+together, which a GPU does almost as fast as one. `--replicas 2` puts a copy on each of two
+GPUs. Programs written for OpenAI's chat API work with the base URL
+`http://localhost:8000/support-sft/v1` and any key:
+
+```python
+from openai import OpenAI
+
+client = OpenAI(base_url="http://localhost:8000/support-sft/v1", api_key="unused")
+client.chat.completions.create(model="support-sft", messages=[{"role": "user", "content": "Where is my order?"}])
+```
+
+It answers the same question always the same way and does not stream. It has no password:
+`--host 0.0.0.0` opens it to everyone who can reach the machine.
+
+An AI agent does the same work through [MCP](mcp-how-it-works.md): `finetune_check`,
+`finetune_train` (a background job) and `finetune_predict`. The tool result includes the
+verdict, so the agent can tell you when fine-tuning was not worth it. An agent may not pass
+its own `--metric`, because that runs a Python file, unless you start the server with
+`mw mcp --allow-code`.
+
+## 10. If the result is poor
 
 - **Read `test_answers.jsonl` first.** Wrong labels in the data are the most common cause.
 - **More and more varied examples** beat every setting. A few hundred clean ones is a good

@@ -62,7 +62,8 @@ class Settings:
                                      minimum=1)
     quantize: str = _opt("auto", "auto: 4-bit only when the model does not fit otherwise",
                          choices=("auto", "none", "4bit"))
-    gpus: str = _opt("auto", "GPUs to train on; one for now", choices=("auto", "0", "1"))
+    gpus: str = _opt("auto", "GPUs to train on: auto uses all of this machine's GPUs (one on Windows), 0 the CPU. "
+                             "Several GPUs split each batch; the batch size stays the same")
     device: Optional[str] = _opt(None, "default auto (env MW_DEVICE)", choices=("auto", "gpu", "cpu"))
     max_hours: Optional[float] = _opt(None, "time budget: training stops early enough to still evaluate "
                                             "and save", minimum=0.0)
@@ -81,6 +82,9 @@ class Settings:
                 raise FinetuneError(f"{flag(f.name)} must be one of {', '.join(choices)}, got {v!r}")
             if low is not None and (v < low or (low == 0.0 and isinstance(low, float) and v <= 0)):
                 raise FinetuneError(f"{flag(f.name)} must be {'above 0' if low == 0.0 else f'at least {low}'}, got {v}")
+        self.gpus = str(self.gpus).strip().lower()
+        if self.gpus != "auto" and not (self.gpus.isascii() and self.gpus.isdigit()):
+            raise FinetuneError(f"--gpus must be auto or a number, got {self.gpus!r}")
         if self.method not in BUILT:
             raise FinetuneError(f"--method {self.method} is planned but not built yet; only sft is available")
         return self
@@ -131,7 +135,7 @@ def add_arguments(parser) -> None:
                 kw["choices"] = f.metadata["choices"]
             else:
                 kw["metavar"] = {"eval_data": "FILE", "metric": "FILE.py:FUNCTION", "model": "NAME",
-                                 "max_hours": "H", "prompt_col": "COL", "answer_col": "COL",
+                                 "max_hours": "H", "gpus": "auto|N", "prompt_col": "COL", "answer_col": "COL",
                                  "system": "TEXT"}.get(f.name, "N")
         parser.add_argument(flag(f.name), **kw)
 

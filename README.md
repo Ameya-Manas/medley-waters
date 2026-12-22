@@ -5,7 +5,7 @@ with the same three calls whatever the algorithm. Data can be any size and any
 mix of numbers, categories, dates and free text, and a GPU is used automatically
 when one is present. The rules are in [SPEC.md](SPEC.md).
 
-What is in it (v0.17.0):
+What is in it (v0.18.0):
 
 | Paradigm | Command | Section |
 |---|---|---|
@@ -304,6 +304,7 @@ mw finetune check support.csv        # reads the data, tests memory, estimates t
 mw finetune train support.csv        # LoRA fine-tuning, then a comparison with the original model
 mw finetune predict mw-models/<model> new_questions.csv -o answers.csv   # all columns + the answer
 mw finetune eval mw-models/<model> more_examples.csv                     # compare again on other data
+mw finetune serve mw-models/<model>                                      # answer over HTTP
 mw rag ask "..." --llm hf:mw-models/<model>/merged                       # use it in RAG
 ```
 
@@ -317,7 +318,13 @@ when fine-tuning was not needed.
 
 `--max-hours H` keeps a run inside a time limit, and `--resume RUN` continues an interrupted
 one. It needs Python 3.11 and, for the default model, an NVIDIA GPU (Unsloth lists 5 GB of
-memory for it); without one a smaller model trains slowly on the CPU.
+memory for it); without one a smaller model trains slowly on the CPU. On Linux it uses all
+GPUs of the machine (`--gpus 1` for one): they split every batch, so the result stays
+comparable and the run is shorter.
+
+`mw finetune serve` also speaks the OpenAI chat format at `http://localhost:8000/<model>/v1`,
+so programs written for that API can use your model. AI agents can check, train and ask
+through [MCP](#use-it-from-claude-or-another-ai-agent-mcp).
 [examples/finetune_kaggle.ipynb](examples/finetune_kaggle.ipynb) runs it on Kaggle's free
 GPUs. How it works, step by step: [docs/finetune-how-it-works.md](docs/finetune-how-it-works.md).
 
@@ -328,6 +335,7 @@ finetune.check("support.csv")                          # what fits, how long it 
 model = finetune.train("support.csv", max_hours=2)
 model.report["comparison"]["advice"]
 model.predict("new_questions.csv")                     # a DataFrame
+finetune.serve(model.folder)                           # Ray Serve endpoint
 ```
 
 ## Use it from Claude or another AI agent (MCP)
@@ -346,6 +354,7 @@ your documents, all on your machine. Install the extra once: `pip install -e ".[
 | `job_status`, `list_jobs`, `cancel_job` | follow a job (last log lines, result), or stop it |
 | `predict`, `explain` | predictions file + summary; SHAP ranking and one row's contributions |
 | `recommend_train`, `recommend` | train a recommender (job); top items for a user, a list of items, or items similar to one, with optional diversity / genre-balance dials |
+| `finetune_check`, `finetune_train`, `finetune_predict` | what fits and how long it takes; fine-tune a language model and compare it with the original; answer questions with it (jobs) |
 | `list_models`, `model_info`, `list_algorithms`, `workspace_info` | what is there |
 
 The server only touches files inside its **workspace roots** (`--root`, repeatable).
@@ -551,6 +560,8 @@ src/medley_waters/
     launch.py         check(), train(), resume(): start the job, build the report
     evaluate.py       three-way comparison, scores, bootstrap intervals, verdict
     model.py          a saved model: predict, evaluate, info
+    team.py           several GPUs: sharing work, agreeing, combining results
+    serving.py        Ray Serve deployment, OpenAI chat format
     progress.py       progress.jsonl
   mcp_server/         `mw mcp`: MCP server for AI agents (SPEC P)
     server.py         the tools (RAG in process, tabular work as jobs)
@@ -655,8 +666,7 @@ mw train ...
 - **GPU-only tabular models** to measure on a real NVIDIA machine: TabDPT, RealMLP, and
   Qwen3-Reranker / Qwen3-Embedding for `mw rag`.
 - **Clustering** as a plugin pack on the same registry.
-- **Fine-tuning:** two GPUs, `mw finetune serve` and MCP tools; then DPO, GRPO, and models
-  split across GPUs.
+- **Fine-tuning:** DPO, then GRPO, then models split across GPUs.
 - **RAG:** see the [RAG roadmap](#rag-roadmap-optional-next-steps) below.
 - Model registry / experiment tracking (MLflow), then the no-code UI on top of
   `list_algorithms()` + `train()` + `serve()`.

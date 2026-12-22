@@ -956,7 +956,8 @@ API: it adds no modelling of its own. Code: `medley_waters.mcp_server`; the `mcp
   carry the path of their image); the tabular tools `list_algorithms`, `train_model`,
   `predict`, `explain`, `list_models`, `model_info`; the recommendation tools
   `recommend_train` (a job) and `recommend` (in process, user / users / items /
-  similar_to; `model_info` accepts a recommender too); and the job tools `job_status`,
+  similar_to; `model_info` accepts a recommender too); the fine-tuning tools of FT-31; and
+  the job tools `job_status`,
   `list_jobs`, `cancel_job`. Each has a description written for a model, a JSON schema
   from its type hints, and annotations (read-only, destructive). Results are JSON.
 - **P-2 Transports.** stdio by default (the client starts `mw mcp` and talks over
@@ -1004,6 +1005,9 @@ API: it adds no modelling of its own. Code: `medley_waters.mcp_server`; the `mcp
 - **P-9 Local by default.** Nothing leaves the machine except what the user's own
   settings send: an API LLM for `rag_ask` (`local_only=true` prevents it) and remote
   datasets with `--allow-remote`.
+- **P-10 No code from an agent.** `finetune_train` refuses `metric`, which runs a Python
+  file, unless the server was started with `--allow-code`; so does resuming a run that uses
+  one. The paths stored in a resumed run are checked like any other path (P-4).
 
 ## 7k. Recommendation (U)
 
@@ -1230,7 +1234,10 @@ fine-tuning (SFT) with LoRA on one GPU or on the CPU. Code: `medley_waters.finet
 - **FT-3 Run folder.** `adapter/` (the LoRA weights), `merged/` (an ordinary Hugging Face
   model; left out with `--adapter-only`), `report.json` with the exact settings,
   `test_answers.jsonl` and `progress.jsonl`. The merge starts from the original weights in
-  their own precision, also after 4-bit training. `mw rag --llm hf:RUN/merged` MUST work.
+  their own precision, also after 4-bit training, except that bf16 weights are stored as
+  fp16: bf16 rounds away changes as small as LoRA's. `mw rag --llm hf:RUN/merged` MUST work
+  and MUST NOT convert it to bf16. `predict`, `eval` and `serve` use the original model plus
+  the adapter, as tested, and `merged/` only when the original cannot be loaded.
 - **FT-4 Structure for an agent or UI.** Every command takes `--json`. `progress.jsonl` has
   one object per event (stage, seconds; in training also step, steps, loss or validation
   loss, seconds left). Options are declared once (`Settings`): the flags, the saved
@@ -1274,7 +1281,13 @@ fine-tuning (SFT) with LoRA on one GPU or on the CPU. Code: `medley_waters.finet
   with 4-bit on a bf16 GPU, where TRL uses bf16.
 - **FT-16 Nothing is tied to one card.** Batch, precision and quantization come from the
   detected device and the fit test.
-- **FT-17 Several GPUs.** Planned; `--gpus` accepts `auto`, `0` and `1` for now.
+- **FT-17 Several GPUs.** `--gpus auto` (default) uses every GPU of the machine, `N` that
+  many, `0` the CPU. One process per GPU holds the whole model and they split each update
+  between them, so batch size, learning rate and number of updates MUST stay those of one
+  GPU (only a batch that does not divide evenly is rounded, and mw says so). The fit test
+  runs on each GPU and the smallest result counts; scoring is divided too. One process
+  writes files and progress. A problem in one process stops all of them with its message.
+  Linux only: elsewhere `auto` means one GPU and a larger number is refused.
 - **FT-18 One prompt format.** Training, evaluation and prediction build prompts with the
   model's own chat template, thinking off. Where a template rewrites earlier turns (Qwen3.5
   drops their thinking block), each assistant turn is its own training example, so every
@@ -1311,7 +1324,26 @@ fine-tuning (SFT) with LoRA on one GPU or on the CPU. Code: `medley_waters.finet
 - **FT-26 Time budget.** `--max-hours` counts from the start of the command. Training stops
   early enough to score and save, using the time the original model's test took.
 - **FT-27 Resume.** `--resume RUN` continues from the last checkpoint with the same settings
-  and MUST end where an uninterrupted run would. Changed data is refused.
+  and MUST end where an uninterrupted run would. Changed data is refused. Only the time
+  budget and the number of GPUs may differ from the first session.
+
+**Serving and agents**
+
+- **FT-28 Serve.** `mw finetune serve MODEL` (Python: `finetune.serve`) answers over HTTP
+  with Ray Serve, on this machine only unless `--host` says otherwise. `GET /<name>`
+  returns `info()`; `POST /<name>` takes exactly one of `question`, `questions`, `messages`
+  or `instances` (rows with the training file's columns), and optionally `max_new_tokens`.
+  Prompts are built as in training (FT-18), and requests that arrive together are answered
+  together. Bad input returns status 400 with the reason.
+- **FT-29 Replicas.** `--replicas N` runs N whole copies of the model, each on its own GPU;
+  more replicas than GPUs is refused. Without a GPU they share the CPUs.
+- **FT-30 OpenAI format.** `/<name>/v1/chat/completions` and `/<name>/v1/models` accept what
+  OpenAI's chat clients send. Answers are always greedy (`temperature` is ignored) and
+  streaming is refused.
+- **FT-31 MCP tools.** `finetune_check`, `finetune_train` and `finetune_predict` run the
+  matching command as a job (P-5) and offer every training option. The result of training
+  carries the verdict and the advice, not only scores. `model_info` and `list_models`
+  include fine-tuned models.
 
 ## 8. Serving (S)
 
@@ -1377,7 +1409,7 @@ fine-tuning (SFT) with LoRA on one GPU or on the CPU. Code: `medley_waters.finet
   show the item file's title column; `--columns` picks others.
 - **L-13 Fine-tuning.** `mw finetune check DATA`, `mw finetune train DATA` (or `--resume RUN`),
   `mw finetune predict MODEL DATA [-o FILE]`, `mw finetune eval MODEL DATA`,
-  `mw finetune info MODEL` and `mw finetune options` (section FT). Only the data is required.
+  `mw finetune serve MODEL`, `mw finetune info MODEL` and `mw finetune options` (section FT). Only the data is required.
 - **L-11 MCP.** `mw mcp [--root DIR]... [--http [--host] [--port]] [--max-jobs N]
   [--allow-remote] [--keep-jobs]` serves the tools of section P. It prints one line to
   stderr saying where it listens and which roots it may use.
@@ -1390,7 +1422,7 @@ text features and language models on the distributed tier (N-9), ASHA early tria
 experiment tracking, multi-output regression, multi-label on the distributed tier, and the
 RAG items listed in Q-17, and for recommendation: semantic-id retrieval (TIGER), LLM
 reranking, graph models (LightGCN), bandits, rating prediction (RMSE), and interactions
-larger than memory. For fine-tuning: DPO, GRPO, several GPUs, Unsloth, full fine-tuning
+larger than memory. For fine-tuning: DPO, GRPO, one model split across GPUs, Unsloth, full fine-tuning
 without LoRA, plain-text pretraining, images, tool calls, data larger than memory, an LLM
-judge, search over settings, GGUF export, `mw finetune serve` and MCP tools.
+judge, search over settings, GGUF export, and streamed answers.
 Each will be added as a numbered rule before it is built.

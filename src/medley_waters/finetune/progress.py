@@ -11,11 +11,13 @@ FILE = "progress.jsonl"
 
 
 class Progress:
-    def __init__(self, folder: str | Path, started: Optional[float] = None) -> None:
-        self.path = Path(folder) / FILE
+    def __init__(self, folder: str | Path, started: Optional[float] = None, silent: bool = False) -> None:
+        self.path, self.silent = Path(folder) / FILE, silent
         self.started = started or time.time()
 
     def write(self, stage: str, message: str = "", **data: Any) -> None:
+        if self.silent:  # with several GPUs, only the first process reports
+            return
         row = {"stage": stage, "message": message, "seconds": round(time.time() - self.started, 1), **data}
         with open(self.path, "a", encoding="utf-8") as fh:
             fh.write(json.dumps(row, ensure_ascii=False, default=str) + "\n")
