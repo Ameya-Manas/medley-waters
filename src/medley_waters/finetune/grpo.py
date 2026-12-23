@@ -129,12 +129,20 @@ class GrpoJob(Job):
     def estimate(self) -> float:
         """Seconds the planned training needs, measured on real answers, which also show
         whether the reward tells answers apart (FT-33)."""
-        saved = self.saved_fit()
-        self.tried = saved["tried"] if saved and saved.get("tried") else self.try_reward()
+        saved = self.saved_fit() or {}
+        self.tried = saved.get("tried") or self.try_reward()
         valid = min(len(self.held["valid"]), VALIDATION_QUESTIONS)
         writing = self.tried["seconds_per_answer"] / self.team.size
-        checks = min(self.checks_per_run, self.updates) * valid * writing
-        eta = self.updates * (self.fit.seconds_per_step + self.batch * writing) + checks
+        checks = self.checks_per_run * valid * writing
+        update = self.fit.seconds_per_step + self.batch * writing
+        if saved.get("updates"):  # another number would move the checks and the end of the run
+            self.updates = saved["updates"]
+        elif self.s.max_hours:  # spread the checks over the updates that the time budget allows
+            tests = (4 if self.s.start else 3) * min(self.s.generate, len(self.held["test"])) * writing
+            left = self.s.max_hours * 3600 - (time.time() - self.started) - tests - checks
+            fitting = max(self.checks_per_run, int(left / update))
+            self.updates = min(self.updates, min(self.team.gather(fitting)))
+        eta = self.updates * update + min(1, self.updates / self.checks_per_run) * checks
         if self.tried["verdict"] != "ok" and self.cfg["mode"] != "check":
             raise FinetuneError(f"Nothing was trained: {self.tried['verdict']}")
         return eta
@@ -185,7 +193,7 @@ class GrpoJob(Job):
             "answers_per_update": self.batch, "tried_before": self.tried})
 
     def fit_record(self) -> dict[str, Any]:
-        return {**super().fit_record(), "tried": self.tried}
+        return {**super().fit_record(), "tried": self.tried, "updates": self.updates}
 
     def validation_reward(self) -> float:
         """Average reward of greedy answers to validation questions."""

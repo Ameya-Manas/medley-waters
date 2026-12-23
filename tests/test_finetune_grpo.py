@@ -182,6 +182,26 @@ def test_ft34_a_resumed_run_ends_the_same(trained, work, half_trained, monkeypat
     assert resumed.report["comparison"]["scores"] == trained.report["comparison"]["scores"]
 
 
+def test_ft34_a_time_budget_plans_fewer_updates(tmp_path):
+    from medley_waters.finetune.hardware import Fit
+
+    def job(max_hours, **more):
+        s = Settings(method="grpo", reward="json", max_hours=max_hours, generate=10).validate()
+        j = grpo.GrpoJob({"settings": s.to_dict(), "folder": str(tmp_path), "device": "cpu", "split": {}, "mode": "train",
+                          "started": __import__("time").time(), **more})
+        j.held, j.updates, j.batch, j.four_bit = {"valid": [0] * 10, "test": [0] * 10}, 300, 32, False
+        j.fit = Fit(4, 8, None, 4.0)
+        j.try_reward = lambda: {"seconds_per_answer": 0.5, "verdict": "ok"}
+        j.eta = j.estimate()
+        return j
+
+    free, short = job(None), job(0.5)
+    assert free.updates == 300 and free.eta == 300 * 20 + 40
+    assert 80 < short.updates < 90 and short.eta < 1800
+    (tmp_path / "fit.json").write_text(json.dumps(short.fit_record()))
+    assert job(None, resume=True).updates == short.updates
+
+
 def test_ft34_answers_per_update_are_shared_equally():
     assert grpo.answers_per_update(4, 8) == 32 and grpo.answers_per_update(4, 8, 2) == 32
     assert grpo.answers_per_update(1, 2, 4) == 4 and grpo.answers_per_update(4, 8, 3) == 48

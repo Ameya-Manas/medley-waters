@@ -91,7 +91,8 @@ def _print_tried(t: dict[str, Any], args) -> int:
         text = " ".join(text.split())
         return text if len(text) <= 160 else text[:160] + "..."
 
-    print(f"Example:   {short(x['question'])}")
+    question = " ".join(x["question"].split())  # its end differs from row to row; the start is often an instruction
+    print(f"Example:   {question if len(question) <= 160 else '...' + question[-160:]}")
     print(f"  best     {x['best']['reward']:.2f}  {short(x['best']['answer'])}")
     print(f"  worst    {x['worst']['reward']:.2f}  {short(x['worst']['answer'])}")
     if tried["verdict"] == "ok":
