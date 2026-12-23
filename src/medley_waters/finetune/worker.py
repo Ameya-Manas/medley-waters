@@ -620,4 +620,4 @@ def _watch(job: Job, reserve: float) -> list:
             job.progress.write("train", text, step=state.global_step, steps=state.max_steps,
                                seconds_left=None if left is None else round(left, 1), **values)
 
-    return [Watch(), EarlyStoppingCallback(early_stopping_patience=job.patience)]
+    return [Watch()] + ([EarlyStoppingCallback(early_stopping_patience=job.patience)] if job.patience else [])

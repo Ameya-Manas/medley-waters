@@ -27,7 +27,7 @@ MAX_PASSES = 3.0
 NO_ANSWERS_LENGTH = 256
 TRIED_QUESTIONS = 20  # questions the check before training tries (FT-33)
 ENOUGH_DIFFER = 0.1
-VALIDATION_QUESTIONS = 64
+VALIDATION_QUESTIONS = 128
 
 
 def answers_per_update(questions: int, samples: int, workers: int = 1) -> int:
@@ -51,7 +51,9 @@ def verdict(tried: dict[str, Any], built_in: bool) -> str:
 
 
 class GrpoJob(Job):
-    checks_per_run, patience = 8, 4  # the reward is noisier than a loss, and a check writes answers
+    # No early stopping: the reward of a few answers jumps around more than a loss does, and
+    # the answers mw writes in use improve later than the varied ones it learns from.
+    checks_per_run, patience = 8, None
     checked, more_is_better, all_done = "reward", True, "all updates done"
 
     # ---- questions ------------------------------------------------------------------------

@@ -125,15 +125,33 @@ Both are signs of a model that found out how to please the reward. The last word
 | Questions per update (`--batch-size`) | 4, so 32 answers | [TRL's LoRA guide](https://huggingface.co/docs/trl/main/en/lora_without_regret) keeps reinforcement learning at 32 or below |
 | Learning rate (`--lr`) | 5e-5 | The value in the example of that guide. Ten times lower than for SFT, because rewards are a noisy signal |
 | Length of training | 3 passes, at most 300 updates | Writing answers is the slow part; `--epochs` lifts the limit |
-| Pull back to the original model (KL) | none | TRL's default. A low learning rate and early stopping do that job |
-| Choosing the checkpoint | best average reward on 64 validation questions, 8 checks | The reward on training questions can rise while held-out answers get worse |
+| Pull back to the original model (KL) | none | TRL's default. A low learning rate and choosing the best checkpoint do that job |
+| Choosing the checkpoint | best average reward on up to 128 validation questions, 8 checks | The reward on training questions can rise while held-out answers get worse |
 
 Several GPUs share the answers of each update, as in SFT. A resumed run ends where an
 uninterrupted one would.
 
 ## 8. Measured
 
-MEASURED
+**On a GPU: not measured yet.** [`examples/grpo_kaggle.ipynb`](../examples/grpo_kaggle.ipynb)
+compares Qwen3.5-2B with fine-tuning alone and with GRPO after it, with three seeds, on
+Kaggle's two T4s. The task is real: restaurant requests such as "cheap thai food near me", to be
+turned into JSON filters.
+
+**A tiny model on a CPU.** The same task with SmolLM2-135M and 400 training requests:
+
+| 49 test requests | reward (`json`) | word overlap |
+|---|---|---|
+| original model | 0.00 | 0.14 |
+| original + 3 examples in prompt | 0.45 | 0.38 |
+| after SFT | 0.65 | 0.68 |
+| after SFT and 48 updates of GRPO | 0.62 | 0.63 |
+
+- **No gain from GRPO here.** The difference to SFT is -0.03, 95% interval -0.10 to +0.04.
+- **It did learn from the reward.** The varied answers it wrote while training went from
+  an average of 0.54 to 0.63.
+- **What changed because of it:** this run stopped after four validation checks without a new best.
+  With 49 questions that average is too noisy to stop a run on, so mw always runs all updates and keeps the best checkpoint.
 
 ## 9. If the result is poor
 

@@ -63,7 +63,7 @@ class Settings:
     metric: Optional[str] = _opt(None, "your own score, FILE.py:FUNCTION. Called as function(answer, row) for "
                                        "each test answer; returns a number, higher is better")
     epochs: Optional[float] = _opt(None, "most passes over the data (default 3; with grpo also at most 300 updates); "
-                                         "stops earlier when validation stops improving", minimum=0.01)
+                                         "sft stops earlier when validation stops improving", minimum=0.01)
     lr: Optional[float] = _opt(None, "learning rate (default 5e-4; grpo 5e-5)", minimum=0.0)
     rank: Optional[int] = _opt(None, "LoRA rank: the size of the trained adapter (default 16; with --start that "
                                      "run's rank)", minimum=1)
