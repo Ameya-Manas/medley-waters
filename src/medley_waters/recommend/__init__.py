@@ -24,7 +24,7 @@ load = load_recommender
 
 
 def serve(model, **kwargs):
-    from .serve import serve_recommender
+    from .serving import serve_recommender
 
     return serve_recommender(model, **kwargs)
 

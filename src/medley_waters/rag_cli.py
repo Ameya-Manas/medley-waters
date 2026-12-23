@@ -449,7 +449,7 @@ def cmd_serve(args) -> int:
     import ray
     from ray import serve
 
-    from .rag.serve import serve_rag
+    from .rag.serving import serve_rag
 
     serve.start(http_options={"host": args.host, "port": args.port})
     replicas: Any = "auto" if args.replicas == "auto" else int(args.replicas)

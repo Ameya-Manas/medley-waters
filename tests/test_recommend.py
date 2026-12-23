@@ -301,7 +301,7 @@ def test_u7_anonymous_history(trained):
 def test_u15_serve(trained):
     from ray import serve
 
-    from medley_waters.recommend.serve import serve_recommender
+    from medley_waters.recommend.serving import serve_recommender
 
     rec, out = trained
     h = serve_recommender(out, name="rec-test")

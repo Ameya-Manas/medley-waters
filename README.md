@@ -540,7 +540,7 @@ src/medley_waters/
     trace.py          per-answer traces (mw rag trace), OpenTelemetry export
     evaluate.py       generated questions, recall@k, faithfulness, LLM judge
     storage.py        file helpers that behave the same on every OS
-    serve.py          Ray Serve deployment
+    serving.py        Ray Serve deployment
   recommend/          recommendation systems (SPEC U)
     data.py           reading interaction logs, finding columns, explicit vs implicit, splits
     models.py         popularity, item-kNN, EASE, ALS, BPR, repeat-purchase model
@@ -550,7 +550,7 @@ src/medley_waters/
     rerank.py         diversity and genre-balance dials
     evaluate.py       ranking and ranking metrics (NDCG@10, recall, ...)
     recommender.py    train, select, save and use a recommender
-    serve.py          Ray Serve deployment
+    serving.py        Ray Serve deployment
   finetune/           LLM fine-tuning (SPEC FT)
     settings.py       every option once: flags, saved settings, JSON description
     data.py           recognising columns, cleaning, leak-free split
