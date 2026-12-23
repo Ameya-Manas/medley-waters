@@ -168,6 +168,22 @@ def test_p4_tools_refuse_outside_paths(server, tmp_path_factory):
     assert r.is_error
 
 
+def test_p4_a_model_folder_must_be_inside_too(server, root, tmp_path_factory):
+    """Loading a model can run code stored in it, so a folder elsewhere is never opened."""
+    outside = tmp_path_factory.mktemp("outside4")
+    (outside / "medley_meta.json").write_text("{}")
+    ws = Workspace(roots=[root])
+    ws.models_dir.mkdir(exist_ok=True)
+    (ws.models_dir / "mine").mkdir(exist_ok=True)
+    assert ws.model_folder("mine") == ws.model_folder("mw-models/mine") == (ws.models_dir / "mine").resolve()
+    for bad in (str(outside), f"../../{outside.name}", f"../{outside.name}"):
+        with pytest.raises(PathNotAllowed):
+            ws.model_folder(bad)
+        for tool, args in (("model_info", {}), ("predict", {"data": "diabetes.csv"}), ("finetune_predict", {"questions": ["a"]})):
+            r = call(server, tool, {"model": bad, **args})
+            assert r.is_error and ("outside the workspace" in r.content[0].text or "does not exist" in r.content[0].text)
+
+
 # ---- P-5 jobs, P-6 tabular tools ------------------------------------------------------------
 @pytest.fixture(scope="module")
 def trained(server):

@@ -5,7 +5,7 @@ with the same three calls whatever the algorithm. Data can be any size and any
 mix of numbers, categories, dates and free text, and a GPU is used automatically
 when one is present. The rules are in [SPEC.md](SPEC.md).
 
-What is in it (v0.18.0):
+What is in it (v0.19.0):
 
 | Paradigm | Command | Section |
 |---|---|---|
@@ -316,6 +316,20 @@ same held-out questions: the original model, the original model with a few of yo
 in its prompt, and the fine-tuned one. The verdict comes with a 95% interval, and says so
 when fine-tuning was not needed.
 
+**Learning from scores (GRPO).** When you can check an answer more easily than write a perfect
+one, let the model try several answers and learn from their scores:
+
+```bash
+mw finetune check tickets.csv --method grpo --reward json --start mw-models/<model>   # anything left to learn?
+mw finetune train tickets.csv --method grpo --reward json --start mw-models/<model>   # continue from a fine-tuned model
+```
+
+`--reward` is `json` (valid JSON with the right fields and values), `exact_match`,
+`word_overlap`, or your own `my_rewards.py:score`. mw first tries the reward on real answers
+and trains nothing when it has nothing to teach. Afterwards it compares with the model you
+started from, and warns when the reward went up but the answers got worse:
+[docs/grpo-how-it-works.md](docs/grpo-how-it-works.md).
+
 `--max-hours H` keeps a run inside a time limit, and `--resume RUN` continues an interrupted
 one. It needs Python 3.11 and, for the default model, an NVIDIA GPU (Unsloth lists 5 GB of
 memory for it); without one a smaller model trains slowly on the CPU. On Linux it uses all
@@ -326,7 +340,9 @@ comparable and the run is shorter.
 so programs written for that API can use your model. AI agents can check, train and ask
 through [MCP](#use-it-from-claude-or-another-ai-agent-mcp).
 [examples/finetune_kaggle.ipynb](examples/finetune_kaggle.ipynb) runs it on Kaggle's free
-GPUs. How it works, step by step: [docs/finetune-how-it-works.md](docs/finetune-how-it-works.md).
+GPUs, and [examples/grpo_kaggle.ipynb](examples/grpo_kaggle.ipynb) compares fine-tuning with and
+without GRPO there. How it works, step by step, and which other methods exist:
+[docs/finetune-how-it-works.md](docs/finetune-how-it-works.md).
 
 ```python
 from medley_waters import finetune
@@ -558,7 +574,9 @@ src/medley_waters/
     hardware.py       precision, fit test, model loading (4-bit too)
     worker.py         the Ray Train job: fit, baseline, train (TRL), test, save
     launch.py         check(), train(), resume(): start the job, build the report
-    evaluate.py       three-way comparison, scores, bootstrap intervals, verdict
+    grpo.py           learning from scores: writing answers, trying the reward, GRPO (TRL)
+    rewards.py        built-in rewards, your own functions, combining them
+    evaluate.py       comparison with the original model, scores, bootstrap intervals, verdict
     model.py          a saved model: predict, evaluate, info
     team.py           several GPUs: sharing work, agreeing, combining results
     serving.py        Ray Serve deployment, OpenAI chat format
@@ -569,7 +587,7 @@ src/medley_waters/
     paths.py          workspace roots: which paths a tool may touch
 benchmarks/           scripts that produced the measured numbers in docs/
 docs/                 step-by-step "how it works" guides with measurements
-examples/             quickstart.py, mixed_data.py, finetune_kaggle.ipynb
+examples/             quickstart.py, mixed_data.py, finetune_kaggle.ipynb, grpo_kaggle.ipynb
 tests/                pytest suite; the acceptance criteria for SPEC.md
 ```
 
@@ -666,7 +684,8 @@ mw train ...
 - **GPU-only tabular models** to measure on a real NVIDIA machine: TabDPT, RealMLP, and
   Qwen3-Reranker / Qwen3-Embedding for `mw rag`.
 - **Clustering** as a plugin pack on the same registry.
-- **Fine-tuning:** DPO, then GRPO, then models split across GPUs.
+- **Fine-tuning:** learning from a stronger model (distillation), then models split across GPUs. DPO when
+  someone has preference data.
 - **RAG:** see the [RAG roadmap](#rag-roadmap-optional-next-steps) below.
 - Model registry / experiment tracking (MLflow), then the no-code UI on top of
   `list_algorithms()` + `train()` + `serve()`.

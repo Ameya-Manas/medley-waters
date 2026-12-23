@@ -84,6 +84,12 @@ class Workspace:
             raise PathNotAllowed(f"{what} {value!s} does not exist (looked at {p})")
         return p
 
+    def model_folder(self, value: str, what: str = "model") -> Path:
+        """A folder by its name under the models folder, or by its path. Either way the
+        result is checked: joining an absolute path or ".." to a folder leaves that folder."""
+        named = self.models_dir / str(value).strip()
+        return self.path(named if named.is_dir() else value, what=what)
+
     def data_location(self, value: str, what: str = "data") -> str:
         """A dataset location for ``mw train/predict``: a file, a folder, a glob, or (only
         with allow_remote) a URI. Returns the string to pass on."""

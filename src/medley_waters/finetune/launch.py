@@ -18,6 +18,7 @@ from .settings import (DEFAULT_MODEL_CPU, DEFAULT_MODEL_GPU, FinetuneError, Sett
                        require_finetune)
 
 STATE = "run.json"  # what --resume needs
+QUESTIONS = "questions.json"  # fingerprints of the questions used, for --start (FT-36)
 
 
 def train(data: Any, *, out: Optional[str | Path] = None, show: Optional[Callable[[dict], None]] = None,
@@ -115,18 +116,28 @@ def _plan(data: Any, options: dict[str, Any], out: Optional[str | Path]) -> tupl
     require_finetune()
     device = _device(settings)  # a missing GPU should show before anything is written
     _workers(settings, device)
+    if settings.start:
+        _open_start(settings)
     if settings.model is None:
         settings.model = DEFAULT_MODEL_GPU if device == "cuda" else DEFAULT_MODEL_CPU
     if settings.metric:
         settings.metric = _absolute_metric(settings.metric)
+    if settings.reward:
+        from .rewards import absolute
+
+        settings.reward = absolute(settings.reward)
     if settings.eval_data:
         settings.eval_data = str(Path(settings.eval_data).absolute())
     if Path(settings.model).is_dir():
         settings.model = str(Path(settings.model).absolute())
     prepared = _prepare(data, settings)
-    if settings.metric:  # a mistake in the user's function should show now, not after training
-        first = prepared["split"]["test"][0]
+    first = prepared["split"]["test"][0]  # a mistake in the user's function should show now, not after training
+    if settings.metric:
         call_score(load_function(settings.metric), first.answer, first.row)
+    if settings.reward:
+        from .rewards import Reward
+
+        Reward(settings.reward)(first.answer, first)
     if out is None:
         stem = "data" if prepared["data"]["source"] is None else Path(str(data).rstrip("/\\")).stem.split("*")[0]
         slug = re.sub(r"[^A-Za-z0-9._-]+", "-", stem).strip("-") or "data"
@@ -140,12 +151,36 @@ def _absolute_metric(spec: str) -> str:
     return f"{Path(path).absolute()}:{name}"
 
 
+def _open_start(s: Settings) -> None:
+    """FT-36: the run to continue from decides the base model, the adapter's size and,
+    unless another one is given, the system prompt."""
+    run = load(s.start)
+    s.start = str(run.folder.absolute())
+    base = run.report["base_model"]
+    if s.model not in (None, base):
+        raise FinetuneError(f"--start {run.folder} was trained from {base}, so --model {s.model} cannot be used with it")
+    rank = json.loads((run.folder / "adapter" / "adapter_config.json").read_text(encoding="utf-8"))["r"]
+    if s.rank not in (None, rank):
+        raise FinetuneError(f"--start {run.folder} has LoRA rank {rank}; leave out --rank")
+    s.model, s.rank = base, rank
+    s.system = s.system if s.system is not None else run.settings.system
+
+
+def _questions_of(run: str) -> dict[str, Any]:
+    path = Path(run) / QUESTIONS
+    return json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+
+
 def _prepare(data: Any, s: Settings) -> dict[str, Any]:
-    examples = load_examples(data, s.prompt_col, s.answer_col, s.system)
+    from .rewards import needs_answers
+
+    need_answer = s.method != "grpo" or needs_answers(s.reward)
+    examples = load_examples(data, s.prompt_col, s.answer_col, s.system, need_answer=need_answer)
     test: Optional[Examples] = None
     if s.eval_data:
-        test = load_examples(s.eval_data, s.prompt_col, s.answer_col, s.system)
-    split = split_examples(examples.examples, s.seed, test.examples if test else None)
+        test = load_examples(s.eval_data, s.prompt_col, s.answer_col, s.system, need_answer=need_answer)
+    seen = _questions_of(s.start) if s.start else {}
+    split = split_examples(examples.examples, s.seed, test.examples if test else None, seen)
     source = None if examples.source is None else os.path.abspath(examples.source)
     info = {"source": source, "rows": examples.rows, "usable": len(examples.examples),
             "dropped": examples.dropped, "shape": examples.shape.kind, "columns": examples.shape.columns,
@@ -157,7 +192,10 @@ def _prepare(data: Any, s: Settings) -> dict[str, Any]:
     if test:
         held = {e.group() for e in test.examples}
         info["training_rows_also_in_eval_data"] = sum(e.group() in held for e in examples.examples)
-    return {"data": info, "split": split, "shape": examples.shape}
+    if s.start:
+        known = {*seen.get("train", ()), *seen.get("valid", ())}
+        info["test_questions_seen_by_start"] = sum(e.key() in known for e in split["test"]) if known else None
+    return {"data": info, "split": split, "shape": examples.shape, "seen": seen}
 
 
 # ---- the job -----------------------------------------------------------------------
@@ -191,6 +229,12 @@ def _launch(folder: Path, settings: Settings, prepared: dict[str, Any], mode: st
         if info["few_examples"]:
             progress.write("data", f"Warning: fewer than {FEW_EXAMPLES} examples, so expect an uncertain result",
                            warning=True)
+        if settings.start and info["test_questions_seen_by_start"] != 0:
+            known = info["test_questions_seen_by_start"]
+            progress.write("data", "Warning: " + (
+                f"{known:,} of the {info['split']['test']:,} test questions were already in the data of the model given "
+                "with --start" if known else "the run given with --start does not say which questions it was trained on")
+                + ", so the test may look better than it is", warning=True)
         trainer = TorchTrainer(
             run, train_loop_config=config,
             scaling_config=ScalingConfig(num_workers=workers, use_gpu=device == "cuda",
@@ -240,6 +284,8 @@ def _finish(folder: Path, settings: Settings, prepared: dict[str, Any], result: 
             versions[p] = None
     report = {"kind": "finetune", "base_model": settings.model, "method": settings.method, "data": prepared["data"],
               "settings": settings.to_dict(), **result, "versions": versions}
+    write_json(folder / QUESTIONS, {part: sorted({e.key() for e in prepared["split"][part]} | set(
+        prepared["seen"].get(part, ()))) for part in ("train", "valid")})
     write_json(folder / REPORT, report)
     shutil.rmtree(folder / CHECKPOINTS, ignore_errors=True)
     for f in (STATE, BASELINE, "fit.json"):

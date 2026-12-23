@@ -85,9 +85,8 @@ def test_ft7_data_for_other_methods_is_named():
         load_examples(pd.DataFrame({"prompt": ["a"], "chosen": ["b"], "rejected": ["c"]}))
     with pytest.raises(FinetuneError, match="no answer column.*--method grpo"):
         load_examples(pd.DataFrame({"prompt": ["a"], "solution": ["b"]}))
-    for method in ("dpo", "grpo"):
-        with pytest.raises(FinetuneError, match="planned but not built"):
-            Settings(method=method).validate()
+    with pytest.raises(FinetuneError, match="planned but not built"):
+        Settings(method="dpo").validate()
 
 
 def test_ft6_rows_become_messages(tmp_path):
@@ -276,7 +275,7 @@ def test_ft5_training_beats_the_original(trained):
 
 def test_ft3_what_a_run_leaves_behind(trained):
     names = {p.name for p in trained.folder.iterdir()}
-    assert names == {"adapter", "merged", "report.json", "progress.jsonl", "test_answers.jsonl"}
+    assert names == {"adapter", "merged", "report.json", "progress.jsonl", "test_answers.jsonl", "questions.json"}
     r = json.loads((trained.folder / "report.json").read_text())
     assert r["settings"]["rank"] == 32 and r["data"]["columns"] == {"prompt": "question", "answer": "answer"}
     assert r["hardware"]["device"] == "cpu" and r["versions"]["trl"]
@@ -393,7 +392,7 @@ def test_info_and_errors(trained, work, capsys):
 
 def test_ft4_options_have_one_description(capsys):
     rows = {r["name"]: r for r in describe_options()}
-    assert rows["quantize"]["choices"] == ["auto", "none", "4bit"] and rows["lr"]["default"] == 5e-4
+    assert rows["quantize"]["choices"] == ["auto", "none", "4bit"] and rows["lr"]["default_by_method"]["sft"] == 5e-4
     assert main(["finetune", "options", "--json"]) == 0
     assert len(json.loads(capsys.readouterr().out)) == len(rows)
     with pytest.raises(FinetuneError, match="--lr must be above 0"):
@@ -420,14 +419,14 @@ def test_resume_continues_from_the_last_checkpoint(trained, work, options, monke
                           "split": prepared["split"], "device": "cpu", "mode": mode, "started": 0.0})
         real = worker._watch
 
-        def watch(job_, every, reserve):
+        def watch(job_, reserve):
             from transformers import TrainerCallback
 
             class Die(TrainerCallback):
                 def on_save(self, args, state, control, **kw):
-                    if state.global_step >= 3 * every:
+                    if state.global_step >= 3 * args.eval_steps:
                         raise KeyboardInterrupt
-            return real(job_, every, reserve) + [Die()]
+            return real(job_, reserve) + [Die()]
 
         monkeypatch.setattr(worker, "_watch", watch)
         job.run()

@@ -23,7 +23,7 @@ from . import rag  # noqa: E402  (retrieval-augmented generation, SPEC Q; models
 from . import recommend  # noqa: E402  (recommendation systems, SPEC U)
 from . import finetune  # noqa: E402  (LLM fine-tuning, SPEC FT)
 
-__version__ = "0.18.0"
+__version__ = "0.19.0"
 
 
 def list_algorithms(

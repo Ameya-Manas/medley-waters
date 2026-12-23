@@ -33,15 +33,16 @@ def print_comparison(c: dict[str, Any]) -> None:
     from .finetune.evaluate import LABELS, MIN_QUESTIONS
 
     names = {"loss": "loss (lower is better)", "exact_match": "exact match", "word_f1": "word overlap",
-             "custom": "your metric"}
+             "custom": "your metric", "reward": "reward", "answer_words": "words per answer"}
     metrics = list(next(iter(c["scores"].values())))
     print(f"\nHeld-out test: {c['test_examples']:,} examples"
           + (f", written answers for {c['generated_examples']:,}" if c["generated_examples"] else ""))
     width = max(len(v) for v in LABELS.values()) + 2
     cols = [names[m] + (" *" if m == c["primary_metric"] else "") for m in metrics]
-    print("  " + " " * width + "  ".join(f"{x:<22}" for x in cols))
+    print("  " + " " * width + "  ".join(f"{x:<16}" for x in cols))
     for name, row in c["scores"].items():
-        print(f"  {LABELS[name]:<{width}}" + "  ".join(f"{row[m]:<22.4f}" for m in metrics))
+        cells = [f"{row[m]:.1f}" if m == "answer_words" else f"{row[m]:.4f}" for m in metrics]
+        print(f"  {LABELS[name]:<{width}}" + "  ".join(f"{v:<{max(16, len(x))}}" for v, x in zip(cells, cols)))
     print("  * decides the verdict")
     for rival, rows in c["differences"].items():
         d = rows[c["primary_metric"]]
@@ -70,7 +71,33 @@ def cmd_check(args) -> int:
     print(f"Hardware:  {_gpu_name(h)}, {h['precision']}{mem}")
     print(f"Training:  up to about {duration(t['estimated_training_seconds'])} for {t['planned_updates']:,} updates, "
           "plus the comparison with the original model")
+    if t.get("tried_before"):
+        return _print_tried(t, args)
     print("Nothing was trained. Next: mw finetune train " + str(args.data))
+    return 0
+
+
+def _print_tried(t: dict[str, Any], args) -> int:
+    """What the reward said about real answers (SPEC FT-33)."""
+    tried, x = t["tried_before"], t["tried_before"]["example"]
+    print(f"Reward:    {t['reward']}: {tried['mean_reward']:.2f} on average over {tried['answers_per_question']} answers "
+          f"to each of {tried['questions']} questions")
+    print(f"           Different scores within {tried['questions_that_differ']:.0%} of the questions "
+          "(GRPO learns from these differences)")
+    if tried["cut_off"]:
+        print(f"           {tried['cut_off']:.0%} of the answers were cut off at the length limit")
+
+    def short(text: str) -> str:
+        text = " ".join(text.split())
+        return text if len(text) <= 160 else text[:160] + "..."
+
+    print(f"Example:   {short(x['question'])}")
+    print(f"  best     {x['best']['reward']:.2f}  {short(x['best']['answer'])}")
+    print(f"  worst    {x['worst']['reward']:.2f}  {short(x['worst']['answer'])}")
+    if tried["verdict"] == "ok":
+        print(f"Nothing was trained. Next: mw finetune train {args.data} with the same options")
+    else:
+        print(f"Training would not help: {tried['verdict']}")
     return 0
 
 
@@ -101,7 +128,9 @@ def cmd_train(args) -> int:
         return _json({**model.report, "model_path": str(model.folder)})
     r = model.report
     t = r["training"]
-    print(f"\n{r['base_model']} fine-tuned on {r['examples']['train']:,} examples in {duration(t['seconds'])}; "
+    how = f"trained with GRPO on {r['examples']['train']:,} questions" if r["method"] == "grpo" else (
+        f"fine-tuned on {r['examples']['train']:,} examples")
+    print(f"\n{r['base_model']} {how} in {duration(t['seconds'])}; "
           f"stopped after {t['updates']:,} updates ({t['stopped_because']}), kept update {t['best_update']:,}")
     if sum(r["tokens"]["left_out_too_long"].values()):
         print("Length limit" + _too_long(r["tokens"]) + f": {r['tokens']['max_length']:,} tokens")
@@ -154,6 +183,10 @@ def cmd_info(args) -> int:
         return _json(i)
     t, h = i["training"], i["hardware"]
     print(f"{i['base_model']} fine-tuned with {i['method'].upper()} (LoRA rank {t['lora_rank']})")
+    if i["start"]:
+        print(f"started:   from {i['start']}")
+    if t.get("reward"):
+        print(f"reward:    {t['reward']}, {t['answers_per_question']} answers per question")
     print(f"data:      {i['data']['source'] or 'a table in memory'}; {i['data']['description']}")
     print(f"examples:  {i['examples']['train']:,} train, {i['examples']['valid']:,} validation, "
           f"{i['examples']['test']:,} test")
@@ -222,12 +255,12 @@ def add_finetune_parser(sub) -> None:
     c.set_defaults(func=cmd_check)
 
     t = fs.add_parser("train", help="fine-tune and compare with the original model",
-                      description="Only DATA is required. Columns are recognised by name: prompt/completion, "
+                      description="Only DATA is required (and --reward with --method grpo). Columns are recognised by name: prompt/completion, "
                                   "question/answer, instruction/input/output, or messages.")
     t.add_argument("data", nargs="?", help="file, folder or glob (csv, jsonl, parquet, xlsx...)")
     add_arguments(t)
     t.add_argument("--resume", metavar="RUN", help="continue an interrupted run from its last checkpoint")
-    t.add_argument("-o", "--out", help="model folder (default mw-models/<data>-sft-<time>)")
+    t.add_argument("-o", "--out", help="model folder (default mw-models/<data>-<method>-<time>)")
     t.add_argument("-q", "--quiet", action="store_true")
     t.set_defaults(func=cmd_train)
 

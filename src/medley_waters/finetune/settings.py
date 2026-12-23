@@ -1,4 +1,4 @@
-"""Settings of a fine-tuning run (SPEC FT-3, FT-4, FT-12, FT-19, FT-24).
+"""Settings of a fine-tuning run (SPEC FT-3, FT-4, FT-12, FT-19, FT-24, FT-32).
 
 `Settings` is the one place options are declared: the command line, the saved
 `settings.json` and `describe_options()` (for an agent or a UI) all come from it.
@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import importlib.util
 import inspect
+import math
 import sys
 from dataclasses import MISSING, asdict, dataclass, field, fields
 from pathlib import Path
@@ -15,7 +16,10 @@ from typing import Any, Callable, Optional
 DEFAULT_MODEL_GPU = "Qwen/Qwen3.5-2B"
 DEFAULT_MODEL_CPU = "Qwen/Qwen3.5-0.8B"
 METHODS = ("sft", "dpo", "grpo")
-BUILT = ("sft",)
+BUILT = ("sft", "grpo")
+# Where the methods differ. GRPO changes a model in small steps, so its learning rate is lower.
+DEFAULTS: dict[str, dict[str, Any]] = {"sft": {"epochs": 3.0, "lr": 5e-4, "rank": 16},
+                                       "grpo": {"lr": 5e-5, "rank": 16, "samples": 8}}
 MAX_LENGTH_CAP = 2048
 INSTALL = 'pip install "medley-waters[finetune]"'
 
@@ -43,7 +47,13 @@ def _opt(default: Any, help: str, **meta: Any) -> Any:
 class Settings:
     model: Optional[str] = _opt(None, f"Hugging Face text-generation model with a chat template (default "
                                       f"{DEFAULT_MODEL_GPU}; {DEFAULT_MODEL_CPU} without a GPU)")
-    method: str = _opt("sft", "training method; dpo and grpo are planned", choices=METHODS)
+    method: str = _opt("sft", "sft learns from example answers; grpo tries several answers and learns from their "
+                              "scores (needs --reward); dpo is planned", choices=METHODS)
+    start: Optional[str] = _opt(None, "folder of a finished run to continue from, instead of the original model")
+    reward: Optional[str] = _opt(None, "grpo: what makes an answer good. exact_match, word_overlap, json or your own "
+                                       "FILE.py:FUNCTION, called as function(answer, row); several with commas, "
+                                       "NAME=2 counts double", only="grpo")
+    samples: Optional[int] = _opt(None, "grpo: answers written to each question (default 8)", minimum=2, only="grpo")
     prompt_col: Optional[str] = _opt(None, "question column (default: detected by name)")
     answer_col: Optional[str] = _opt(None, "answer column (default: detected by name)")
     system: Optional[str] = _opt(None, "system prompt used in training, evaluation and prediction "
@@ -52,14 +62,17 @@ class Settings:
                                           "(default: 10%% of the data)")
     metric: Optional[str] = _opt(None, "your own score, FILE.py:FUNCTION. Called as function(answer, row) for "
                                        "each test answer; returns a number, higher is better")
-    epochs: float = _opt(3.0, "most passes over the data; stops earlier when validation loss stops "
-                              "improving", minimum=0.01)
-    lr: float = _opt(5e-4, "learning rate", minimum=0.0)
-    rank: int = _opt(16, "LoRA rank: the size of the trained adapter", minimum=1)
+    epochs: Optional[float] = _opt(None, "most passes over the data (default 3; with grpo also at most 300 updates); "
+                                         "stops earlier when validation stops improving", minimum=0.01)
+    lr: Optional[float] = _opt(None, "learning rate (default 5e-4; grpo 5e-5)", minimum=0.0)
+    rank: Optional[int] = _opt(None, "LoRA rank: the size of the trained adapter (default 16; with --start that "
+                                     "run's rank)", minimum=1)
     max_length: Optional[int] = _opt(None, "longest example in tokens; longer ones are left out, never cut "
                                            f"(default: fits 99%% of the data, up to {MAX_LENGTH_CAP:,})", minimum=16)
-    batch_size: Optional[int] = _opt(None, "examples per weight update (default 16; 8 or 4 on small data)",
-                                     minimum=1)
+    max_new_tokens: Optional[int] = _opt(None, "longest answer to write, in tokens (default: from the answers in the "
+                                               "data, at most 512; 256 without answers)", minimum=1)
+    batch_size: Optional[int] = _opt(None, "examples per weight update (default 16; 8 or 4 on small data); with grpo "
+                                           "questions per update (default 4)", minimum=1)
     quantize: str = _opt("auto", "auto: 4-bit only when the model does not fit otherwise",
                          choices=("auto", "none", "4bit"))
     gpus: str = _opt("auto", "GPUs to train on: auto uses all of this machine's GPUs (one on Windows), 0 the CPU. "
@@ -86,7 +99,23 @@ class Settings:
         if self.gpus != "auto" and not (self.gpus.isascii() and self.gpus.isdigit()):
             raise FinetuneError(f"--gpus must be auto or a number, got {self.gpus!r}")
         if self.method not in BUILT:
-            raise FinetuneError(f"--method {self.method} is planned but not built yet; only sft is available")
+            raise FinetuneError(f"--method {self.method} is planned but not built yet; use {' or '.join(BUILT)}")
+        for f in fields(self):
+            only = f.metadata.get("only")
+            if only and only != self.method and getattr(self, f.name) is not None:
+                raise FinetuneError(f"{flag(f.name)} works only with --method {only}")
+        if self.method == "grpo":
+            if not self.reward:
+                raise FinetuneError("--method grpo needs --reward: exact_match, word_overlap, json, or your own "
+                                    "FILE.py:FUNCTION")
+            if self.generate == 0:
+                raise FinetuneError("--method grpo compares written answers, so --generate must be at least 1")
+            from .rewards import parse
+
+            parse(self.reward)
+        for name, value in DEFAULTS[self.method].items():
+            if getattr(self, name) is None and not (name == "rank" and self.start):
+                setattr(self, name, value)
         return self
 
     def to_dict(self) -> dict[str, Any]:
@@ -119,6 +148,11 @@ def describe_options() -> list[dict[str, Any]]:
             row["choices"] = list(m["choices"])
         if m.get("minimum") is not None:
             row["minimum"] = m["minimum"]
+        by_method = {k: d[f.name] for k, d in DEFAULTS.items() if f.name in d}
+        if by_method:
+            row["default_by_method"] = by_method
+        if m.get("only"):
+            row["only_with_method"] = m["only"]
         out.append(row)
     return out
 
@@ -135,7 +169,7 @@ def add_arguments(parser) -> None:
                 kw["choices"] = f.metadata["choices"]
             else:
                 kw["metavar"] = {"eval_data": "FILE", "metric": "FILE.py:FUNCTION", "model": "NAME",
-                                 "max_hours": "H", "gpus": "auto|N", "prompt_col": "COL", "answer_col": "COL",
+                                 "start": "RUN", "reward": "SCORE", "max_hours": "H", "gpus": "auto|N", "prompt_col": "COL", "answer_col": "COL",
                                  "system": "TEXT"}.get(f.name, "N")
         parser.add_argument(flag(f.name), **kw)
 
@@ -147,7 +181,7 @@ def load_function(spec: str, option: str = "--metric") -> Callable[[str, dict], 
         raise FinetuneError(f"{option} takes FILE.py:FUNCTION, got {spec!r}")
     if not Path(path).is_file():
         raise FinetuneError(f"{option}: no file at {path}")
-    module_spec = importlib.util.spec_from_file_location("mw_user_metric", path)
+    module_spec = importlib.util.spec_from_file_location("mw_user_score", path)
     module = importlib.util.module_from_spec(module_spec)
     try:
         module_spec.loader.exec_module(module)
@@ -166,6 +200,6 @@ def call_score(fn: Callable, answer: str, row: dict, option: str = "--metric") -
         value = float(fn(answer, dict(row)))
     except Exception as exc:
         raise FinetuneError(f"{option}: your function failed on an answer: {type(exc).__name__}: {exc}") from exc
-    if value != value:
-        raise FinetuneError(f"{option}: your function returned NaN")
+    if not math.isfinite(value):
+        raise FinetuneError(f"{option}: your function returned {'NaN' if value != value else value}")
     return value

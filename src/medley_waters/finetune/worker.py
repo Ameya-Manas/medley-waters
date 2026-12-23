@@ -2,6 +2,9 @@
 GPU for the whole run: load, fit test, score the original, train, score again, save.
 With several GPUs, one such process runs on each (FT-17); see team.py.
 
+`Job` learns from example answers (SFT). `GrpoJob` in grpo.py replaces the steps that
+differ when a model learns from scores.
+
 Everything is written to the run folder, so an interrupted run can be resumed.
 """
 from __future__ import annotations
@@ -17,6 +20,7 @@ from typing import Any, Optional
 import numpy as np
 
 from .data import Example
+from .evaluate import EXAMPLES, ORIGINAL, START, TUNED
 from .settings import MAX_LENGTH_CAP, FinetuneError, Settings, load_function
 from .team import Team
 
@@ -25,6 +29,7 @@ OUTCOME = "outcome.json"
 BASELINE = "baseline.json"
 CHECKS_PER_RUN = 12  # validation checks (and checkpoints) over a full run
 PATIENCE = 3
+RIVALS = (ORIGINAL, EXAMPLES, START)
 
 
 def run(config: dict[str, Any]) -> None:
@@ -40,7 +45,7 @@ def run(config: dict[str, Any]) -> None:
         torch.cuda.set_device(get_device())  # from here on "cuda" means this process's own GPU
     team = Team.current()
     try:
-        outcome = {"ok": True, **Job(config).run()}
+        outcome = {"ok": True, **_job(config).run()}
     except FinetuneError as exc:
         outcome = {"ok": False, "error": str(exc)}
     except Exception as exc:
@@ -58,6 +63,14 @@ def run(config: dict[str, Any]) -> None:
     ray.train.report({"ok": float(outcome["ok"])})
 
 
+def _job(config: dict[str, Any]) -> "Job":
+    if config["settings"].get("method") == "grpo":
+        from .grpo import GrpoJob
+
+        return GrpoJob(config)
+    return Job(config)
+
+
 def write_json(path: Path, data: Any) -> None:
     tmp = path.with_suffix(f".{os.getpid()}.tmp")
     tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False, default=_plain), encoding="utf-8")
@@ -72,6 +85,12 @@ def _plain(v: Any) -> Any:
     return str(v)
 
 
+def longest_answer(tokens: list[int]) -> int:
+    """Room for a written answer: a little more than the longest usual one."""
+    ordered = sorted(tokens)
+    return int(min(512, max(16, 1.25 * ordered[int(len(ordered) * 0.99)] + 8)))
+
+
 def effective_batch(asked: Optional[int], n_train: int, workers: int = 1) -> int:
     """Smaller batches on small data, or an epoch would be only a few weight updates.
     Several GPUs split the same batch (FT-17); only a batch that does not divide evenly
@@ -81,6 +100,11 @@ def effective_batch(asked: Optional[int], n_train: int, workers: int = 1) -> int
 
 
 class Job:
+    checks_per_run, patience = CHECKS_PER_RUN, PATIENCE
+    checked = "loss"  # what a validation check measures, and whether more of it is better
+    more_is_better = False
+    all_done = "all epochs done"
+
     def __init__(self, config: dict[str, Any]) -> None:
         from .progress import Progress
 
@@ -94,6 +118,7 @@ class Job:
         self.progress = Progress(self.folder, self.started, silent=not self.team.lead)
         self.report: dict[str, Any] = {}
         self.four_bit = self.fused = False
+        self.reward = None
 
     # ---- the whole run ----------------------------------------------------------------
     def run(self) -> dict[str, Any]:
@@ -109,18 +134,19 @@ class Job:
         if self.cfg["mode"] == "check":
             return self.check_result()
         baseline = self.baseline()
-        self.test_seconds = baseline["original"]["seconds"]
+        self.test_seconds = baseline[ORIGINAL]["seconds"]
         self.train()
-        tuned = self.score(tuned=True)
+        tuned = self.score(TUNED)
         if self.team.lead:
             self.finish(baseline, tuned)
         return self.report
 
     # ---- text to tokens -----------------------------------------------------------------
-    def prepare(self) -> None:
+    def open_model(self) -> None:
+        """The tokenizer and what the model can read; the weights come later."""
         from transformers import AutoConfig
 
-        from .chat import Chat, pick_max_length
+        from .chat import Chat
         from .hardware import load_tokenizer, model_limit
 
         self.progress.write("load", f"Loading {self.s.model}")
@@ -130,6 +156,11 @@ class Job:
         except (OSError, ValueError) as exc:
             raise FinetuneError(f"Could not load {self.s.model}: {str(exc).strip().splitlines()[0]}") from exc
         self.chat = Chat(self.tok)
+
+    def prepare(self) -> None:
+        from .chat import pick_max_length
+
+        self.open_model()
         train = [(e, self.chat.encode_training(e.messages)) for e in self.split["train"]]
         lengths = [max(len(x) for x in enc) for _, enc in train]
         self.max_length = pick_max_length(lengths, self.s.max_length, self.limit, MAX_LENGTH_CAP)
@@ -150,8 +181,8 @@ class Job:
                 raise FinetuneError(f"No {part} example fits in {self.max_length} tokens; raise --max-length "
                                     f"(the longest example has {max(lengths):,})")
         self.set_batch()
-        answers = sorted(x.n_answer for x in self.train_items)
-        self.max_new = int(min(512, max(16, 1.25 * answers[int(len(answers) * 0.99)] + 8)))
+        answers = [x.n_answer for x in self.train_items]
+        self.max_new = self.s.max_new_tokens or longest_answer(answers)
         self.updates = max(1, int(np.ceil(len(self.train_items) / self.batch * self.s.epochs)))
         self.report["tokens"] = {"max_length": self.max_length, "longest_example": max(lengths),
                                  "median_example": int(np.median(lengths)), "left_out_too_long": too_long,
@@ -206,12 +237,9 @@ class Job:
             raise FinetuneError(f"{self.s.model} does not fit in {total:.0f} GB of GPU memory, even one example at a "
                                 f"time{' in 4-bit' if plans[-1] else ''}. Try a smaller model, e.g. "
                                 "--model Qwen/Qwen3.5-0.8B, or a lower --max-length")
+        eta = self.estimate()
         if self.team.lead:
-            write_json(self.folder / "fit.json", {"four_bit": self.four_bit, "micro_batch": self.fit.micro_batch,
-                                                  "batch": self.batch})
-        # Validation checks are forward passes only: about a third of a training pass each.
-        checks = min(CHECKS_PER_RUN, self.updates) * len(self.held["valid"]) / 3
-        eta = self.fit.seconds_per_step / self.batch * (self.updates * self.batch + checks)
+            write_json(self.folder / "fit.json", self.fit_record())
         params = [p for p in self.model.parameters() if p.requires_grad]
         gpu = torch.cuda.get_device_name() if self.device == "cuda" else None
         self.report["hardware"] = {
@@ -232,6 +260,16 @@ class Job:
         self.progress.write("fit", f"{what}{self.precision.name}{', 4-bit' if self.four_bit else ''}{mem}; training "
                                    f"needs up to about {duration(eta)} ({self.updates:,} updates)",
                             estimated_training_seconds=round(eta, 1))
+
+    def fit_record(self) -> dict[str, Any]:
+        """What a resumed run must not decide again."""
+        return {"four_bit": self.four_bit, "micro_batch": self.fit.micro_batch, "batch": self.batch}
+
+    def estimate(self) -> float:
+        """Seconds the planned training needs. Validation checks are forward passes only:
+        about a third of a training pass each."""
+        checks = min(self.checks_per_run, self.updates) * len(self.held["valid"]) / 3
+        return self.fit.seconds_per_step / self.batch * (self.updates * self.batch + checks)
 
     def try_fit(self, four_bit: bool, start: int) -> Any:
         """Load the model and run the fit test on this process's GPU: a Fit, None when it is
@@ -267,9 +305,12 @@ class Job:
 
     def add_lora(self, base) -> None:
         import torch
-        from peft import LoraConfig, get_peft_model
+        from peft import LoraConfig, PeftModel, get_peft_model
 
         torch.manual_seed(self.s.seed)
+        if self.s.start:  # go on with the adapter of a finished run (FT-36)
+            self.model = PeftModel.from_pretrained(base, str(Path(self.s.start) / "adapter"), is_trainable=True)
+            return
         config = LoraConfig(r=self.s.rank, lora_alpha=2 * self.s.rank, lora_dropout=0.0, bias="none",
                             target_modules="all-linear", task_type="CAUSAL_LM")
         self.model = get_peft_model(base, config)  # adapter weights stay in 32-bit
@@ -312,15 +353,16 @@ class Job:
             extra = {"fused_lm_head": True} if self.fused else {}
             return self.model(input_ids=ids, attention_mask=mask, labels=labels, use_cache=False, **extra).loss
 
+    def probe_items(self, batch: int, longest: bool) -> list:
+        if longest:
+            return sorted(self.train_items, key=len)[-batch:]
+        return random.Random(0).sample(self.train_items, min(batch, len(self.train_items)))
+
     def probe(self, batch: int, longest: bool) -> float:
         """One forward and backward pass, holding the optimizer's memory too."""
         import torch
 
-        items = sorted(self.train_items, key=len)
-        if longest:
-            chosen = items[-batch:]
-        else:
-            chosen = random.Random(0).sample(items, min(batch, len(items)))
+        chosen = self.probe_items(batch, longest)
         self.model.train()
         if self.device == "cuda":
             self.model.gradient_checkpointing_enable()
@@ -342,10 +384,10 @@ class Job:
         return self.report
 
     # ---- scoring --------------------------------------------------------------------------
-    def score(self, tuned: bool, shots: Optional[list[dict]] = None) -> dict[str, Any]:
+    def score(self, name: str, shots: Optional[list[dict]] = None) -> dict[str, Any]:
         """Loss on every test example; written answers for the first `generate` of them.
         Several GPUs divide the examples among them."""
-        from .evaluate import answer_losses, generate_answers, score_answers, with_shots
+        from .evaluate import LABELS, answer_losses, generate_answers, score_answers, with_shots
 
         test, items = self.held["test"], self.held_items["test"]
         contexts = [e.context for e in test]
@@ -354,36 +396,39 @@ class Job:
             items = [self.chat.encode(c, e.answer) for c, e in zip(contexts, test)]
         self.model.eval()
         self.model.gradient_checkpointing_disable()
-        off = contextlib.nullcontext() if tuned else self.model.disable_adapter()
+        off = self.model.disable_adapter() if name in (ORIGINAL, EXAMPLES) else contextlib.nullcontext()
         n = min(self.s.generate, len(test))
         batch = 16 if self.device == "cuda" else 4
-        name = "fine-tuned model" if tuned else "original model" + (" with examples in its prompt" if shots else "")
+        label = {EXAMPLES: "original model with examples in its prompt", TUNED: "fine-tuned model"}.get(name, LABELS[name])
         t = time.time()
         with off:
-            self.progress.write("evaluate", f"Scoring the {name} on {len(test)} test examples")
+            self.progress.write("evaluate", f"Scoring the {label} on {len(test)} test examples")
             loss = answer_losses(self.model, self.team.share(items), self.chat.pad_id, self.precision.autocast,
-                                 max(1, batch // 2))
+                                 max(1, batch // 2)) if items else None
             answers = generate_answers(self.model, self.chat, self.team.share(contexts[:n]), self.max_new,
                                        self.precision.autocast, batch, lambda k: self.progress.write(
                                            "evaluate", "", done=min(n, k * self.team.size), of=n)) if n else []
-        loss, answers = np.array(self.team.merge(loss)), self.team.merge(answers)
+        loss, answers = None if loss is None else np.array(self.team.merge(loss)), self.team.merge(answers)
         scores = {}
-        if n and self.team.lead:  # the user's own metric runs once per answer
-            scores = score_answers(answers, test[:n], load_function(self.s.metric) if self.s.metric else None)
+        if n and self.team.lead:  # the user's own functions run once per answer
+            scores = score_answers(answers, test[:n], load_function(self.s.metric) if self.s.metric else None, self.reward)
         return {"loss": loss, "answers": answers, "scores": scores,
                 "seconds": max(self.team.gather(round(time.time() - t, 1)))}
 
     def baseline(self) -> dict[str, Any]:
-        """The two rivals (FT-20). Scored before training, so the time budget knows how
+        """The rivals (FT-20). Scored before training, so the time budget knows how
         long the final test takes; nothing about them influences training."""
-        from .evaluate import EXAMPLES, ORIGINAL, pick_shots, with_shots
+        from .evaluate import pick_shots, with_shots
 
         path = self.folder / BASELINE
         if self.cfg.get("resume") and path.exists():
             saved = json.loads(path.read_text(encoding="utf-8"))
-            return {k: {**v, "loss": np.array(v["loss"]), "scores": {m: np.array(x) for m, x in v["scores"].items()}}
-                    if k in (ORIGINAL, EXAMPLES) else v for k, v in saved.items()}
-        out: dict[str, Any] = {ORIGINAL: self.score(tuned=False)}
+            return {k: {**v, "loss": None if v["loss"] is None else np.array(v["loss"]),
+                        "scores": {m: np.array(x) for m, x in v["scores"].items()}}
+                    if k in RIVALS else v for k, v in saved.items()}
+        out: dict[str, Any] = {ORIGINAL: self.score(ORIGINAL)}
+        if self.s.start:
+            out[START] = self.score(START)
         longest = max(self.held["test"], key=lambda e: len(self.chat.prompt_ids(e.context)))
         budget = min(2 * MAX_LENGTH_CAP, self.limit or 2 * MAX_LENGTH_CAP)
 
@@ -393,7 +438,7 @@ class Job:
         shots = pick_shots(self.shot_pool, self.s.seed, fits)
         out["shots"] = shots
         if shots:
-            out[EXAMPLES] = self.score(tuned=False, shots=shots)
+            out[EXAMPLES] = self.score(EXAMPLES, shots)
         if self.team.lead:
             write_json(path, out)
         return out
@@ -401,40 +446,28 @@ class Job:
     # ---- training --------------------------------------------------------------------------
     def train(self) -> None:
         import torch
-        from datasets import Dataset
         from transformers import PrinterCallback
         from transformers.trainer_utils import get_last_checkpoint
-        from trl import SFTConfig, SFTTrainer
 
         ckpt_dir = self.folder / CHECKPOINTS
         last = get_last_checkpoint(str(ckpt_dir)) if self.cfg.get("resume") and ckpt_dir.is_dir() else None
-        every = max(1, self.updates // CHECKS_PER_RUN)
+        every = max(1, self.updates // self.checks_per_run)
         gpu = self.device == "cuda"
-        args = SFTConfig(
-            output_dir=str(ckpt_dir), num_train_epochs=self.s.epochs, max_steps=self.updates,
-            per_device_train_batch_size=self.fit.micro_batch, gradient_accumulation_steps=self.fit.accumulation,
-            per_device_eval_batch_size=self.fit.micro_batch, learning_rate=self.s.lr, lr_scheduler_type="cosine",
-            warmup_steps=min(100, int(0.05 * self.updates)), weight_decay=0.0, max_grad_norm=1.0,
-            optim="adamw_torch", bf16=self.precision.name == "bf16", fp16=self.precision.name == "fp16",
-            use_cpu=not gpu, gradient_checkpointing=gpu,
-            gradient_checkpointing_kwargs={"use_reentrant": False}, eval_strategy="steps", eval_steps=every,
-            save_strategy="steps", save_steps=every, save_total_limit=2, load_best_model_at_end=True,
-            metric_for_best_model="eval_loss", greater_is_better=False, logging_steps=max(1, every // 4),
-            report_to="none", disable_tqdm=True, seed=self.s.seed, data_seed=self.s.seed, max_length=None,
-            packing=False, pad_to_multiple_of=8 if gpu else None, dataloader_pin_memory=gpu,
-            dataset_kwargs={"skip_prepare_dataset": True}, restore_callback_states_from_checkpoint=bool(last))
+        common = dict(
+            output_dir=str(ckpt_dir), max_steps=self.updates, per_device_train_batch_size=self.fit.micro_batch,
+            gradient_accumulation_steps=self.fit.accumulation, learning_rate=self.s.lr, weight_decay=0.0,
+            max_grad_norm=1.0, optim="adamw_torch", bf16=self.precision.name == "bf16", fp16=self.precision.name == "fp16",
+            use_cpu=not gpu, gradient_checkpointing=gpu, gradient_checkpointing_kwargs={"use_reentrant": False},
+            eval_strategy="steps", eval_steps=every, save_strategy="steps", save_steps=every, save_total_limit=2,
+            load_best_model_at_end=True, metric_for_best_model=f"eval_{self.checked}",
+            greater_is_better=self.more_is_better, logging_steps=max(1, every // 4), report_to="none",
+            disable_tqdm=True, seed=self.s.seed, data_seed=self.s.seed, pad_to_multiple_of=8 if gpu else None,
+            dataloader_pin_memory=gpu, restore_callback_states_from_checkpoint=bool(last))
         if last and self.team.lead:
             _relocate(Path(last))
         self.team.wait()
-
-        def dataset(items) -> Dataset:
-            return Dataset.from_dict({"input_ids": [x.input_ids for x in items], "labels": [x.labels for x in items]})
-
-        reserve = self.reserve_seconds()
-        watch = _watch(self, every, reserve)
-        trainer = SFTTrainer(model=self.model, args=args, train_dataset=dataset(self.train_items),
-                             eval_dataset=dataset(self.held_items["valid"]), processing_class=self.tok,
-                             callbacks=watch)
+        watch = _watch(self, self.reserve_seconds())
+        trainer = self.make_trainer(common, watch)
         if trainer.args.world_size != self.team.size:  # they would train separately and nobody would notice
             raise RuntimeError(f"The trainer sees {trainer.args.world_size} process(es) instead of {self.team.size}")
         trainer.remove_callback(PrinterCallback)  # progress.jsonl carries this instead
@@ -443,17 +476,20 @@ class Job:
         t = time.time()
         trainer.train(resume_from_checkpoint=last)
         self.model = trainer.model
-        self.timer = watch[0]
-        history = [{"update": h["step"], "validation_loss": h["eval_loss"]} for h in trainer.state.log_history
-                   if "eval_loss" in h]
-        if not history or not np.isfinite(trainer.state.best_metric or np.nan):
+        value = f"validation_{self.checked}"
+        history = [{"update": h["step"], value: h[f"eval_{self.checked}"]} for h in trainer.state.log_history
+                   if f"eval_{self.checked}" in h]
+        # The best metric can be 0, a valid reward.
+        top = trainer.state.best_metric
+        if not history or top is None or not np.isfinite(top):
             raise FinetuneError("Training produced no usable checkpoint (the loss is not a number). Try a lower --lr")
-        why = watch[0].stopped or ("validation loss stopped improving" if trainer.state.global_step < self.updates
-                                   else "all epochs done")
-        best = min(history, key=lambda h: h["validation_loss"])
-        self.report["training"].update(updates=trainer.state.global_step, stopped_because=why, best_update=best["update"],
-                                       best_validation_loss=best["validation_loss"], validation_history=history,
-                                       seconds=round(time.time() - t, 1), resumed=bool(last))
+        why = watch[0].stopped or (f"validation {self.checked} stopped improving"
+                                   if trainer.state.global_step < self.updates else self.all_done)
+        best = (max if self.more_is_better else min)(history, key=lambda h: h[value])
+        self.report["training"].update({
+            "updates": trainer.state.global_step, "stopped_because": why, "best_update": best["update"],
+            f"best_{value}": best[value], "validation_history": history, "seconds": round(time.time() - t, 1),
+            "resumed": bool(last)})
         if gpu:
             peak = max(self.team.gather(torch.cuda.max_memory_reserved()))
             self.report["hardware"]["peak_memory_gb"] = round(peak / 1024**3, 2)
@@ -462,18 +498,36 @@ class Job:
 
         free_memory()
 
+    def make_trainer(self, common: dict[str, Any], callbacks: list):
+        from datasets import Dataset
+        from trl import SFTConfig, SFTTrainer
+
+        def dataset(items) -> Dataset:
+            return Dataset.from_dict({"input_ids": [x.input_ids for x in items], "labels": [x.labels for x in items]})
+
+        args = SFTConfig(
+            num_train_epochs=self.s.epochs, per_device_eval_batch_size=self.fit.micro_batch, lr_scheduler_type="cosine",
+            warmup_steps=min(100, int(0.05 * self.updates)), max_length=None, packing=False,
+            dataset_kwargs={"skip_prepare_dataset": True}, **common)
+        return SFTTrainer(model=self.model, args=args, train_dataset=dataset(self.train_items),
+                          eval_dataset=dataset(self.held_items["valid"]), processing_class=self.tok, callbacks=callbacks)
+
+    def training_values(self, logs: dict[str, float]) -> dict[str, float]:
+        """What a line of the trainer's log says about training, for progress.jsonl."""
+        return {"loss": float(logs["loss"])} if "loss" in logs else {}
+
     def reserve_seconds(self) -> float:
         """Time to keep back for the final test and saving (--max-hours)."""
         return 1.3 * self.test_seconds + (30 if self.s.adapter_only else 120)
 
     # ---- results ---------------------------------------------------------------------------
     def finish(self, baseline: dict[str, Any], tuned: dict[str, Any]) -> None:
-        from .evaluate import EXAMPLES, ORIGINAL, TUNED, summarize
+        from .evaluate import summarize
 
-        results = {k: baseline[k] for k in (ORIGINAL, EXAMPLES) if k in baseline}
+        results = {k: baseline[k] for k in RIVALS if k in baseline}
         results[TUNED] = tuned
         test = self.held["test"]
-        self.report["comparison"] = summarize(results, test, bool(self.s.metric), self.s.seed)
+        self.report["comparison"] = summarize(results, test, self.s.seed)
         self.report["examples_in_prompt"] = baseline.get("shots") or []
         self.report["generation"] = {"max_new_tokens": self.max_new}
         with open(self.folder / "test_answers.jsonl", "w", encoding="utf-8") as fh:
@@ -527,7 +581,7 @@ def merge(base: str, adapter: Path, out: Path, tok) -> None:
     tok.save_pretrained(str(out))
 
 
-def _watch(job: Job, every: int, reserve: float) -> list:
+def _watch(job: Job, reserve: float) -> list:
     """Trainer callbacks: time budget, progress lines, early stopping."""
     from transformers import EarlyStoppingCallback, TrainerCallback
 
@@ -552,18 +606,18 @@ def _watch(job: Job, every: int, reserve: float) -> list:
             return control
 
         def on_log(self, args, state, control, logs=None, **kw):
-            logs = logs or {}
-            if "loss" not in logs and "eval_loss" not in logs:
+            check = (logs or {}).get(f"eval_{job.checked}")
+            values = job.training_values(logs or {}) if check is None else {f"validation_{job.checked}": float(check)}
+            if not values:
                 return
             left = None
             if self.first and state.global_step > self.first[1]:
                 left = (time.time() - self.first[0]) / (state.global_step - self.first[1]) * (
                     state.max_steps - state.global_step)
-            key = "validation_loss" if "eval_loss" in logs else "loss"
-            value = float(logs.get("eval_loss", logs.get("loss")))
-            text = f"update {state.global_step}/{state.max_steps}, validation loss {value:.4f}" + (
-                f", up to {duration(left)} left" if left else "") if key == "validation_loss" else ""
+            text = "" if check is None else (
+                f"update {state.global_step}/{state.max_steps}, validation {job.checked} {check:.4f}"
+                + (f", up to {duration(left)} left" if left else ""))
             job.progress.write("train", text, step=state.global_step, steps=state.max_steps,
-                               seconds_left=None if left is None else round(left, 1), **{key: value})
+                               seconds_left=None if left is None else round(left, 1), **values)
 
-    return [Watch(), EarlyStoppingCallback(early_stopping_patience=PATIENCE)]
+    return [Watch(), EarlyStoppingCallback(early_stopping_patience=job.patience)]

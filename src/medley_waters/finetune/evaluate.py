@@ -1,5 +1,5 @@
-"""Compare the original model, the original model with examples in its prompt, and the
-fine-tuned model on held-out examples (SPEC FT-20 .. FT-24)."""
+"""Compare the original model, the original model with examples in its prompt, the model a
+run started from, and the fine-tuned model on held-out examples (SPEC FT-20 .. FT-24, FT-35)."""
 from __future__ import annotations
 
 import inspect
@@ -12,11 +12,14 @@ import numpy as np
 from .chat import IGNORE, Chat, Encoded
 from .data import Example
 
-ORIGINAL, EXAMPLES, TUNED = "original", "original_with_examples", "tuned"
-LABELS = {ORIGINAL: "original model", EXAMPLES: "original + examples in prompt", TUNED: "fine-tuned"}
+ORIGINAL, EXAMPLES, START, TUNED = "original", "original_with_examples", "start", "tuned"
+LABELS = {ORIGINAL: "original model", EXAMPLES: "original + examples in prompt", START: "model you started from",
+          TUNED: "fine-tuned"}
 SHORT_ANSWER_WORDS = 5
 SHOTS = 3
-HIGHER = {"loss": False, "exact_match": True, "word_f1": True, "custom": True}
+HIGHER = {"loss": False, "exact_match": True, "word_f1": True, "custom": True, "reward": True}
+LENGTH = "answer_words"  # shown next to the scores; neither long nor short is better
+LONGER, SHORTER = 1.5, 0.67  # answers this many times as long are worth a warning
 
 
 # ---- scores ------------------------------------------------------------------------
@@ -41,7 +44,7 @@ def pick_shots(train: list[Example], seed: int, fits: Callable[[list[dict]], boo
     where possible, so a yes/no task shows both."""
     import random
 
-    pool = [e for e in train if len([m for m in e.messages if m["role"] != "system"]) == 2]
+    pool = [e for e in train if e.has_answer and len([m for m in e.messages if m["role"] != "system"]) == 2]
     random.Random(seed).shuffle(pool)
     chosen: list[Example] = []
     for distinct in (True, False):
@@ -67,14 +70,16 @@ def _batches(lengths: list[int], batch: int) -> list[list[int]]:
     return [order[i:i + batch] for i in range(0, len(order), batch)]
 
 
-def _halve_on_oom(run: Callable[[int], Any], batch: int) -> Any:
+def _halve_on_oom(run: Callable[[int], None], batch: int) -> int:
+    """Calls `run` with smaller and smaller batches until one fits; returns that size."""
     import gc
 
     import torch
 
     while True:
         try:
-            return run(batch)
+            run(batch)
+            return batch
         except torch.OutOfMemoryError:
             if batch == 1:
                 raise
@@ -119,14 +124,18 @@ def answer_losses(model, items: list[Encoded], pad_id: int, autocast: Callable, 
     return out
 
 
-def generate_answers(model, chat: Chat, contexts: list[list[dict]], max_new_tokens: int, autocast: Callable,
-                     batch: int = 8, on_batch: Optional[Callable[[int], None]] = None) -> list[str]:
-    """Greedy answers: the same question always gets the same answer."""
+def generate_ids(model, chat: Chat, prompts: list[list[int]], max_new_tokens: int, autocast: Callable,
+                 batch: int = 8, on_batch: Optional[Callable[[int], None]] = None, sample: bool = False
+                 ) -> tuple[list[list[int]], int]:
+    """The tokens of one answer per prompt, up to and including the end-of-turn token, and
+    the batch size that fitted in memory. Greedy, so the same question always gets the same answer, or sampled as GRPO does."""
     import torch
 
-    prompts = [chat.prompt_ids(c) for c in contexts]
     device = next(model.parameters()).device
-    out: list[Optional[str]] = [None] * len(prompts)
+    out: list[Optional[list[int]]] = [None] * len(prompts)
+    stops = set(chat.stop_ids)
+    how = {"do_sample": True, "temperature": 1.0, "top_p": 1.0, "top_k": 0} if sample else {
+        "do_sample": False, "temperature": None, "top_p": None, "top_k": None}
 
     def run(size: int) -> None:
         for idx in _batches([len(p) for p in prompts], size):
@@ -140,17 +149,30 @@ def generate_answers(model, chat: Chat, contexts: list[list[dict]], max_new_toke
                 n = len(prompts[i])
                 ids[r, width - n:], mask[r, width - n:] = torch.tensor(prompts[i]), 1
             with torch.inference_mode(), autocast():
-                got = model.generate(input_ids=ids.to(device), attention_mask=mask.to(device), do_sample=False,
-                                     temperature=None, top_p=None, top_k=None, max_new_tokens=max_new_tokens,
-                                     eos_token_id=chat.stop_ids, pad_token_id=chat.pad_id, use_cache=True)
-            for r, i in enumerate(idx):
-                text = chat.tok.decode(got[r, width:], skip_special_tokens=True)
-                out[i] = re.sub(r"^\s*<think>.*?</think>", "", text, flags=re.S).strip()
+                got = model.generate(input_ids=ids.to(device), attention_mask=mask.to(device), **how,
+                                     max_new_tokens=max_new_tokens, eos_token_id=chat.stop_ids,
+                                     pad_token_id=chat.pad_id, use_cache=True)
+            for i, row in zip(idx, got[:, width:].tolist()):
+                end = next((n + 1 for n, t in enumerate(row) if t in stops), len(row))
+                out[i] = row[:end]
             if on_batch:
                 on_batch(sum(o is not None for o in out))
 
-    _halve_on_oom(run, batch)
-    return [o or "" for o in out]
+    fitted = _halve_on_oom(run, batch)
+    return [o or [] for o in out], fitted
+
+
+def answer_text(chat: Chat, ids: list[int]) -> str:
+    text = chat.tok.decode(ids, skip_special_tokens=True)
+    return re.sub(r"^\s*<think>.*?</think>", "", text, flags=re.S).strip()
+
+
+def generate_answers(model, chat: Chat, contexts: list[list[dict]], max_new_tokens: int, autocast: Callable,
+                     batch: int = 8, on_batch: Optional[Callable[[int], None]] = None) -> list[str]:
+    """Greedy answers as text."""
+    prompts = [chat.prompt_ids(c) for c in contexts]
+    return [answer_text(chat, ids) for ids in
+            generate_ids(model, chat, prompts, max_new_tokens, autocast, batch, on_batch)[0]]
 
 
 # ---- statistics --------------------------------------------------------------------
@@ -177,67 +199,97 @@ def paired_difference(a: np.ndarray, b: np.ndarray, groups: list[str], higher: b
             "verdict": verdict}
 
 
-def primary_metric(references: list[str], custom: bool, generated: bool) -> str:
-    if custom and generated:
-        return "custom"
+def primary_metric(references: list[str], custom: bool, generated: bool, reward: bool = False) -> str:
     if not generated:
         return "loss"
+    if custom or reward:
+        return "custom" if custom else "reward"
     words = float(np.median([len(r.split()) for r in references]))
     return "exact_match" if words <= SHORT_ANSWER_WORDS else "word_f1"
 
 
-def score_answers(answers: list[str], examples: list[Example], custom: Optional[Callable]) -> dict[str, np.ndarray]:
+def score_answers(answers: list[str], examples: list[Example], custom: Optional[Callable] = None,
+                  reward: Optional[Callable] = None) -> dict[str, np.ndarray]:
     from .settings import call_score
 
-    out = {"exact_match": np.array([exact_match(a, e.answer) for a, e in zip(answers, examples)]),
-           "word_f1": np.array([word_f1(a, e.answer) for a, e in zip(answers, examples)])}
+    out = {}
+    if all(e.has_answer for e in examples):
+        out = {"exact_match": np.array([exact_match(a, e.answer) for a, e in zip(answers, examples)]),
+               "word_f1": np.array([word_f1(a, e.answer) for a, e in zip(answers, examples)])}
     if custom is not None:
         out["custom"] = np.array([call_score(custom, a, e.row) for a, e in zip(answers, examples)])
+    if reward is not None:
+        out["reward"] = np.array([reward(a, e) for a, e in zip(answers, examples)])
+        out[LENGTH] = np.array([float(len(a.split())) for a in answers])
     return out
 
 
-def summarize(results: dict[str, dict[str, Any]], examples: list[Example], custom: bool, seed: int = 0) -> dict[str, Any]:
-    """`results[contestant] = {"loss": array over all test examples, "answers": [...],
-    "scores": {metric: array over the first len(answers) examples}}`."""
-    generated = len(results[TUNED].get("answers") or [])
-    primary = primary_metric([e.answer for e in examples], custom, generated > 0)
+def summarize(results: dict[str, dict[str, Any]], examples: list[Example], seed: int = 0) -> dict[str, Any]:
+    """`results[contestant] = {"loss": array over all test examples, or None without answers,
+    "answers": [...], "scores": {metric: array over the first len(answers) examples}}`."""
+    tuned = results[TUNED]
+    generated = len(tuned.get("answers") or [])
+    primary = primary_metric([e.answer for e in examples], "custom" in tuned["scores"], generated > 0,
+                             "reward" in tuned["scores"])
     groups = [e.group() for e in examples]
 
     def values(name: str, metric: str) -> Optional[np.ndarray]:
-        r = results.get(name)
-        if r is None:
-            return None
+        r = results[name]
         return r["loss"] if metric == "loss" else (r.get("scores") or {}).get(metric)
 
-    metrics = ["loss"] + (["exact_match", "word_f1"] + (["custom"] if custom else []) if generated else [])
+    metrics = [m for m in ("loss", "exact_match", "word_f1", "custom", "reward", LENGTH) if values(TUNED, m) is not None]
     out: dict[str, Any] = {"primary_metric": primary, "test_examples": len(examples),
                            "generated_examples": generated, "scores": {}, "differences": {}}
     for name in results:
         out["scores"][name] = {m: float(np.mean(values(name, m))) for m in metrics if values(name, m) is not None}
-    for rival in (ORIGINAL, EXAMPLES):
+    for rival in (START, ORIGINAL, EXAMPLES):
         if rival not in results:
             continue
         rows = {}
         for m in metrics:
             a, b = values(rival, m), values(TUNED, m)
-            if a is not None and b is not None:
+            if m in HIGHER and a is not None:
                 rows[m] = paired_difference(a, b, groups[:len(b)], HIGHER[m], seed)
         out["differences"][rival] = rows
     out["verdict"] = {rival: rows[primary]["verdict"] for rival, rows in out["differences"].items()}
-    out["advice"] = advice(out["verdict"])
+    out["advice"] = " ".join([advice(out["verdict"])] + warnings(out))
     return out
 
 
 def advice(verdict: dict[str, str]) -> str:
-    base, shots = verdict.get(ORIGINAL), verdict.get(EXAMPLES)
+    base, shots, start = verdict.get(ORIGINAL), verdict.get(EXAMPLES), verdict.get(START)
     if base == "worse" or shots == "worse":
         better = "the original model" if base == "worse" else "the original model with a few examples in its prompt"
         return f"Fine-tuning made answers worse: use {better} instead."
+    if start == "worse":
+        return "This training made answers worse: keep the model you started from."
+    if start == "no clear difference":
+        return ("No clear gain over the model you started from on this test, so keep that one. A larger test set would "
+                "make small gains visible.")
     if base == "no clear difference":
         return ("No clear gain over the original model on this test. More or cleaner examples may help; "
                 "a larger test set would also make small gains visible.")
     if shots == "no clear difference":
         return ("Better than the original model, but a few examples in the prompt do about as well: "
                 "you may not need fine-tuning here.")
+    if start == "better":
+        return "This training helped: it beats the model you started from and the original model" + (
+            ", with and without examples in the prompt." if shots == "better" else ".")
     return "Fine-tuning helped: it beats the original model" + (
         ", with and without examples in the prompt." if shots == "better" else ".")
+
+
+def warnings(c: dict[str, Any]) -> list[str]:
+    """FT-35: signs that a model learned to please the reward without giving better answers."""
+    before = START if START in c["scores"] else ORIGINAL
+    rows, out = c["differences"][before], []
+    if rows.get("reward", {}).get("verdict") == "better":
+        names = {"exact_match": "exact match", "word_f1": "word overlap", "custom": "your metric"}
+        fell = [text for m, text in names.items() if rows.get(m, {}).get("verdict") == "worse"]
+        if fell:
+            out.append(f"Careful: the reward went up while {' and '.join(fell)} went down. Read test_answers.jsonl: the "
+                       "model may have found a way to please the reward without answering better.")
+    was, now = (c["scores"][n].get(LENGTH) for n in (before, TUNED))
+    if was and now is not None and not SHORTER < now / was < LONGER:
+        out.append(f"Answers went from {was:.0f} to {now:.0f} words on average; check that this is what you want.")
+    return out

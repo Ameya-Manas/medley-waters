@@ -197,8 +197,7 @@ def build_server(workspace: Workspace, *, max_jobs: int = 1, python: Optional[st
             json.loads(f.read_text(encoding="utf-8")).get("kind") == "finetune"
 
     def finetuned_dir(model: str) -> Path:
-        candidate = ws.models_dir / model
-        p = candidate if candidate.is_dir() else ws.path(model, what="model")
+        p = ws.model_folder(model)
         if not is_finetuned(p):
             unfinished = (p / "run.json").exists()
             raise ToolError(f"{p} is an unfinished run: continue it with finetune_train(resume=...)" if unfinished
@@ -207,8 +206,7 @@ def build_server(workspace: Workspace, *, max_jobs: int = 1, python: Optional[st
 
     def model_dir(model: str, recommender: Optional[bool] = False) -> Path:
         """recommender: False = tabular model only, True = recommender only, None = any kind."""
-        candidate = ws.models_dir / model
-        p = candidate if candidate.is_dir() else ws.path(model, what="model")
+        p = ws.model_folder(model)
         is_rec = (p / "recommender.json").exists()
         if recommender is True or (recommender is None and is_rec):
             if not is_rec:
@@ -777,6 +775,19 @@ def build_server(workspace: Workspace, *, max_jobs: int = 1, python: Optional[st
         given.pop("llm", None)
         if given.get("eval_data"):
             given["eval_data"] = ws.data_location(given["eval_data"], what="eval_data")
+        if given.get("start"):
+            given["start"] = str(finetuned_dir(given["start"]))
+        if given.get("reward"):
+            from ..finetune.rewards import map_files, only_built_in
+
+            try:
+                if not only_built_in(given["reward"]) and not allow_code:
+                    raise ToolError("This reward runs Python code from a file, which this server does not allow. Use "
+                                    "exact_match, word_overlap or json; or the user can start the server with: "
+                                    "mw mcp --allow-code")
+                given["reward"] = map_files(given["reward"], lambda file: str(ws.path(file, what="reward file")))
+            except ValueError as exc:
+                raise ToolError(str(exc)) from exc
         if given.get("metric"):
             if not allow_code:
                 raise ToolError("metric runs Python code from a file, which this server does not allow. The user can "
@@ -800,7 +811,9 @@ def build_server(workspace: Workspace, *, max_jobs: int = 1, python: Optional[st
                                              openWorldHint=True))
     async def finetune_check(
         data: str, llm: Optional[str] = None, prompt_col: Optional[str] = None, answer_col: Optional[str] = None,
-        system: Optional[str] = None, eval_data: Optional[str] = None, epochs: Optional[float] = None,
+        system: Optional[str] = None, eval_data: Optional[str] = None, method: Literal["sft", "grpo"] = "sft",
+        reward: Optional[str] = None, start: Optional[str] = None, samples: Optional[int] = None,
+        max_new_tokens: Optional[int] = None, epochs: Optional[float] = None,
         rank: Optional[int] = None, max_length: Optional[int] = None, batch_size: Optional[int] = None,
         quantize: Optional[Literal["auto", "none", "4bit"]] = None, gpus: Optional[str] = None,
         device: Optional[Literal["auto", "gpu", "cpu"]] = None, wait_seconds: float = 120,
@@ -808,11 +821,14 @@ def build_server(workspace: Workspace, *, max_jobs: int = 1, python: Optional[st
     ) -> dict[str, Any]:
         """Before fine-tuning a language model: read the examples, test what fits in memory
         and estimate the training time. Trains nothing. Call it before finetune_train and
-        tell the user the estimate. Same arguments as finetune_train. The first call for a
-        model downloads it (several GB). Runs as a job."""
+        tell the user the estimate. Same arguments as finetune_train. With method 'grpo' it
+        also tries the reward on real answers: tried_before.verdict must be 'ok', otherwise
+        training would teach nothing. The first call for a model downloads it (several GB).
+        Runs as a job."""
         argv = ["finetune", "check", ws.data_location(data), "--json"] + finetune_flags(
-            llm=llm, prompt_col=prompt_col, answer_col=answer_col, system=system, eval_data=eval_data, epochs=epochs,
-            rank=rank, max_length=max_length, batch_size=batch_size, quantize=quantize, gpus=gpus, device=device)
+            llm=llm, prompt_col=prompt_col, answer_col=answer_col, system=system, eval_data=eval_data, method=method,
+            reward=reward, start=start, samples=samples, max_new_tokens=max_new_tokens, epochs=epochs, rank=rank,
+            max_length=max_length, batch_size=batch_size, quantize=quantize, gpus=gpus, device=device)
         job = jobs.submit("finetune-check", argv, f"check fine-tuning on {data}", finish=last_json)
         return await wait(job, wait_seconds, ctx)
 
@@ -826,7 +842,9 @@ def build_server(workspace: Workspace, *, max_jobs: int = 1, python: Optional[st
         quantize: Optional[Literal["auto", "none", "4bit"]] = None, gpus: Optional[str] = None,
         device: Optional[Literal["auto", "gpu", "cpu"]] = None, metric: Optional[str] = None,
         generate: Optional[int] = None, adapter_only: bool = False, seed: Optional[int] = None,
-        method: Literal["sft"] = "sft", resume: Optional[str] = None, out: Optional[str] = None,
+        method: Literal["sft", "grpo"] = "sft", reward: Optional[str] = None, start: Optional[str] = None,
+        samples: Optional[int] = None, max_new_tokens: Optional[int] = None, resume: Optional[str] = None,
+        out: Optional[str] = None,
         wait_seconds: float = 30, ctx: Optional[Context] = None,
     ) -> dict[str, Any]:
         """Fine-tune a small open language model on question-answer examples (CSV, JSON Lines,
@@ -837,7 +855,12 @@ def build_server(workspace: Workspace, *, max_jobs: int = 1, python: Optional[st
         llm: a Hugging Face chat model (default Qwen/Qwen3.5-2B; 0.8B without a GPU).
         max_hours: time budget. gpus: 'auto' uses all GPUs of this machine. system: system
         prompt. eval_data: own test examples. generate: test questions each model answers in
-        writing (default 200). Defaults for the rest are good. resume: folder of an
+        writing (default 200). Defaults for the rest are good.
+        method 'grpo' learns from scores instead of examples: the model writes several answers
+        (samples, default 8) to each question and reward says which are good: 'json' (valid
+        JSON with the right fields and values), 'exact_match', 'word_overlap', or several with
+        commas. It works best with start: the folder of a finished 'sft' run on the same data.
+        max_new_tokens: longest answer. resume: folder of an
         interrupted run to continue (then only max_hours and gpus may be given with it).
         For predicting a category or a number from table columns use train_model instead.
         Takes minutes on a GPU, often hours on a CPU: run finetune_check first. Starts a job;
@@ -846,20 +869,20 @@ def build_server(workspace: Workspace, *, max_jobs: int = 1, python: Optional[st
         options = dict(llm=llm, prompt_col=prompt_col, answer_col=answer_col, system=system, eval_data=eval_data,
                        epochs=epochs, lr=lr, rank=rank, max_length=max_length, batch_size=batch_size,
                        quantize=quantize, device=device, metric=metric, generate=generate, adapter_only=adapter_only,
-                       seed=seed)
+                       seed=seed, reward=reward, start=start, samples=samples, max_new_tokens=max_new_tokens)
         limits = dict(max_hours=max_hours, gpus=gpus)
         if resume:
             if out or any(v not in (None, False) for v in options.values()):
                 raise ToolError("resume keeps the settings of the run; only data, max_hours and gpus may be given with it")
-            candidate = ws.models_dir / resume
-            target_dir = candidate if candidate.is_dir() else ws.path(resume, what="run")
+            target_dir = ws.model_folder(resume, what="run")
             state = target_dir / "run.json"
             if state.exists():  # a run folder may come from elsewhere: its paths are checked like an argument
                 saved = json.loads(state.read_text(encoding="utf-8"))
                 if saved["settings"].get("metric") and not allow_code:
                     raise ToolError("This run uses its own metric, which runs Python code. The user can start the "
                                     "server with: mw mcp --allow-code")
-                finetune_flags(llm=saved["settings"].get("model"))
+                finetune_flags(llm=saved["settings"].get("model"), reward=saved["settings"].get("reward"),
+                               start=saved["settings"].get("start"))
                 for path in (None if data else saved["data"].get("source"), saved["settings"].get("eval_data"),
                              (saved["settings"].get("metric") or "").rpartition(":")[0]):
                     if path:

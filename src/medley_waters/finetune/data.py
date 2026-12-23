@@ -1,7 +1,7 @@
-"""Read, recognise, clean and split fine-tuning data (SPEC FT-6 .. FT-11).
+"""Read, recognise, clean and split fine-tuning data (SPEC FT-6 .. FT-11, FT-36).
 
 Every supported shape becomes one `Example`: a list of chat messages ending with the
-assistant's answer, plus the row's other columns for a custom score.
+assistant's answer (GRPO can do without one), plus the row's other columns for a custom score.
 """
 from __future__ import annotations
 
@@ -29,22 +29,30 @@ ROLES = {"human": "user", "gpt": "assistant", "bot": "assistant", "model": "assi
 
 @dataclass
 class Example:
-    messages: list[dict[str, str]]  # the last one is the assistant's answer
+    messages: list[dict[str, str]]  # the last one is the assistant's answer, if the data has answers
     row: dict[str, Any] = field(default_factory=dict)
     index: int = -1  # position in the file
 
     @property
+    def has_answer(self) -> bool:
+        return self.messages[-1]["role"] == "assistant"
+
+    @property
     def answer(self) -> str:
-        return self.messages[-1]["content"]
+        return self.messages[-1]["content"] if self.has_answer else ""
 
     @property
     def context(self) -> list[dict[str, str]]:
-        return self.messages[:-1]
+        return self.messages[:-1] if self.has_answer else self.messages
 
     def group(self) -> str:
         """Rows asking the same thing share this key (FT-10): the first user message."""
         first = next(m["content"] for m in self.messages if m["role"] == "user")
         return re.sub(r"\s+", " ", first).strip().casefold()
+
+    def key(self) -> str:
+        """A short fingerprint of the question, to remember what a model was trained on (FT-36)."""
+        return hashlib.sha256(self.group().encode()).hexdigest()[:12]
 
 
 @dataclass
@@ -59,6 +67,8 @@ class Shape:
         if self.kind == "conversation":
             return f"conversations in column '{c['messages']}'"
         extra = f" + '{c['input']}'" if c.get("input") else ""
+        if self.kind == "prompt_only":
+            return f"question = '{c['prompt']}'{extra}, no answers"
         return f"question = '{c['prompt']}'{extra}, answer = '{c['answer']}'"
 
 
@@ -88,7 +98,7 @@ def detect_shape(columns: list[str], prompt_col: Optional[str] = None,
     """FT-6, FT-7. Explicit columns win; otherwise well-known names."""
     columns = [str(c) for c in columns]
     for option, col in (("--prompt-col", prompt_col), ("--answer-col", answer_col)):
-        if col is not None and col not in columns and (need_answer or option == "--prompt-col"):
+        if col is not None and col not in columns:
             raise FinetuneError(f"{option}: no column {col!r}. Columns: {', '.join(columns)}")
     listing = f"Columns: {', '.join(columns)}"
     if prompt_col is None and answer_col is None:
@@ -118,15 +128,15 @@ def detect_shape(columns: list[str], prompt_col: Optional[str] = None,
                 return Shape("prompt_only", cols, "completion")
             raise FinetuneError("Could not tell which column holds the answer. "
                                 f"Name it with --answer-col. {listing}")
-        answer = "completion"
-    cols["answer"] = answer
+    else:
+        cols["answer"] = answer
     system = _find([c for c in columns if c not in cols.values()], ("system", "system_prompt"))
     if system:
         cols["system"] = system
-    return Shape("prompt_completion", cols, answer)
+    return Shape("prompt_completion" if answer else "prompt_only", cols, answer or "completion")
 
 
-def require_sft(shape: Shape) -> None:
+def require_method(shape: Shape, need_answer: bool = True) -> None:
     """FT-7: data for another method is named, not reported as a column problem."""
     if shape.kind == "preference":
         c = shape.columns
@@ -135,11 +145,11 @@ def require_sft(shape: Shape) -> None:
             f"This is preference data (columns '{c['answer']}' and '{c['rejected']}'). It is meant for "
             "--method dpo, which is planned but not built yet."
             + (f" To train on the better answers only, add: {hint}" if hint else ""))
-    if shape.kind == "prompt_only":
+    if shape.kind == "prompt_only" and need_answer:
         raise FinetuneError(
-            f"This data has questions ('{shape.columns['prompt']}') but no answer column. That shape is meant "
-            "for --method grpo, which is planned but not built yet. If the answers are in another column, "
-            "name it with --answer-col")
+            f"This data has questions ('{shape.columns['prompt']}') but no answer column. Learning "
+            "from questions alone needs a score: --method grpo with --reward json or your own function. If the answers "
+            "are in another column, name it with --answer-col")
 
 
 # ---- rows to messages --------------------------------------------------------------
@@ -152,6 +162,8 @@ def _text(v: Any) -> str:
         return ""
     if isinstance(v, float) and v.is_integer():
         return str(int(v))
+    if isinstance(v, (dict, list)):  # a nested value in a JSON file
+        return json.dumps(v, ensure_ascii=False, default=str)
     return str(v).strip()
 
 
@@ -245,24 +257,24 @@ def read_table(data: Any, text_columns: Optional[list[str]] = None) -> pd.DataFr
 
 
 def load_examples(data: Any, prompt_col: Optional[str] = None, answer_col: Optional[str] = None,
-                  system: Optional[str] = None, shape: Optional[Shape] = None) -> Examples:
+                  system: Optional[str] = None, shape: Optional[Shape] = None, need_answer: bool = True) -> Examples:
     """Read a table, work out its shape, drop unusable rows and exact duplicates (FT-6, FT-10)."""
     df = read_table(data)
     if shape is None:
-        shape = detect_shape(list(df.columns), prompt_col, answer_col)
+        shape = detect_shape(list(df.columns), prompt_col, answer_col, need_answer)
     else:
         need = [v for k, v in shape.columns.items() if k not in ("system", "input")]
         absent = [v for v in need if v not in df.columns]
         if absent:
             raise FinetuneError(f"Column(s) {', '.join(absent)} not found. Columns: {', '.join(map(str, df.columns))}")
-    require_sft(shape)
+    require_method(shape, need_answer)
     if not isinstance(data, pd.DataFrame):
         df = read_table(data, [v for k, v in shape.columns.items() if v and k != "messages"])
     dropped: dict[str, int] = {}
     seen: set[str] = set()
     out: list[Example] = []
     for i, row in enumerate(df.to_dict(orient="records")):
-        msgs, why = row_messages(row, shape, system)
+        msgs, why = row_messages(row, shape, system, with_answer=shape.kind != "prompt_only")
         if msgs is not None:
             key = json.dumps(msgs, ensure_ascii=False)
             if key in seen:
@@ -282,12 +294,14 @@ def _reasons(dropped: dict[str, int]) -> str:
 
 
 # ---- splitting ---------------------------------------------------------------------
-def _take(groups: list[list[Example]], want: int) -> tuple[list[Example], list[list[Example]]]:
-    """Whole groups until `want` examples; a group too big for the space left is skipped."""
+def _take(groups: list[list[Example]], want: int, not_from: frozenset = frozenset()
+          ) -> tuple[list[Example], list[list[Example]]]:
+    """Whole groups until `want` examples; a group too big for the space left is skipped,
+    and so is one whose question is in `not_from`."""
     got: list[Example] = []
     rest = []
     for g in groups:
-        if len(got) < want and len(got) + len(g) <= max(want, 1) * 1.5:
+        if len(got) < want and len(got) + len(g) <= max(want, 1) * 1.5 and g[0].key() not in not_from:
             got += g
         else:
             rest.append(g)
@@ -295,11 +309,15 @@ def _take(groups: list[list[Example]], want: int) -> tuple[list[Example], list[l
 
 
 def split_examples(examples: list[Example], seed: int = 0,
-                   test: Optional[list[Example]] = None) -> dict[str, list[Example]]:
+                   test: Optional[list[Example]] = None,
+                   seen: Optional[dict[str, list[str]]] = None) -> dict[str, list[Example]]:
     """80% train, 10% validation, 10% test, with each question on one side only (FT-10, FT-20).
 
     With your own `test` examples: 90% train, 10% validation, and training questions that
     also appear in the test are removed.
+
+    `seen` holds the questions of the run this one starts from (FT-36). Its training
+    questions can only train again here, and its validation questions are never the test.
     """
     if test is not None:
         held = {e.group() for e in test}
@@ -313,11 +331,14 @@ def split_examples(examples: list[Example], seed: int = 0,
     groups = list(by_group.values())
     random.Random(seed).shuffle(groups)
     share = max(1, round(len(examples) * 0.1))
-    own_test = test is not None
-    if not own_test:
-        test, groups = _take(groups, min(share, MAX_TEST))
-    valid, groups = _take(groups, min(share, MAX_VALID))
+    trained = frozenset((seen or {}).get("train", ()))
+    if test is None:
+        test, groups = _take(groups, min(share, MAX_TEST), trained | frozenset((seen or {}).get("valid", ())))
+    valid, groups = _take(groups, min(share, MAX_VALID), trained)
     train = [e for g in groups for e in g]
+    if trained and not (test and valid):
+        raise FinetuneError("The model given with --start was trained on almost all of these questions, so too few are "
+                            "left for a fair test. Use the file it was trained on, or give new ones with --eval-data")
     if not test or not valid or len(train) < len(examples) / 2:
         raise FinetuneError(f"Cannot hold out examples for a fair test: the data has only {len(by_group)} different "
                             "question(s). Check --prompt-col, or give --eval-data")
