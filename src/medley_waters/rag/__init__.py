@@ -26,7 +26,7 @@ def load(index_dir: str = "mw-rag-index", **overrides) -> Rag:
 
 
 def serve(index_dir: str = "mw-rag-index", **kwargs):
-    from .serve import serve_rag
+    from .serving import serve_rag
 
     return serve_rag(index_dir, **kwargs)
 

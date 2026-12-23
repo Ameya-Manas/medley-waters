@@ -5,6 +5,7 @@ import json
 import os
 import re
 import shutil
+import sys
 import tempfile
 import time
 from pathlib import Path
@@ -35,8 +36,9 @@ def train(data: Any, *, out: Optional[str | Path] = None, show: Optional[Callabl
 
 
 def resume(run: str | Path, data: Any = None, *, show: Optional[Callable[[dict], None]] = None,
-           max_hours: Optional[float] = None) -> FineTunedModel:
-    """Continue an interrupted run from its last checkpoint, with the same settings and data."""
+           max_hours: Optional[float] = None, gpus: Optional[int | str] = None) -> FineTunedModel:
+    """Continue an interrupted run from its last checkpoint, with the same settings and data.
+    Only the time budget and the number of GPUs may differ."""
     folder = Path(run).absolute()  # the job runs in another process, with its own working directory
     if (folder / REPORT).exists():
         raise FinetuneError(f"{folder} is already finished; see: mw finetune info {folder}")
@@ -45,6 +47,8 @@ def resume(run: str | Path, data: Any = None, *, show: Optional[Callable[[dict],
     state = json.loads((folder / STATE).read_text(encoding="utf-8"))
     settings = Settings.from_dict(state["settings"])
     settings.max_hours = max_hours  # the budget is per session
+    if gpus is not None:
+        settings.gpus = str(gpus)
     source = data if data is not None else state["data"]["source"]
     if source is None:
         raise FinetuneError("This run was started from a table in memory; pass the same data again to resume it")
@@ -75,9 +79,31 @@ def _device(settings: Settings) -> str:
         return "cpu"
     if gpu_available_here():
         return "cuda"
-    if policy == "gpu" or settings.gpus == "1":
+    if policy == "gpu" or settings.gpus != "auto":
         raise FinetuneError("No GPU found (mw doctor shows what mw can see)")
     return "cpu"
+
+
+def _visible_gpus() -> int:
+    from ..devices import local_gpus
+
+    visible = os.environ.get("CUDA_VISIBLE_DEVICES")
+    return len(local_gpus()) if visible is None else len([v for v in visible.split(",") if v.strip()])
+
+
+def _workers(settings: Settings, device: str) -> int:
+    """One training process per GPU (FT-17), all on this machine."""
+    if device == "cpu":
+        return 1
+    have = _visible_gpus()
+    if settings.gpus == "auto":
+        return have if sys.platform == "linux" else 1
+    asked = int(settings.gpus)
+    if asked > have:
+        raise FinetuneError(f"--gpus {asked}: this machine has {have} GPU{'s' if have != 1 else ''}")
+    if asked > 1 and sys.platform != "linux":
+        raise FinetuneError(f"--gpus {asked}: training on several GPUs works on Linux only (WSL counts); use --gpus 1")
+    return asked
 
 
 def _plan(data: Any, options: dict[str, Any], out: Optional[str | Path]) -> tuple[Path, Settings, dict[str, Any]]:
@@ -88,6 +114,7 @@ def _plan(data: Any, options: dict[str, Any], out: Optional[str | Path]) -> tupl
     settings.validate()
     require_finetune()
     device = _device(settings)  # a missing GPU should show before anything is written
+    _workers(settings, device)
     if settings.model is None:
         settings.model = DEFAULT_MODEL_GPU if device == "cuda" else DEFAULT_MODEL_CPU
     if settings.metric:
@@ -145,12 +172,15 @@ def _launch(folder: Path, settings: Settings, prepared: dict[str, Any], mode: st
     if not ray.is_initialized():
         ray.init(include_dashboard=False, log_to_driver=False, ignore_reinit_error=True)
     device = _device(settings)
+    workers = _workers(settings, device)
     (folder / OUTCOME).unlink(missing_ok=True)
     free = ray.cluster_resources().get("CPU", 1)
-    # Ray Train keeps one CPU for its own controller.
-    cpus = max(1, int(free) - 1)
+    # Ray's own processes need some of a CPU too. Each worker gets an equal part of the
+    # rest, less than one when there are more GPUs than CPUs.
+    part = (free - 1) / workers
+    cpus = max(1, int(part)) if workers == 1 else int(part) if part >= 1 else max(0.01, round(part, 2))
     config = {"folder": str(folder), "settings": settings.to_dict(), "split": prepared["split"], "device": device,
-              "mode": mode, "resume": resuming, "started": time.time(), "threads": min(cpus, os.cpu_count() or 1)}
+              "mode": mode, "resume": resuming, "started": time.time(), "threads": max(1, min(int(cpus), os.cpu_count() or 1))}
     info = prepared["data"]
     lost = sum(info["dropped"].values())
     note = f"; {lost:,} left out ({', '.join(f'{n:,} {w}' for w, n in info['dropped'].items())})" if lost else ""
@@ -163,7 +193,8 @@ def _launch(folder: Path, settings: Settings, prepared: dict[str, Any], mode: st
                            warning=True)
         trainer = TorchTrainer(
             run, train_loop_config=config,
-            scaling_config=ScalingConfig(num_workers=1, use_gpu=device == "cuda",
+            scaling_config=ScalingConfig(num_workers=workers, use_gpu=device == "cuda",
+                                         placement_strategy="STRICT_PACK",  # all on the machine with the run folder
                                          resources_per_worker={"CPU": cpus, **({"GPU": 1} if device == "cuda" else {})}),
             run_config=RunConfig(name="mw-finetune", storage_path=storage,
                                  failure_config=FailureConfig(max_failures=0)))

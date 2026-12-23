@@ -1,5 +1,6 @@
-"""The training job itself. Runs inside a Ray Train worker (SPEC FT-5), which owns the
+"""The training job itself. Runs inside a Ray Train worker (SPEC FT-5), which owns a
 GPU for the whole run: load, fit test, score the original, train, score again, save.
+With several GPUs, one such process runs on each (FT-17); see team.py.
 
 Everything is written to the run folder, so an interrupted run can be resumed.
 """
@@ -17,6 +18,7 @@ import numpy as np
 
 from .data import Example
 from .settings import MAX_LENGTH_CAP, FinetuneError, Settings, load_function
+from .team import Team
 
 CHECKPOINTS = "checkpoints"
 OUTCOME = "outcome.json"
@@ -31,6 +33,12 @@ def run(config: dict[str, Any]) -> None:
     import ray.train
 
     folder = Path(config["folder"])
+    if config["device"] == "cuda":
+        import torch
+        from ray.train.torch import get_device
+
+        torch.cuda.set_device(get_device())  # from here on "cuda" means this process's own GPU
+    team = Team.current()
     try:
         outcome = {"ok": True, **Job(config).run()}
     except FinetuneError as exc:
@@ -42,12 +50,16 @@ def run(config: dict[str, Any]) -> None:
             raise
         outcome = {"ok": False, "error": "The GPU ran out of memory although the fit test passed (is another "
                                          "program using it?). Resume the run, or lower --max-length"}
-    write_json(folder / OUTCOME, outcome)
+    if team.lead or not outcome["ok"]:
+        write_json(folder / OUTCOME, outcome)
+    if team.size > 1 and not outcome["ok"]:
+        # The other processes may be waiting for this one; failing the job stops them all.
+        raise RuntimeError(outcome["error"])
     ray.train.report({"ok": float(outcome["ok"])})
 
 
 def write_json(path: Path, data: Any) -> None:
-    tmp = path.with_suffix(".tmp")
+    tmp = path.with_suffix(f".{os.getpid()}.tmp")
     tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False, default=_plain), encoding="utf-8")
     os.replace(tmp, path)
 
@@ -60,9 +72,12 @@ def _plain(v: Any) -> Any:
     return str(v)
 
 
-def effective_batch(asked: Optional[int], n_train: int) -> int:
-    """Smaller batches on small data, or an epoch would be only a few weight updates."""
-    return asked or (16 if n_train >= 800 else 8 if n_train >= 200 else 4)
+def effective_batch(asked: Optional[int], n_train: int, workers: int = 1) -> int:
+    """Smaller batches on small data, or an epoch would be only a few weight updates.
+    Several GPUs split the same batch (FT-17); only a batch that does not divide evenly
+    among them is rounded."""
+    batch = asked or (16 if n_train >= 800 else 8 if n_train >= 200 else 4)
+    return max(1, round(batch / workers)) * workers
 
 
 class Job:
@@ -75,7 +90,8 @@ class Job:
         self.device = config["device"]
         self.split: dict[str, list[Example]] = config["split"]
         self.started = config["started"]
-        self.progress = Progress(self.folder, self.started)
+        self.team = Team.current()
+        self.progress = Progress(self.folder, self.started, silent=not self.team.lead)
         self.report: dict[str, Any] = {}
         self.four_bit = self.fused = False
 
@@ -93,9 +109,11 @@ class Job:
         if self.cfg["mode"] == "check":
             return self.check_result()
         baseline = self.baseline()
+        self.test_seconds = baseline["original"]["seconds"]
         self.train()
         tuned = self.score(tuned=True)
-        self.finish(baseline, tuned)
+        if self.team.lead:
+            self.finish(baseline, tuned)
         return self.report
 
     # ---- text to tokens -----------------------------------------------------------------
@@ -131,7 +149,7 @@ class Job:
             if not items:
                 raise FinetuneError(f"No {part} example fits in {self.max_length} tokens; raise --max-length "
                                     f"(the longest example has {max(lengths):,})")
-        self.batch = effective_batch(self.s.batch_size, len(self.train_items))
+        self.set_batch()
         answers = sorted(x.n_answer for x in self.train_items)
         self.max_new = int(min(512, max(16, 1.25 * answers[int(len(answers) * 0.99)] + 8)))
         self.updates = max(1, int(np.ceil(len(self.train_items) / self.batch * self.s.epochs)))
@@ -141,9 +159,26 @@ class Job:
         self.report["examples"] = {"train": len(self.shot_pool), "valid": len(self.held["valid"]),
                                    "test": len(self.held["test"])}
 
+    def set_batch(self) -> None:
+        """The examples per weight update, and this process's share of them."""
+        size = self.team.size
+        self.batch = effective_batch(self.s.batch_size, len(self.train_items), size)
+        saved = self.saved_fit()
+        if saved and saved.get("batch"):  # other steps per epoch would not match the checkpoint
+            self.batch = saved["batch"]
+            if self.batch % size:
+                raise FinetuneError(f"This run updates on {self.batch} examples at a time, which {size} GPUs cannot "
+                                    "share equally. Resume it with --gpus 1")
+        elif self.s.batch_size and self.batch != self.s.batch_size:
+            self.progress.write("load", f"Batch size {self.batch} instead of {self.s.batch_size}, so that {size} GPUs "
+                                        "can share it equally")
+        self.share = self.batch // size
+
     # ---- model, precision and the fit test ------------------------------------------------
     def load_and_fit(self) -> None:
-        from .hardware import find_fit, free_memory, load_model, pick_precision
+        import torch
+
+        from .hardware import Precision, pick_precision
 
         self.precision = pick_precision(self.device)
         start = 8 if self.device == "cuda" else 4
@@ -152,48 +187,36 @@ class Job:
         saved = self.saved_fit()
         if saved:  # a resumed run keeps its batch layout, or the step count would not match
             plans, start = [saved["four_bit"]], saved["micro_batch"]
-        import torch
-
         self.fit = None
         for four_bit in plans:
-            self.model = None
-            free_memory()
-            try:
-                base = load_model(self.s.model, self.precision, four_bit)
-                self.add_lora(base)
-                del base
-                if not self.is_finite() and self.precision.name == "fp16":
-                    # Rare: a model whose activations overflow fp16. Full precision works if it fits.
-                    self.progress.write("fit", "Half precision overflowed; using full precision")
-                    from .hardware import Precision
-
-                    self.precision, self.model = Precision("fp32", "cuda"), None
-                    free_memory()
-                    base = load_model(self.s.model, self.precision, four_bit)
-                    self.add_lora(base)
-                    del base
-                with self.trainer_loss():
-                    self.fit = find_fit(self.probe, self.batch, start, self.device)
-            except torch.OutOfMemoryError:
-                pass
+            tries = self.team.gather(self.try_fit(four_bit, start))
+            if "overflow" in tries:
+                # Rare: a model whose activations overflow fp16. Full precision works if it fits.
+                self.progress.write("fit", "Half precision overflowed; using full precision")
+                self.precision = Precision("fp32", "cuda")
+                tries = self.team.gather(self.try_fit(four_bit, start))
+            self.fit = self.agree(tries)
             if self.fit:
                 self.four_bit = four_bit
                 break
             if not four_bit and len(plans) > 1:
                 self.progress.write("fit", "Not enough GPU memory at full size; trying 4-bit")
         if not self.fit:
-            total = torch.cuda.get_device_properties(0).total_memory / 1024**3 if self.device == "cuda" else 0
+            total = torch.cuda.get_device_properties(torch.cuda.current_device()).total_memory / 1024**3 if self.device == "cuda" else 0
             raise FinetuneError(f"{self.s.model} does not fit in {total:.0f} GB of GPU memory, even one example at a "
                                 f"time{' in 4-bit' if plans[-1] else ''}. Try a smaller model, e.g. "
                                 "--model Qwen/Qwen3.5-0.8B, or a lower --max-length")
-        write_json(self.folder / "fit.json", {"four_bit": self.four_bit, "micro_batch": self.fit.micro_batch})
+        if self.team.lead:
+            write_json(self.folder / "fit.json", {"four_bit": self.four_bit, "micro_batch": self.fit.micro_batch,
+                                                  "batch": self.batch})
         # Validation checks are forward passes only: about a third of a training pass each.
         checks = min(CHECKS_PER_RUN, self.updates) * len(self.held["valid"]) / 3
         eta = self.fit.seconds_per_step / self.batch * (self.updates * self.batch + checks)
         params = [p for p in self.model.parameters() if p.requires_grad]
-        gpu = torch.cuda.get_device_name(0) if self.device == "cuda" else None
+        gpu = torch.cuda.get_device_name() if self.device == "cuda" else None
         self.report["hardware"] = {
-            "device": "gpu" if self.device == "cuda" else "cpu", "gpu": gpu, "gpus": int(self.device == "cuda"),
+            "device": "gpu" if self.device == "cuda" else "cpu", "gpu": gpu, "gpus": self.team.size if gpu else 0,
+            "processes": self.team.size,
             "precision": self.precision.name, "quantized": "4bit" if self.four_bit else None,
             "peak_memory_gb": None if self.fit.peak_gb is None else round(self.fit.peak_gb, 2)}
         self.report["training"] = {
@@ -203,11 +226,40 @@ class Job:
             "estimated_training_seconds": round(eta, 1)}
         from .progress import duration
 
-        what = f"{gpu}, " if gpu else "CPU, "
-        mem = f", {self.fit.peak_gb:.1f} GB peak" if self.fit.peak_gb else ""
+        many = f"{self.team.size} x " if self.team.size > 1 else ""
+        what = f"{many}{gpu}, " if gpu else "CPU, "
+        mem = f", {self.fit.peak_gb:.1f} GB peak{' on each' if many else ''}" if self.fit.peak_gb else ""
         self.progress.write("fit", f"{what}{self.precision.name}{', 4-bit' if self.four_bit else ''}{mem}; training "
                                    f"needs up to about {duration(eta)} ({self.updates:,} updates)",
                             estimated_training_seconds=round(eta, 1))
+
+    def try_fit(self, four_bit: bool, start: int) -> Any:
+        """Load the model and run the fit test on this process's GPU: a Fit, None when it is
+        out of memory, or "overflow" when half precision cannot hold the model's numbers."""
+        import torch
+
+        from .hardware import find_fit, free_memory, load_model
+
+        self.model = None
+        free_memory()
+        try:
+            self.add_lora(load_model(self.s.model, self.precision, four_bit))
+            if not self.is_finite() and self.precision.name == "fp16":
+                return "overflow"
+            with self.trainer_loss():
+                return find_fit(self.probe, self.share, start, self.device)
+        except torch.OutOfMemoryError:
+            return None
+
+    def agree(self, fits: list) -> Any:
+        """The fit every GPU can hold: the smallest batch, the highest memory and time."""
+        from .hardware import Fit
+
+        if not all(fits):
+            return None
+        micro = min(f.micro_batch for f in fits)
+        peaks = [f.peak_gb for f in fits if f.peak_gb is not None]
+        return Fit(micro, self.share // micro, max(peaks) if peaks else None, max(f.seconds_per_step for f in fits))
 
     def saved_fit(self) -> Optional[dict[str, Any]]:
         path = self.folder / "fit.json"
@@ -291,7 +343,8 @@ class Job:
 
     # ---- scoring --------------------------------------------------------------------------
     def score(self, tuned: bool, shots: Optional[list[dict]] = None) -> dict[str, Any]:
-        """Loss on every test example; written answers for the first `generate` of them."""
+        """Loss on every test example; written answers for the first `generate` of them.
+        Several GPUs divide the examples among them."""
         from .evaluate import answer_losses, generate_answers, score_answers, with_shots
 
         test, items = self.held["test"], self.held_items["test"]
@@ -308,12 +361,17 @@ class Job:
         t = time.time()
         with off:
             self.progress.write("evaluate", f"Scoring the {name} on {len(test)} test examples")
-            loss = answer_losses(self.model, items, self.chat.pad_id, self.precision.autocast, max(1, batch // 2))
-            answers = generate_answers(self.model, self.chat, contexts[:n], self.max_new, self.precision.autocast,
-                                       batch, lambda k: self.progress.write("evaluate", "", done=k, of=n)) if n else []
-        custom = load_function(self.s.metric) if self.s.metric else None
-        return {"loss": loss, "answers": answers, "scores": score_answers(answers, test[:n], custom) if n else {},
-                "seconds": round(time.time() - t, 1)}
+            loss = answer_losses(self.model, self.team.share(items), self.chat.pad_id, self.precision.autocast,
+                                 max(1, batch // 2))
+            answers = generate_answers(self.model, self.chat, self.team.share(contexts[:n]), self.max_new,
+                                       self.precision.autocast, batch, lambda k: self.progress.write(
+                                           "evaluate", "", done=min(n, k * self.team.size), of=n)) if n else []
+        loss, answers = np.array(self.team.merge(loss)), self.team.merge(answers)
+        scores = {}
+        if n and self.team.lead:  # the user's own metric runs once per answer
+            scores = score_answers(answers, test[:n], load_function(self.s.metric) if self.s.metric else None)
+        return {"loss": loss, "answers": answers, "scores": scores,
+                "seconds": max(self.team.gather(round(time.time() - t, 1)))}
 
     def baseline(self) -> dict[str, Any]:
         """The two rivals (FT-20). Scored before training, so the time budget knows how
@@ -336,7 +394,8 @@ class Job:
         out["shots"] = shots
         if shots:
             out[EXAMPLES] = self.score(tuned=False, shots=shots)
-        write_json(path, out)
+        if self.team.lead:
+            write_json(path, out)
         return out
 
     # ---- training --------------------------------------------------------------------------
@@ -357,14 +416,16 @@ class Job:
             per_device_eval_batch_size=self.fit.micro_batch, learning_rate=self.s.lr, lr_scheduler_type="cosine",
             warmup_steps=min(100, int(0.05 * self.updates)), weight_decay=0.0, max_grad_norm=1.0,
             optim="adamw_torch", bf16=self.precision.name == "bf16", fp16=self.precision.name == "fp16",
-            use_cpu=not gpu, gradient_checkpointing=gpu, eval_strategy="steps", eval_steps=every,
+            use_cpu=not gpu, gradient_checkpointing=gpu,
+            gradient_checkpointing_kwargs={"use_reentrant": False}, eval_strategy="steps", eval_steps=every,
             save_strategy="steps", save_steps=every, save_total_limit=2, load_best_model_at_end=True,
             metric_for_best_model="eval_loss", greater_is_better=False, logging_steps=max(1, every // 4),
             report_to="none", disable_tqdm=True, seed=self.s.seed, data_seed=self.s.seed, max_length=None,
             packing=False, pad_to_multiple_of=8 if gpu else None, dataloader_pin_memory=gpu,
             dataset_kwargs={"skip_prepare_dataset": True}, restore_callback_states_from_checkpoint=bool(last))
-        if last:
+        if last and self.team.lead:
             _relocate(Path(last))
+        self.team.wait()
 
         def dataset(items) -> Dataset:
             return Dataset.from_dict({"input_ids": [x.input_ids for x in items], "labels": [x.labels for x in items]})
@@ -374,6 +435,8 @@ class Job:
         trainer = SFTTrainer(model=self.model, args=args, train_dataset=dataset(self.train_items),
                              eval_dataset=dataset(self.held_items["valid"]), processing_class=self.tok,
                              callbacks=watch)
+        if trainer.args.world_size != self.team.size:  # they would train separately and nobody would notice
+            raise RuntimeError(f"The trainer sees {trainer.args.world_size} process(es) instead of {self.team.size}")
         trainer.remove_callback(PrinterCallback)  # progress.jsonl carries this instead
         if last:
             self.progress.write("train", f"Resuming from update {last.rsplit('-', 1)[-1]}")
@@ -392,7 +455,8 @@ class Job:
                                        best_validation_loss=best["validation_loss"], validation_history=history,
                                        seconds=round(time.time() - t, 1), resumed=bool(last))
         if gpu:
-            self.report["hardware"]["peak_memory_gb"] = round(torch.cuda.max_memory_reserved() / 1024**3, 2)
+            peak = max(self.team.gather(torch.cuda.max_memory_reserved()))
+            self.report["hardware"]["peak_memory_gb"] = round(peak / 1024**3, 2)
         del trainer
         from .hardware import free_memory
 
@@ -400,8 +464,7 @@ class Job:
 
     def reserve_seconds(self) -> float:
         """Time to keep back for the final test and saving (--max-hours)."""
-        saved = json.loads((self.folder / BASELINE).read_text(encoding="utf-8"))
-        return 1.3 * saved["original"]["seconds"] + (30 if self.s.adapter_only else 120)
+        return 1.3 * self.test_seconds + (30 if self.s.adapter_only else 120)
 
     # ---- results ---------------------------------------------------------------------------
     def finish(self, baseline: dict[str, Any], tuned: dict[str, Any]) -> None:
@@ -447,11 +510,18 @@ def _relocate(checkpoint: Path) -> None:
 
 def merge(base: str, adapter: Path, out: Path, tok) -> None:
     """An ordinary model with the adapter folded in (FT-3). Always starts from the original
-    weights in memory, so a 4-bit run also exports a full-quality model."""
+    weights in memory, so a 4-bit run also exports a full-quality model.
+
+    Weights stored in bf16 become fp16, which takes the same space. bf16 keeps about 3
+    digits, and what LoRA adds to a weight is often smaller than that, so it would be
+    rounded away."""
+    import torch
     from peft import PeftModel
     from transformers import AutoModelForCausalLM
 
     model = AutoModelForCausalLM.from_pretrained(base, dtype="auto")
+    if model.dtype == torch.bfloat16:
+        model = model.to(torch.float16)
     model = PeftModel.from_pretrained(model, str(adapter)).merge_and_unload()
     model.save_pretrained(str(out))
     tok.save_pretrained(str(out))
@@ -473,7 +543,10 @@ def _watch(job: Job, every: int, reserve: float) -> list:
                 self.first = (now, state.global_step)
             step_time = (now - self.first[0]) / max(1, state.global_step - self.first[1])
             limit = job.s.max_hours
-            if limit is not None and now - job.started + reserve + 2 * step_time > limit * 3600:
+            if limit is None:
+                return control
+            late = now - job.started + reserve + 2 * step_time > limit * 3600
+            if any(job.team.gather(late)):  # all processes must stop at the same update
                 self.stopped = f"time budget of {limit:g} h"
                 control.should_training_stop = control.should_evaluate = control.should_save = True
             return control

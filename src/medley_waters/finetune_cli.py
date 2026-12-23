@@ -67,11 +67,15 @@ def cmd_check(args) -> int:
     print(f"Length:    typically {tok['median_example']:,} tokens, limit {tok['max_length']:,}"
           + _too_long(tok))
     mem = f", {h['peak_memory_gb']:.1f} GB of memory at peak" if h["peak_memory_gb"] else ""
-    print(f"Hardware:  {h['gpu'] or 'CPU'}, {h['precision']}{mem}")
+    print(f"Hardware:  {_gpu_name(h)}, {h['precision']}{mem}")
     print(f"Training:  up to about {duration(t['estimated_training_seconds'])} for {t['planned_updates']:,} updates, "
           "plus the comparison with the original model")
     print("Nothing was trained. Next: mw finetune train " + str(args.data))
     return 0
+
+
+def _gpu_name(h: dict[str, Any]) -> str:
+    return (f"{h['gpus']} x " if h["gpus"] > 1 else "") + (h["gpu"] or "CPU")
 
 
 def _too_long(tok: dict[str, Any]) -> str:
@@ -85,10 +89,10 @@ def cmd_train(args) -> int:
 
     show = None if args.json or args.quiet else _show
     if args.resume:
-        extra = sorted(set(_options(args)) - {"max_hours"})
+        extra = sorted(set(_options(args)) - {"max_hours", "gpus"})
         if extra or args.out:
-            raise ValueError("--resume keeps the settings of the run; only --max-hours can be given with it")
-        model = finetune.resume(args.resume, args.data, show=show, max_hours=args.max_hours)
+            raise ValueError("--resume keeps the settings of the run; only --max-hours and --gpus can be given with it")
+        model = finetune.resume(args.resume, args.data, show=show, max_hours=args.max_hours, gpus=args.gpus)
     else:
         if not args.data:
             raise ValueError("Give the data file (or --resume RUN)")
@@ -154,9 +158,42 @@ def cmd_info(args) -> int:
     print(f"examples:  {i['examples']['train']:,} train, {i['examples']['valid']:,} validation, "
           f"{i['examples']['test']:,} test")
     print(f"training:  {t['updates']:,} updates, best at {t['best_update']:,}, stopped: {t['stopped_because']}")
-    print(f"hardware:  {h['gpu'] or 'CPU'}, {h['precision']}" + (", 4-bit" if h["quantized"] else ""))
+    print(f"hardware:  {_gpu_name(h)}, {h['precision']}" + (", 4-bit" if h["quantized"] else ""))
     print(f"model:     {i['merged'] or 'adapter only (needs ' + i['base_model'] + ')'}")
     print_comparison(i["comparison"])
+    return 0
+
+
+def cmd_serve(args) -> int:
+    import re
+    import time
+    from pathlib import Path
+
+    import ray
+    from ray import serve
+
+    from . import finetune
+
+    model = finetune.load(args.model)
+    finetune.require_finetune()
+    name = args.name or re.sub(r"[^A-Za-z0-9_.-]+", "-", Path(args.model).resolve().name)
+    serve.start(http_options={"host": args.host, "port": args.port})
+    print(f"Loading {args.model}", flush=True)
+    finetune.serve(model, name=name, num_replicas=args.replicas, device=args.device)
+    url = f"http://localhost:{args.port}/{name}"
+    print(f"Serving {args.model} at http://{args.host}:{args.port}/{name}")
+    print(f"  GET  info:  curl {url}")
+    print(f"  POST ask:   curl -X POST {url} -H 'Content-Type: application/json' "
+          "-d '{\"question\": \"...\"}'")
+    print("  (also {\"questions\": [...]}, {\"messages\": [...]} or {\"instances\": [{column: value}]})")
+    print(f"  OpenAI-style clients: base URL {url}/v1, model {name}, any API key")
+    print("Press Ctrl+C to stop.", flush=True)
+    try:
+        while True:
+            time.sleep(3600)
+    except KeyboardInterrupt:
+        serve.shutdown()
+        ray.shutdown()
     return 0
 
 
@@ -213,12 +250,20 @@ def add_finetune_parser(sub) -> None:
     i.add_argument("model")
     i.set_defaults(func=cmd_info)
 
+    s = fs.add_parser("serve", help="answer questions over HTTP with Ray Serve")
+    s.add_argument("model", help="folder from mw finetune train")
+    s.add_argument("--name", help="route name (default: the folder name)")
+    s.add_argument("--host", default="127.0.0.1", help="default: this machine only")
+    s.add_argument("--port", type=int, default=8000)
+    s.add_argument("--replicas", type=int, default=1, help="copies of the model, one per GPU")
+    s.set_defaults(func=cmd_serve)
+
     o = fs.add_parser("options", help="list the training options (--json for a UI or an agent)")
     o.set_defaults(func=cmd_options)
 
-    for sp in (p, e):
+    for sp in (p, e, s):
         sp.add_argument("--device", choices=("auto", "gpu", "cpu"), help="default auto (env MW_DEVICE)")
-    for sp in (c, t):
+    for sp in (c, t, s):
         sp.add_argument("-v", "--verbose", action="store_true", help="show Ray logs")
     for sp in (c, t, p, e, i, o):
         sp.add_argument("--json", action="store_true", help="print one JSON object")

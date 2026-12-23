@@ -318,6 +318,16 @@ class OllamaLLM(LLM):
 
 
 # ---- Hugging Face transformers (in-process) ------------------------------------------
+def _gpu_dtype(model: str):
+    """bf16, except for weights stored in fp16, such as a merged fine-tuned model: bf16 would
+    round away part of what fine-tuning changed (FT-3)."""
+    import torch
+    from transformers import AutoConfig
+
+    stored = getattr(AutoConfig.from_pretrained(model), "dtype", None)
+    return torch.float16 if stored in (torch.float16, "float16") else torch.bfloat16
+
+
 class HFLLM(LLM):
     provider = "hf"
 
@@ -355,7 +365,7 @@ class HFLLM(LLM):
                     raise ImportError('A local Hugging Face LLM needs the "rag" extra: '
                                       'pip install "medley-waters[rag]"') from exc
                 tok = AutoTokenizer.from_pretrained(self.model)
-                dtype = torch.bfloat16 if self.device == "cuda" else torch.float32
+                dtype = _gpu_dtype(self.model) if self.device == "cuda" else torch.float32
                 mdl = AutoModelForCausalLM.from_pretrained(self.model, dtype=dtype)
                 mdl.to(self.device).eval()
                 _HF[key] = (tok, mdl)

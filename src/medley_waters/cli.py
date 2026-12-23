@@ -552,7 +552,7 @@ def cmd_mcp(args) -> int:
         print("warning: listening beyond this machine with no authentication; anyone who can "
               "reach the port can train models and read files inside the roots", file=sys.stderr)
     run(ws, transport=transport, host=args.host, port=args.port, max_jobs=args.max_jobs,
-        path=args.path, keep_jobs=args.keep_jobs)
+        path=args.path, keep_jobs=args.keep_jobs, allow_code=args.allow_code)
     return 0
 
 
@@ -728,6 +728,8 @@ def build_parser() -> argparse.ArgumentParser:
                    help="default RAG index (default: env MW_RAG_INDEX, else ROOT/mw-rag-index)")
     m.add_argument("--allow-remote", action="store_true",
                    help="let tools read remote datasets (s3://, gs://, https://)")
+    m.add_argument("--allow-code", action="store_true",
+                   help="let finetune_train run a scoring function from a Python file in the workspace")
     m.add_argument("--max-jobs", type=int, default=1,
                    help="jobs (training, prediction, indexing) that run at once; others queue")
     m.add_argument("--keep-jobs", action="store_true",
@@ -752,7 +754,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     try:
         if args.command == "rag" and args.rag_command == "serve":
             _init_ray(None, False)
-        if args.command == "finetune" and args.finetune_command in ("check", "train"):
+        if args.command == "finetune" and args.finetune_command in ("check", "train", "serve"):
             _init_ray(None, args.verbose)
         if args.command in ("train", "predict", "serve") and (args.command != "predict" or args.ray_address):
             _init_ray(args.ray_address, args.verbose)

@@ -13,7 +13,8 @@ step. The rules are SPEC section FT; the code is
 - [6. Training and when it stops](#6-training-and-when-it-stops)
 - [7. Did it work?](#7-did-it-work)
 - [8. Measured](#8-measured)
-- [9. If the result is poor](#9-if-the-result-is-poor)
+- [9. Using it from other programs](#9-using-it-from-other-programs)
+- [10. If the result is poor](#10-if-the-result-is-poor)
 
 ---
 
@@ -70,6 +71,14 @@ learning rate of full fine-tuning. The default is 5e-4, chosen by the comparison
 At the end the two matrices are multiplied out and added to `W`. The result in `merged/`
 is an ordinary model that needs no LoRA software. `adapter/` holds just the matrices.
 
+Merging has a trap. Most models are published in bf16, which keeps about 3 digits per
+number, and LoRA often changes a weight by less than that: rounded back to bf16, the change
+disappears. On a small model trained for 5 updates, a merged bf16 copy gave the right first
+word a probability of 27% instead of 64%. So mw stores the merged copy in fp16, which has the
+same size and more digits (the probabilities then differ by about 0.1%), and `mw finetune
+predict` and `serve` use the original model plus the adapter, exactly what was tested. If you
+load `merged/` in another program, choose fp16 or fp32 there.
+
 ## 4. From your rows to tokens
 
 Chat models expect a precise layout, their *chat template*. For Qwen3.5:
@@ -117,6 +126,23 @@ up and skips the odd update that overflows; the LoRA weights themselves stay in 
 If the GPU fails, mw stops instead of quietly moving to the CPU, where the same run could
 take days.
 
+### Several GPUs
+
+On Linux, mw starts one process per GPU (`--gpus auto`). Each holds the whole model and
+takes its share of every update: with a batch of 16 and two GPUs, each computes the
+gradient of 8 examples, PyTorch averages the two, and both copies make the same step. That
+is the same arithmetic as one GPU doing 8 + 8, so batch size, learning rate and number of
+updates stay as they were. A common alternative gives every GPU a full batch. That makes
+fewer, larger steps and quietly changes the result.
+
+- The test questions are divided among the GPUs too.
+- Two GPUs are not twice as fast: loading, averaging and saving take the same time as before.
+  Section 8 has the measured times.
+- This helps with speed, not size: the model must still fit on each GPU. Splitting one model
+  across GPUs is a later step.
+- With different cards in one machine the smallest decides what fits and the slowest sets
+  the pace. `--gpus 1` or `CUDA_VISIBLE_DEVICES` picks one.
+
 ## 6. Training and when it stops
 
 Up to 3 passes over the data. Twelve times per run the model is checked on the validation
@@ -126,7 +152,9 @@ data and worse on everything else.
 
 - `--max-hours 8` stops early enough to still run the test and save.
 - `mw finetune train --resume RUN` continues after a crash or a closed notebook, and ends
-  where an uninterrupted run would have.
+  where an uninterrupted run would have, even with another number of GPUs (`--gpus`). On a
+  GPU that means an equally good model, not the same numbers: two identical runs differ too
+  (section 8).
 
 ## 7. Did it work?
 
@@ -151,7 +179,9 @@ def right_team(answer, row):
 
 Each difference has a **95% interval**: the test is re-drawn 4,000 times from the same
 questions to see how much the result depends on which questions were picked. Only when the
-whole interval is on one side of zero does mw say "better" or "worse".
+whole interval is on one side of zero does mw say "better" or "worse". The interval describes
+this one trained model. Training again gives a slightly different model, which on a GPU moved
+exact match by about 2 points (section 8), so do not read much into a narrow win.
 
 ## 8. Measured
 
@@ -176,16 +206,40 @@ them with written answers). Learning rate 2e-4, the default at the time.
 - **Cost:** 9 minutes in all, 6 of them training; 5.0 GB of GPU memory in fp16. It stopped after
   148 of 448 updates because the validation loss no longer improved, and kept update 37.
 
-**Learning rate**, same model, about 360 training tweets, 300 other tweets to test:
+**Twelve more runs** on Kaggle's two T4s, with the same 3,000 tweets: two learning rates, three
+seeds (each holds out other tweets), one GPU and two. Exact match on all 298 or 295 test tweets:
+
+| | seed 0 | seed 1 | seed 2 | mean |
+|---|---|---|---|---|
+| original model | 70.6% | 72.7% | 74.9% | 72.7% |
+| original + 3 examples in prompt | 77.9% | 69.8% | 74.6% | 74.1% |
+| fine-tuned, 2e-4, one GPU | 78.9% | 82.2% | 82.0% | 81.0% |
+| fine-tuned, 2e-4, two GPUs | 84.6% | 84.6% | 82.4% | 83.8% |
+| fine-tuned, 5e-4, one GPU | 83.2% | 83.6% | 81.4% | 82.7% |
+| fine-tuned, 5e-4, two GPUs | 82.2% | 86.2% | 78.0% | 82.1% |
+
+- **Fine-tuning beat both rivals in all 12 runs**, on average by 10 points over the original and
+  8 over examples in the prompt. The prompt's gain depends on which three examples it gets.
+- **Two GPUs give the same quality:** +1.1 points over six pairs, 95% interval -2.2 to +4.5.
+- **Two GPUs are faster:** 1.2 instead of 2.2 seconds per update. One whole run took 296 instead
+  of 503 seconds.
+- **The same command does not give the same model twice.** fp16 rounding on a GPU depends on how
+  the work is divided and scheduled, and small differences grow. Runs that shared their test
+  tweets had a standard deviation of 2 points, and early stopping came anywhere from update 148
+  to 407. A single pair of runs had suggested that two GPUs were 5.5 points better. Compare
+  settings over several seeds.
+
+**Learning rate.** In these runs 2e-4 and 5e-4 came out equal: 0.0 points apart, 95% interval
+-3.3 to +3.3. With few examples 5e-4 was better: about 360 training tweets, 300 others to test,
+test loss:
 
 | learning rate | seed 0 | seed 1 |
 |---|---|---|
 | 2e-4 | 0.288 | 0.268 |
 | 5e-4 | 0.255 | 0.249 |
 
-5e-4 won both times here and in all three small-model pairs below, so it became the default.
-All five pairs use the same dataset, short answers and few examples. With thousands of
-examples or long answers, compare it with `--lr 2e-4`.
+5e-4 won both times here and in all three small-model pairs below, so it is the default. All
+of this is one dataset with short answers. For long answers, compare it with `--lr 2e-4`.
 
 ### A tiny model on a CPU
 
@@ -227,7 +281,43 @@ of about 0.34, so anything near that has learned little.
 - With one or two seeds, differences of 0.02 or less mean nothing: changing only the seed
   moved the loss by that much.
 
-## 9. If the result is poor
+**Two processes against one.** On the CPU, with a tiny model made for the tests, two
+processes sharing each batch gave the same validation loss at every check and the same
+answers as one: on a CPU the numbers repeat exactly, so this checks the method itself.
+
+## 9. Using it from other programs
+
+`mw finetune serve MODEL` loads the model once and answers over HTTP:
+
+```bash
+curl -X POST http://localhost:8000/support-sft -H 'Content-Type: application/json' \
+     -d '{"question": "Where is my order?"}'        # {"answer": "..."}
+```
+
+`questions` takes a list, `messages` a conversation, and `instances` rows with the columns of
+the training file. Questions that arrive within a few hundredths of a second are answered
+together, which a GPU does almost as fast as one. `--replicas 2` puts a copy on each of two
+GPUs: with 32 requests at a time, one T4 answered 5.9 short questions per second and two
+answered 10.2. Programs written for OpenAI's chat API work with the base URL
+`http://localhost:8000/support-sft/v1` and any key:
+
+```python
+from openai import OpenAI
+
+client = OpenAI(base_url="http://localhost:8000/support-sft/v1", api_key="unused")
+client.chat.completions.create(model="support-sft", messages=[{"role": "user", "content": "Where is my order?"}])
+```
+
+It answers the same question always the same way and does not stream. It has no password:
+`--host 0.0.0.0` opens it to everyone who can reach the machine.
+
+An AI agent does the same work through [MCP](mcp-how-it-works.md): `finetune_check`,
+`finetune_train` (a background job) and `finetune_predict`. The tool result includes the
+verdict, so the agent can tell you when fine-tuning was not worth it. An agent may not pass
+its own `--metric`, because that runs a Python file, unless you start the server with
+`mw mcp --allow-code`.
+
+## 10. If the result is poor
 
 - **Read `test_answers.jsonl` first.** Wrong labels in the data are the most common cause.
 - **More and more varied examples** beat every setting. A few hundred clean ones is a good

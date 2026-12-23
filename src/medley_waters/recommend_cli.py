@@ -224,7 +224,7 @@ def cmd_serve(args) -> int:
     from ray import serve
 
     from .cli import _init_ray
-    from .recommend.serve import serve_recommender
+    from .recommend.serving import serve_recommender
 
     _init_ray(args.ray_address, args.verbose)
     name = args.name or _slug(Path(args.model).name)

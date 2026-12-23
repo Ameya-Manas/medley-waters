@@ -32,11 +32,11 @@ def build_server(workspace: Workspace, **kwargs):
 
 def run(workspace: Workspace, *, transport: str = "stdio", host: str = "127.0.0.1",
         port: int = 8765, max_jobs: int = 1, path: Optional[str] = None,
-        keep_jobs: bool = False) -> None:
+        keep_jobs: bool = False, allow_code: bool = False) -> None:
     """Run until the client disconnects (stdio) or Ctrl+C (HTTP). Running jobs are stopped
     on exit so no training is left orphaned, unless keep_jobs (they then finish on their
     own and write their output, but job_status of a later server shows them as 'lost')."""
-    server = build_server(workspace, max_jobs=max_jobs)
+    server = build_server(workspace, max_jobs=max_jobs, allow_code=allow_code)
     try:
         if transport == "stdio":
             server.run("stdio")

@@ -471,7 +471,7 @@ def test_evaluation_retrieval_and_faithfulness(docs, tmp_path):
 
 # ---- Q-16 serving ------------------------------------------------------------------------------
 def test_serving_handler(docs, tmp_path):
-    from medley_waters.rag.serve import RagDeployment
+    from medley_waters.rag.serving import RagDeployment
 
     _rag(docs, tmp_path)
     dep = RagDeployment.func_or_class(str(tmp_path / "idx"))

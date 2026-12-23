@@ -69,3 +69,18 @@ def test_serve_http_roundtrip():
     assert requests.get(url, timeout=30).json()["algorithm"] == "classification/logistic_regression"
     r = requests.post(url, json={"instances": X[:3].tolist(), "return_proba": True}, timeout=30).json()
     assert len(r["predictions"]) == 3 and len(r["probabilities"][0]) == 2
+
+
+# ---- Python API ------------------------------------------------------------------------
+@pytest.mark.parametrize("package", ["rag", "recommend", "finetune", "ray_backend"])
+def test_a_module_never_replaces_the_function_of_the_same_name(package):
+    """Importing pkg/serve.py sets pkg.serve to that module, so a function pkg.serve() that
+    imported it lazily worked only once."""
+    import importlib
+    import pkgutil
+    import types
+
+    pkg = importlib.import_module(f"medley_waters.{package}")
+    for name in {m.name for m in pkgutil.iter_modules(pkg.__path__)} & set(pkg.__all__):
+        importlib.import_module(f"{pkg.__name__}.{name}")
+        assert not isinstance(getattr(pkg, name), types.ModuleType), f"{package}.{name}"

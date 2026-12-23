@@ -57,6 +57,7 @@ def load_tokenizer(name: str):
 
 
 def load_model(name: str, precision: Precision, four_bit: bool = False):
+    import torch
     from transformers import AutoModelForCausalLM
 
     kw: dict[str, Any] = {"dtype": precision.dtype}
@@ -70,7 +71,7 @@ def load_model(name: str, precision: Precision, four_bit: bool = False):
         kw["quantization_config"] = BitsAndBytesConfig(
             load_in_4bit=True, bnb_4bit_quant_type="nf4", bnb_4bit_use_double_quant=True,
             bnb_4bit_compute_dtype=precision.dtype)
-        kw["device_map"] = {"": 0} if precision.device == "cuda" else {"": "cpu"}
+        kw["device_map"] = {"": torch.cuda.current_device() if precision.device == "cuda" else "cpu"}
     model = AutoModelForCausalLM.from_pretrained(name, **kw)
     return model if four_bit else model.to(precision.device)
 
@@ -89,7 +90,8 @@ class Fit:
 
 
 def micro_batches(effective: int, start: int) -> list[int]:
-    """Sizes to try, largest first; each divides the effective batch, which never changes."""
+    """Sizes to try, largest first; each divides the batch (one GPU's share of it), which
+    never changes."""
     sizes = [b for b in range(min(start, effective), 0, -1) if effective % b == 0]
     return [b for i, b in enumerate(sizes) if i == 0 or b <= sizes[0] // 2 ** i or b == 1]
 
@@ -107,7 +109,7 @@ def find_fit(step: Callable[[int, bool], float], effective: int, start: int, dev
             peak = None
             if device == "cuda":
                 peak = torch.cuda.max_memory_reserved()
-                total = torch.cuda.get_device_properties(0).total_memory
+                total = torch.cuda.get_device_properties(torch.cuda.current_device()).total_memory
                 if peak > 0.94 * total and batch > 1:
                     raise torch.OutOfMemoryError("too close to the limit")
             typical = step(batch, False)
