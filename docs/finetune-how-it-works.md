@@ -137,6 +137,7 @@ fewer, larger steps and quietly changes the result.
 
 - The test questions are divided among the GPUs too.
 - Two GPUs are not twice as fast: loading, averaging and saving take the same time as before.
+  Section 8 has the measured times.
 - This helps with speed, not size: the model must still fit on each GPU. Splitting one model
   across GPUs is a later step.
 - With different cards in one machine the smallest decides what fits and the slowest sets
@@ -151,7 +152,9 @@ data and worse on everything else.
 
 - `--max-hours 8` stops early enough to still run the test and save.
 - `mw finetune train --resume RUN` continues after a crash or a closed notebook, and ends
-  where an uninterrupted run would have, even with another number of GPUs (`--gpus`).
+  where an uninterrupted run would have, even with another number of GPUs (`--gpus`). On a
+  GPU that means an equally good model, not the same numbers: two identical runs differ too
+  (section 8).
 
 ## 7. Did it work?
 
@@ -176,7 +179,9 @@ def right_team(answer, row):
 
 Each difference has a **95% interval**: the test is re-drawn 4,000 times from the same
 questions to see how much the result depends on which questions were picked. Only when the
-whole interval is on one side of zero does mw say "better" or "worse".
+whole interval is on one side of zero does mw say "better" or "worse". The interval describes
+this one trained model. Training again gives a slightly different model, which on a GPU moved
+exact match by about 2 points (section 8), so do not read much into a narrow win.
 
 ## 8. Measured
 
@@ -201,16 +206,40 @@ them with written answers). Learning rate 2e-4, the default at the time.
 - **Cost:** 9 minutes in all, 6 of them training; 5.0 GB of GPU memory in fp16. It stopped after
   148 of 448 updates because the validation loss no longer improved, and kept update 37.
 
-**Learning rate**, same model, about 360 training tweets, 300 other tweets to test:
+**Twelve more runs** on Kaggle's two T4s, with the same 3,000 tweets: two learning rates, three
+seeds (each holds out other tweets), one GPU and two. Exact match on all 298 or 295 test tweets:
+
+| | seed 0 | seed 1 | seed 2 | mean |
+|---|---|---|---|---|
+| original model | 70.6% | 72.7% | 74.9% | 72.7% |
+| original + 3 examples in prompt | 77.9% | 69.8% | 74.6% | 74.1% |
+| fine-tuned, 2e-4, one GPU | 78.9% | 82.2% | 82.0% | 81.0% |
+| fine-tuned, 2e-4, two GPUs | 84.6% | 84.6% | 82.4% | 83.8% |
+| fine-tuned, 5e-4, one GPU | 83.2% | 83.6% | 81.4% | 82.7% |
+| fine-tuned, 5e-4, two GPUs | 82.2% | 86.2% | 78.0% | 82.1% |
+
+- **Fine-tuning beat both rivals in all 12 runs**, on average by 10 points over the original and
+  8 over examples in the prompt. The prompt's gain depends on which three examples it gets.
+- **Two GPUs give the same quality:** +1.1 points over six pairs, 95% interval -2.2 to +4.5.
+- **Two GPUs are faster:** 1.2 instead of 2.2 seconds per update. One whole run took 296 instead
+  of 503 seconds.
+- **The same command does not give the same model twice.** fp16 rounding on a GPU depends on how
+  the work is divided and scheduled, and small differences grow. Runs that shared their test
+  tweets had a standard deviation of 2 points, and early stopping came anywhere from update 148
+  to 407. A single pair of runs had suggested that two GPUs were 5.5 points better. Compare
+  settings over several seeds.
+
+**Learning rate.** In these runs 2e-4 and 5e-4 came out equal: 0.0 points apart, 95% interval
+-3.3 to +3.3. With few examples 5e-4 was better: about 360 training tweets, 300 others to test,
+test loss:
 
 | learning rate | seed 0 | seed 1 |
 |---|---|---|
 | 2e-4 | 0.288 | 0.268 |
 | 5e-4 | 0.255 | 0.249 |
 
-5e-4 won both times here and in all three small-model pairs below, so it became the default.
-All five pairs use the same dataset, short answers and few examples. With thousands of
-examples or long answers, compare it with `--lr 2e-4`.
+5e-4 won both times here and in all three small-model pairs below, so it is the default. All
+of this is one dataset with short answers. For long answers, compare it with `--lr 2e-4`.
 
 ### A tiny model on a CPU
 
@@ -254,7 +283,7 @@ of about 0.34, so anything near that has learned little.
 
 **Two processes against one.** On the CPU, with a tiny model made for the tests, two
 processes sharing each batch gave the same validation loss at every check and the same
-answers as one. The time saved needs real GPUs and has not been measured yet.
+answers as one: on a CPU the numbers repeat exactly, so this checks the method itself.
 
 ## 9. Using it from other programs
 
@@ -268,7 +297,8 @@ curl -X POST http://localhost:8000/support-sft -H 'Content-Type: application/jso
 `questions` takes a list, `messages` a conversation, and `instances` rows with the columns of
 the training file. Questions that arrive within a few hundredths of a second are answered
 together, which a GPU does almost as fast as one. `--replicas 2` puts a copy on each of two
-GPUs. Programs written for OpenAI's chat API work with the base URL
+GPUs: with 32 requests at a time, one T4 answered 5.9 short questions per second and two
+answered 10.2. Programs written for OpenAI's chat API work with the base URL
 `http://localhost:8000/support-sft/v1` and any key:
 
 ```python

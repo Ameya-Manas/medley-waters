@@ -1324,7 +1324,8 @@ fine-tuning (SFT) with LoRA on one GPU or on the CPU. Code: `medley_waters.finet
 - **FT-26 Time budget.** `--max-hours` counts from the start of the command. Training stops
   early enough to score and save, using the time the original model's test took.
 - **FT-27 Resume.** `--resume RUN` continues from the last checkpoint with the same settings
-  and MUST end where an uninterrupted run would. Changed data is refused. Only the time
+  and MUST end where an uninterrupted run would (exactly on the CPU; GPU runs do not repeat
+  exactly, interrupted or not). Changed data is refused. Only the time
   budget and the number of GPUs may differ from the first session.
 
 **Serving and agents**
