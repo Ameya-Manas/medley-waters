@@ -102,7 +102,7 @@ def test_ft32_options_belong_to_their_method():
     assert (s.samples, s.lr, s.rank, s.epochs) == (8, 5e-5, 16, None)
     assert Settings().validate().lr == 5e-4 and Settings().validate().samples is None
     rows = {r["name"]: r for r in describe_options()}
-    assert rows["lr"]["default_by_method"] == {"sft": 5e-4, "grpo": 5e-5}
+    assert rows["lr"]["default_by_method"] == {"sft": 5e-4, "grpo": 5e-5, "distill": 5e-4}
     assert rows["reward"]["only_with_method"] == "grpo"
 
 
