@@ -33,6 +33,7 @@ class FineTunedModel:
     def info(self) -> dict[str, Any]:
         r = self.report
         return {"kind": "finetune", "path": str(self.folder), "base_model": r["base_model"], "method": r["method"],
+                "start": self.settings.start,
                 "merged": None if self.merged_path is None else str(self.merged_path),
                 "data": {k: v for k, v in r["data"].items() if k != "fingerprint"}, "examples": r.get("examples"),
                 "hardware": r.get("hardware"),
@@ -113,15 +114,22 @@ class FineTunedModel:
     # ---- comparing again ---------------------------------------------------------------
     def evaluate(self, data: Any, *, metric: Optional[str] = None, generate: Optional[int] = None,
                  device: Optional[str] = None, show: Optional[Callable[[str], None]] = None) -> dict[str, Any]:
-        """The same three-way comparison on other examples (FT-20)."""
-        from .evaluate import EXAMPLES, ORIGINAL, TUNED, answer_losses, generate_answers, score_answers, summarize
+        """The same comparison on other examples (FT-20)."""
+        from .evaluate import EXAMPLES, ORIGINAL, START, TUNED, answer_losses, generate_answers, score_answers, summarize
         from .evaluate import with_shots
         from .hardware import free_memory, load_model
+        from .rewards import Reward
 
-        examples = load_examples(data, system=self.settings.system, shape=self._shape_for(data)).examples
+        shape = self._shape_for(data)
+        examples = load_examples(data, system=self.settings.system, shape=shape,
+                                 need_answer=shape.kind != "prompt_only").examples
+        answered = all(e.has_answer for e in examples)
         metric = metric or self.settings.metric
         custom = load_function(metric) if metric else None
+        reward = Reward(self.settings.reward) if self.settings.reward else None
         n = min(len(examples), self.settings.generate if generate is None else generate)
+        if not n and not answered:
+            raise FinetuneError("Without answers in the data only written answers can be compared; use --generate 1 or more")
         shots = self.report.get("examples_in_prompt") or []
         results: dict[str, dict[str, Any]] = {}
 
@@ -131,11 +139,12 @@ class FineTunedModel:
 
                 show(f"Scoring the {LABELS[name]} on {len(examples)} examples")
             contexts = [with_shots(e.context, extra) for e in examples]
-            items = [chat.encode(c, e.answer) for c, e in zip(contexts, examples)]
+            items = [chat.encode(c, e.answer) for c, e in zip(contexts, examples)] if answered else []
             answers = generate_answers(model, chat, contexts[:n], self.report["generation"]["max_new_tokens"],
                                        precision.autocast) if n else []
-            results[name] = {"loss": answer_losses(model, items, chat.pad_id, precision.autocast),
-                             "answers": answers, "scores": score_answers(answers, examples[:n], custom) if n else {}}
+            results[name] = {"loss": answer_losses(model, items, chat.pad_id, precision.autocast) if items else None,
+                             "answers": answers,
+                             "scores": score_answers(answers, examples[:n], custom, reward) if n else {}}
 
         tuned, chat, precision = self._ready(device)
         score(TUNED, tuned, chat, precision, [])
@@ -145,8 +154,13 @@ class FineTunedModel:
         score(ORIGINAL, original, chat, precision, [])
         if shots:
             score(EXAMPLES, original, chat, precision, shots)
-        ordered = {k: results[k] for k in (ORIGINAL, EXAMPLES, TUNED) if k in results}
-        return summarize(ordered, examples, custom is not None, self.settings.seed)
+        started = Path(self.settings.start or "") / "adapter"
+        if self.settings.start and started.exists():  # last: the adapter changes the original in memory
+            from peft import PeftModel
+
+            score(START, PeftModel.from_pretrained(original, str(started)).eval(), chat, precision, [])
+        ordered = {k: results[k] for k in (ORIGINAL, EXAMPLES, START, TUNED) if k in results}
+        return summarize(ordered, examples, self.settings.seed)
 
     def _shape_for(self, data: Any) -> Shape:
         """The training columns when present, otherwise whatever the file's names say."""

@@ -1,6 +1,6 @@
 # Medley-Waters Specification
 
-Status: v0.18 draft · Scope: Regression, Classification, RAG (section Q), recommendation (section U), LLM fine-tuning (section FT) and an MCP server (section P). Clustering
+Status: v0.19 draft · Scope: Regression, Classification, RAG (section Q), recommendation (section U), LLM fine-tuning (section FT) and an MCP server (section P). Clustering
 must follow the same contracts when it arrives.
 
 Each rule is numbered so tests and pull requests can cite it ("implements D-3").
@@ -972,7 +972,8 @@ API: it adds no modelling of its own. Code: `medley_waters.mcp_server`; the `mcp
   Relative paths start at the first root. Every path a tool receives, including the
   values of path flags in `extra_args`, is resolved (`~`, `..`, symlinks) and MUST be
   refused when it lands outside every root. For globs the part before the first wildcard
-  is checked and `..` after it is refused. Remote URIs are refused unless the server was
+  is checked and `..` after it is refused. A model may be given by its name in the models
+  folder; the resulting path is checked the same way. Remote URIs are refused unless the server was
   started with `--allow-remote`. Models default to `ROOT/mw-models`, predictions to
   `ROOT/mw-predictions`, the index to `MW_RAG_INDEX` or `ROOT/mw-rag-index`.
 - **P-5 Jobs.** `train_model`, `predict`, `explain` with data and `rag_index` run the
@@ -1005,8 +1006,8 @@ API: it adds no modelling of its own. Code: `medley_waters.mcp_server`; the `mcp
 - **P-9 Local by default.** Nothing leaves the machine except what the user's own
   settings send: an API LLM for `rag_ask` (`local_only=true` prevents it) and remote
   datasets with `--allow-remote`.
-- **P-10 No code from an agent.** `finetune_train` refuses `metric`, which runs a Python
-  file, unless the server was started with `--allow-code`; so does resuming a run that uses
+- **P-10 No code from an agent.** `finetune_train` and `finetune_check` refuse a `metric` or `reward`
+  that runs a Python file, unless the server was started with `--allow-code`; so does resuming a run that uses
   one. The paths stored in a resumed run are checked like any other path (P-4).
 
 ## 7k. Recommendation (U)
@@ -1220,9 +1221,9 @@ LightGBM, XGBoost and CatBoost, including the loss variants of section G.
 
 ## 7m. LLM fine-tuning (FT)
 
-`mw finetune` adapts a small open language model to example questions and answers and
-reports whether the result beats the original model. This version does supervised
-fine-tuning (SFT) with LoRA on one GPU or on the CPU. Code: `medley_waters.finetune`.
+`mw finetune` adapts a small open language model and reports whether the result beats the
+original model. It learns from example answers (supervised fine-tuning, SFT) or from scores
+(GRPO), with LoRA, on GPUs or on the CPU. Code: `medley_waters.finetune`.
 
 **Commands and outputs**
 
@@ -1233,14 +1234,14 @@ fine-tuning (SFT) with LoRA on one GPU or on the CPU. Code: `medley_waters.finet
   with an empty question gets an empty answer.
 - **FT-3 Run folder.** `adapter/` (the LoRA weights), `merged/` (an ordinary Hugging Face
   model; left out with `--adapter-only`), `report.json` with the exact settings,
-  `test_answers.jsonl` and `progress.jsonl`. The merge starts from the original weights in
+  `test_answers.jsonl`, `progress.jsonl` and `questions.json` (FT-36). The merge starts from the original weights in
   their own precision, also after 4-bit training, except that bf16 weights are stored as
   fp16: bf16 rounds away changes as small as LoRA's. `mw rag --llm hf:RUN/merged` MUST work
   and MUST NOT convert it to bf16. `predict`, `eval` and `serve` use the original model plus
   the adapter, as tested, and `merged/` only when the original cannot be loaded.
 - **FT-4 Structure for an agent or UI.** Every command takes `--json`. `progress.jsonl` has
-  one object per event (stage, seconds; in training also step, steps, loss or validation
-  loss, seconds left). Options are declared once (`Settings`): the flags, the saved
+  one object per event (stage, seconds; in training also step, steps, loss or reward,
+  its validation value, seconds left). Options are declared once (`Settings`): the flags, the saved
   settings and `mw finetune options --json` all come from it.
 - **FT-5 Ray.** Training and `check` run as a Ray Train `TorchTrainer` job with one worker,
   which owns the GPU for the whole run.
@@ -1252,8 +1253,9 @@ fine-tuning (SFT) with LoRA on one GPU or on the CPU. Code: `medley_waters.finet
   (`messages`, `conversations`; also as JSON text in a CSV). `--prompt-col` and
   `--answer-col` override. An unclear file is an error that lists its columns. Values
   keep the spelling of the file (D-4).
-- **FT-7 Other methods' data.** Preference data (`chosen`/`rejected`) and questions without
-  answers are recognised and MUST be refused by name (DPO, GRPO: planned).
+- **FT-7 Other methods' data.** Preference data (`chosen`/`rejected`) is recognised and MUST
+  be refused by name (DPO: planned). Questions without answers are accepted by GRPO when no
+  reward needs an answer (FT-32); otherwise the error names GRPO.
 - **FT-8 Loss.** Only the assistant's tokens count, including the end-of-turn token.
 - **FT-9 Length.** An example longer than `--max-length` is left out and counted, never cut.
   Default: the longest example when it is at most 512 tokens or 1.5 times the 99th
@@ -1263,7 +1265,7 @@ fine-tuning (SFT) with LoRA on one GPU or on the CPU. Code: `medley_waters.finet
   `--eval-data` are removed.
 - **FT-11 Too little data.** Fewer than 20 usable examples is an error, fewer than 200 a
   warning.
-- **FT-12 User code.** `--metric FILE.py:FUNCTION` runs the user's own Python. Tools for
+- **FT-12 User code.** `--metric` and `--reward` with `FILE.py:FUNCTION` run the user's own Python. Tools for
   agents (P) MUST NOT accept it without an explicit start-up flag.
 
 **Hardware**
@@ -1298,13 +1300,14 @@ fine-tuning (SFT) with LoRA on one GPU or on the CPU. Code: `medley_waters.finet
 **Comparison**
 
 - **FT-20 Contestants and data.** The original model, the original model with up to three
-  training examples in its prompt, and the fine-tuned model answer the same held-out
+  training examples in its prompt, the model given with `--start`, and the fine-tuned model answer the same held-out
   examples. 80% of the data trains, 10% (at most 500) picks the best checkpoint and stops
   training early, 10% (at most 1,000) is the test. `--eval-data` replaces the test.
 - **FT-21 Scores.** Loss per answer token on every test example; exact match and word
   overlap (F1) on greedy answers to up to `--generate` (200) of them. Exact match decides
   when the median answer has at most 5 words, word overlap otherwise, loss when nothing is
-  generated.
+  generated, and with GRPO the reward (FT-35). Data without answers has no loss, exact match
+  or word overlap.
 - **FT-22 Uncertainty.** Each difference has a 95% interval from a paired bootstrap over
   questions. The verdict is `better` or `worse` only when the interval excludes zero and
   there are at least 10 questions, otherwise `no clear difference`. With fewer than 10 the
@@ -1317,7 +1320,7 @@ fine-tuning (SFT) with LoRA on one GPU or on the CPU. Code: `medley_waters.finet
 
 **Running**
 
-- **FT-25 Defaults.** Qwen3.5-2B on a GPU, Qwen3.5-0.8B without one. LoRA on every linear
+- **FT-25 Defaults (SFT; GRPO: FT-34).** Qwen3.5-2B on a GPU, Qwen3.5-0.8B without one. LoRA on every linear
   layer except the output layer, rank 16, alpha twice the rank; AdamW, learning rate 5e-4, warm-up then cosine;
   up to 3 epochs, 12 validation checks, stop after 3 without improvement, best checkpoint
   kept. Batch size 16; 8 below 800 and 4 below 200 training examples.
@@ -1327,6 +1330,40 @@ fine-tuning (SFT) with LoRA on one GPU or on the CPU. Code: `medley_waters.finet
   and MUST end where an uninterrupted run would (exactly on the CPU; GPU runs do not repeat
   exactly, interrupted or not). Changed data is refused. Only the time
   budget and the number of GPUs may differ from the first session.
+
+**Learning from scores (GRPO)**
+
+- **FT-32 Reward.** `--method grpo` needs `--reward`: `exact_match`, `word_overlap`, `json`,
+  or `FILE.py:FUNCTION`, called as `function(answer, row) -> number` like a metric (FT-24).
+  Several are separated by commas and averaged; `NAME=2` counts double. `json` is 0 for an
+  answer that is not a JSON object or list and nothing else; otherwise it is the average of
+  1, the F1 of the fields and the F1 of the values against the reference answer (list order,
+  letter case and spacing do not matter). Without a JSON reference it is 1. `exact_match` and
+  `word_overlap` need an answer column, the others do not.
+- **FT-33 Something to learn.** GRPO learns from differences between answers to the same
+  question. Before training, and in `check`, the model writes `--samples` answers to 20
+  training questions. When the scores differ for fewer than 10% of the questions, `check`
+  says why, and `train` MUST stop without training. `check` shows the best and the worst
+  answer to one question. The same answers give the time estimate.
+- **FT-34 Training.** TRL's `GRPOTrainer` with the DAPO loss, no KL term, temperature 1. Each
+  update uses 4 questions (`--batch-size`) with 8 answers each (`--samples`); every answer is
+  used once. Up to 3 passes over the questions and at most 300 updates (`--epochs` lifts the
+  limit; `--max-hours` plans only as many as fit), learning rate 5e-5, constant after a warm-up. Eight times per run the model answers
+  up to 128 validation questions, greedily, and the checkpoint with the best average reward
+  is kept. The model as it was before training counts as update 0: when no check beats it, the
+  run MUST save it unchanged and say so. There is no early stopping, because this average is noisy. FT-13 to FT-18, FT-26 and
+  FT-27 hold as for SFT. A question is left out when it leaves no room for the longest answer
+  (`--max-new-tokens`; default from the answers in the data, 256 without answers).
+- **FT-35 Honest result.** The reward on held-out questions decides the verdict, unless
+  `--metric` is given. The usual scores and the average answer length stand next to it. The
+  advice MUST warn when the reward rose while another score clearly fell, and when answers
+  became 1.5 times as long or a third shorter.
+- **FT-36 Starting from a run.** `--start RUN` (SFT or GRPO) continues training the adapter of a
+  finished run, on the same base model with the same rank and, unless another is given, the
+  same system prompt. `questions.json` holds fingerprints of the questions a run and its
+  predecessors trained and validated on. Questions the starting model was trained on MUST
+  NOT become test or validation questions, and its validation questions MUST NOT become test
+  questions. With `--eval-data`, mw warns when the test has such questions.
 
 **Serving and agents**
 
@@ -1415,7 +1452,7 @@ fine-tuning (SFT) with LoRA on one GPU or on the CPU. Code: `medley_waters.finet
   [--allow-remote] [--keep-jobs]` serves the tools of section P. It prints one line to
   stderr saying where it listens and which roots it may use.
 
-## 10. Out of scope for v0.18
+## 10. Out of scope for v0.19
 
 A graphical UI (planned after the CLI), neural tabular models on the distributed tier, TabPFN
 (its current weights are non-commercial and need a sign-in token),
@@ -1423,7 +1460,7 @@ text features and language models on the distributed tier (N-9), ASHA early tria
 experiment tracking, multi-output regression, multi-label on the distributed tier, and the
 RAG items listed in Q-17, and for recommendation: semantic-id retrieval (TIGER), LLM
 reranking, graph models (LightGCN), bandits, rating prediction (RMSE), and interactions
-larger than memory. For fine-tuning: DPO, GRPO, one model split across GPUs, Unsloth, full fine-tuning
+larger than memory. For fine-tuning: DPO, distillation, faster answer writing with vLLM, one model split across GPUs, Unsloth, full fine-tuning
 without LoRA, plain-text pretraining, images, tool calls, data larger than memory, an LLM
 judge, search over settings, GGUF export, and streamed answers.
 Each will be added as a numbered rule before it is built.

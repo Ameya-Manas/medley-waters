@@ -2,7 +2,8 @@
 
 `mw finetune` takes a file of example questions and answers, adapts a small open
 language model to them, and measures whether that was worth it. This page explains each
-step. The rules are SPEC section FT; the code is
+step for learning from example answers (SFT). Learning from scores has
+[its own page](grpo-how-it-works.md). The rules are SPEC section FT; the code is
 [`medley_waters/finetune/`](../src/medley_waters/finetune/).
 
 - [1. Using it](#1-using-it)
@@ -15,6 +16,7 @@ step. The rules are SPEC section FT; the code is
 - [8. Measured](#8-measured)
 - [9. Using it from other programs](#9-using-it-from-other-programs)
 - [10. If the result is poor](#10-if-the-result-is-poor)
+- [11. The alternatives](#11-the-alternatives)
 
 ---
 
@@ -314,7 +316,7 @@ It answers the same question always the same way and does not stream. It has no 
 An AI agent does the same work through [MCP](mcp-how-it-works.md): `finetune_check`,
 `finetune_train` (a background job) and `finetune_predict`. The tool result includes the
 verdict, so the agent can tell you when fine-tuning was not worth it. An agent may not pass
-its own `--metric`, because that runs a Python file, unless you start the server with
+its own `--metric` or a reward from a file, because that runs Python code, unless you start the server with
 `mw mcp --allow-code`.
 
 ## 10. If the result is poor
@@ -327,3 +329,53 @@ its own `--metric`, because that runs a Python file, unless you start the server
   More examples help most.
 - **Many examples and the loss is still falling at the end:** `--rank 32` or `--epochs 5`.
 - **Same task, larger model:** `--model Qwen/Qwen3.5-4B`.
+
+## 11. The alternatives
+
+What else exists, how it differs, and why it is in mw or not. A method gets in when people
+are likely to have the data for it, when it fits a free Kaggle GPU, and when
+[TRL](https://huggingface.co/docs/trl/index), the training library mw uses, maintains it.
+
+### Learning from scores
+
+| Method | What is different | In mw? |
+|---|---|---|
+| [GRPO](https://huggingface.co/papers/2402.03300) | Compares each answer with the average of its group, so no second model is needed | **Yes, experimental:** [`--method grpo`](grpo-how-it-works.md). No gain after SFT in our GPU test |
+| [DAPO](https://huggingface.co/papers/2503.14476) | GRPO with every word weighted equally, and other fixes for stability | **Yes:** its loss is what `--method grpo` uses |
+| [Dr. GRPO](https://huggingface.co/papers/2503.20783) | Corrects the preference for short answers in another way | No: one fix is enough |
+| [GSPO](https://huggingface.co/papers/2507.18071), [SAPO](https://huggingface.co/papers/2511.20347), [VESPO](https://huggingface.co/papers/2602.10693) | Stay stable when the model has changed a lot since it wrote the answers | No: mw uses each answer once, right after it is written |
+| [RLOO](https://huggingface.co/papers/2402.14740) | Older and simpler: compares each answer with the average of the others | No: very close to GRPO, which is more widely used |
+| PPO | Trains a second model that predicts scores | No: more memory and more settings |
+| [Evolution strategies](https://arxiv.org/abs/2509.24372v2) | Random changes to the weights, keeping what scores well; no gradients | No: promising, but TRL has no trainer for it |
+
+### Learning from a stronger model
+
+| Method | What is different | In mw? |
+|---|---|---|
+| Copying its answers | The stronger model answers your questions, and yours is fine-tuned on that file | **Yes:** plain `mw finetune train`. In [a study of small models](https://arxiv.org/pdf/2609.35259) it did as well as the next one: 73% and 72% |
+| [On-policy distillation](https://huggingface.co/papers/2306.13649) | Your model writes, and the stronger one corrects every word choice | Planned. In [the Qwen3 report](https://www.thinkingmachines.ai/blog/on-policy-distillation/) it beat reinforcement learning (74.4% against 67.6% on a maths test) with a tenth of the GPU hours |
+| Self-distillation | The teacher is the same model with extra hints, such as the solution | No: [a study](https://arxiv.org/pdf/2609.39118) found that it helps only in narrow cases and can ruin a model |
+
+### Learning from preferences
+
+| Method | What it needs | In mw? |
+|---|---|---|
+| [DPO](https://huggingface.co/papers/2305.18290) | Pairs of a better and a worse answer | Not yet: few people have such pairs |
+| [KTO](https://arxiv.org/html/2402.01306v4) | Single answers marked good or bad, like a thumbs-up button | No, but the first candidate: this data is easier to collect |
+| [ORPO, SimPO, CPO](https://arxiv.org/html/2503.11701v1) | Preference data; they save DPO's second copy of the model | No: TRL calls ORPO and CPO experimental |
+| Reward model + PPO (classic RLHF) | Many human comparisons, to train a judge first | No: needs the most data and compute |
+
+### Not training at all
+
+| Method | How it works | In mw? |
+|---|---|---|
+| Examples in the prompt | The model sees three solved examples with every question | **Yes:** every run compares against it (section 7) |
+| Looking facts up | The model reads your documents when it answers | **Yes:** `mw rag` |
+| [GEPA](https://arxiv.org/abs/2507.19457) | A strong model rewrites the prompt again and again, guided by the mistakes | No. A serious rival: its authors report results 6% better than GRPO on average, with up to 35 times fewer tries |
+
+### Instead of LoRA
+
+| Method | What is different | In mw? |
+|---|---|---|
+| Full fine-tuning | Changes every weight | No: needs several times the memory (section 3) |
+| QLoRA | LoRA on a model loaded in 4-bit | **Yes,** only when nothing else fits (section 5) |
