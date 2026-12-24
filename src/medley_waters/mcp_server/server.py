@@ -65,7 +65,8 @@ answers instantly.
 Language models: finetune_check(data) says what fits this machine and how long it takes;
 finetune_train(data) adapts a small LLM to question-answer examples (a job, minutes to
 hours) and compares it with the original model on held-out examples; finetune_predict
-answers new questions. Prefer train_model for predicting a category or a number from
+answers new questions. method='distill' lets a bigger model answer the rows without an
+answer and trains a small one on them. Prefer train_model for predicting a category or a number from
 columns: it is faster and usually better.
 
 Documents: rag_search returns the best passages with their sources (no LLM; you write
@@ -767,6 +768,13 @@ def build_server(workspace: Workspace, *, max_jobs: int = 1, python: Optional[st
         looks_local = name.startswith((".", "/", "~")) or "\\" in name or ":" in name or name.count("/") > 1
         return str(ws.path(name, what="llm")) if looks_local or (ws.home / name).exists() else name
 
+    def teacher(name: str) -> str:
+        """A run or a model folder, a teacher_answers.jsonl, or a Hugging Face name."""
+        if name.endswith(".jsonl"):
+            return str(ws.path(name, what="teacher"))
+        named = ws.models_dir / name
+        return str(ws.model_folder(name, what="teacher")) if named.is_dir() else llm(name)
+
     def finetune_flags(**given: Any) -> list[str]:
         """Checked values as command-line flags; None and False mean the default."""
         argv: list[str] = []
@@ -777,6 +785,8 @@ def build_server(workspace: Workspace, *, max_jobs: int = 1, python: Optional[st
             given["eval_data"] = ws.data_location(given["eval_data"], what="eval_data")
         if given.get("start"):
             given["start"] = str(finetuned_dir(given["start"]))
+        if given.get("teacher"):
+            given["teacher"] = teacher(given["teacher"])
         if given.get("reward"):
             from ..finetune.rewards import map_files, only_built_in
 
@@ -811,7 +821,8 @@ def build_server(workspace: Workspace, *, max_jobs: int = 1, python: Optional[st
                                              openWorldHint=True))
     async def finetune_check(
         data: str, llm: Optional[str] = None, prompt_col: Optional[str] = None, answer_col: Optional[str] = None,
-        system: Optional[str] = None, eval_data: Optional[str] = None, method: Literal["sft", "grpo"] = "sft",
+        system: Optional[str] = None, eval_data: Optional[str] = None,
+        method: Literal["sft", "grpo", "distill"] = "sft", teacher: Optional[str] = None,
         reward: Optional[str] = None, start: Optional[str] = None, samples: Optional[int] = None,
         max_new_tokens: Optional[int] = None, epochs: Optional[float] = None,
         rank: Optional[int] = None, max_length: Optional[int] = None, batch_size: Optional[int] = None,
@@ -823,12 +834,13 @@ def build_server(workspace: Workspace, *, max_jobs: int = 1, python: Optional[st
         and estimate the training time. Trains nothing. Call it before finetune_train and
         tell the user the estimate. Same arguments as finetune_train. With method 'grpo' it
         also tries the reward on real answers: tried_before.verdict must be 'ok', otherwise
-        training would teach nothing. The first call for a model downloads it (several GB).
+        training would teach nothing. With 'distill' it times the teacher and scores a few of
+        its answers. The first call for a model downloads it (several GB).
         Runs as a job."""
         argv = ["finetune", "check", ws.data_location(data), "--json"] + finetune_flags(
             llm=llm, prompt_col=prompt_col, answer_col=answer_col, system=system, eval_data=eval_data, method=method,
-            reward=reward, start=start, samples=samples, max_new_tokens=max_new_tokens, epochs=epochs, rank=rank,
-            max_length=max_length, batch_size=batch_size, quantize=quantize, gpus=gpus, device=device)
+            teacher=teacher, reward=reward, start=start, samples=samples, max_new_tokens=max_new_tokens, epochs=epochs,
+            rank=rank, max_length=max_length, batch_size=batch_size, quantize=quantize, gpus=gpus, device=device)
         job = jobs.submit("finetune-check", argv, f"check fine-tuning on {data}", finish=last_json)
         return await wait(job, wait_seconds, ctx)
 
@@ -842,9 +854,9 @@ def build_server(workspace: Workspace, *, max_jobs: int = 1, python: Optional[st
         quantize: Optional[Literal["auto", "none", "4bit"]] = None, gpus: Optional[str] = None,
         device: Optional[Literal["auto", "gpu", "cpu"]] = None, metric: Optional[str] = None,
         generate: Optional[int] = None, adapter_only: bool = False, seed: Optional[int] = None,
-        method: Literal["sft", "grpo"] = "sft", reward: Optional[str] = None, start: Optional[str] = None,
-        samples: Optional[int] = None, max_new_tokens: Optional[int] = None, resume: Optional[str] = None,
-        out: Optional[str] = None,
+        method: Literal["sft", "grpo", "distill"] = "sft", teacher: Optional[str] = None,
+        reward: Optional[str] = None, start: Optional[str] = None, samples: Optional[int] = None,
+        max_new_tokens: Optional[int] = None, resume: Optional[str] = None, out: Optional[str] = None,
         wait_seconds: float = 30, ctx: Optional[Context] = None,
     ) -> dict[str, Any]:
         """Fine-tune a small open language model on question-answer examples (CSV, JSON Lines,
@@ -861,6 +873,11 @@ def build_server(workspace: Workspace, *, max_jobs: int = 1, python: Optional[st
         JSON with the right fields and values), 'exact_match', 'word_overlap', or several with
         commas. Run 'sft' first when there are example answers, then pass its folder as start;
         a gain on top of it is not certain.
+        method 'distill' is for data where many rows have a question but an empty answer: teacher
+        (best: the folder of a finished 'sft' run of a bigger llm on the same file; or a Hugging
+        Face model) answers those, and a small llm (default Qwen/Qwen3.5-0.8B) learns from the
+        user's answers and the teacher's. It is compared with the same small model tuned on the
+        user's answers alone.
         max_new_tokens: longest answer. resume: folder of an
         interrupted run to continue (then only max_hours and gpus may be given with it).
         For predicting a category or a number from table columns use train_model instead.
@@ -870,7 +887,7 @@ def build_server(workspace: Workspace, *, max_jobs: int = 1, python: Optional[st
         options = dict(llm=llm, prompt_col=prompt_col, answer_col=answer_col, system=system, eval_data=eval_data,
                        epochs=epochs, lr=lr, rank=rank, max_length=max_length, batch_size=batch_size,
                        quantize=quantize, device=device, metric=metric, generate=generate, adapter_only=adapter_only,
-                       seed=seed, reward=reward, start=start, samples=samples, max_new_tokens=max_new_tokens)
+                       seed=seed, teacher=teacher, reward=reward, start=start, samples=samples, max_new_tokens=max_new_tokens)
         limits = dict(max_hours=max_hours, gpus=gpus)
         if resume:
             if out or any(v not in (None, False) for v in options.values()):
@@ -883,7 +900,7 @@ def build_server(workspace: Workspace, *, max_jobs: int = 1, python: Optional[st
                     raise ToolError("This run uses its own metric, which runs Python code. The user can start the "
                                     "server with: mw mcp --allow-code")
                 finetune_flags(llm=saved["settings"].get("model"), reward=saved["settings"].get("reward"),
-                               start=saved["settings"].get("start"))
+                               start=saved["settings"].get("start"), teacher=saved["settings"].get("teacher"))
                 for path in (None if data else saved["data"].get("source"), saved["settings"].get("eval_data"),
                              (saved["settings"].get("metric") or "").rpartition(":")[0]):
                     if path:
@@ -1022,6 +1039,8 @@ def _finetune_summary(r: dict[str, Any], folder: Path) -> dict[str, Any]:
             "differences": {rival: rows[primary] for rival, rows in c["differences"].items()},
             "verdict": c["verdict"], "advice": c["advice"],
             "answers_side_by_side": str(folder / "test_answers.jsonl"),
+            **({"teacher": {**r["teacher"], "comparison": c.get("teacher"), "answers": str(folder / "teacher_answers.jsonl")},
+                "seconds_per_answer": c.get("seconds_per_answer")} if r.get("teacher") else {}),
             "next": "finetune_predict(model=..., questions=[...]) to use it; the user can serve it with: "
                     f"mw finetune serve {folder}"}
 

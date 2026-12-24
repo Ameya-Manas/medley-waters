@@ -5,7 +5,7 @@ with the same three calls whatever the algorithm. Data can be any size and any
 mix of numbers, categories, dates and free text, and a GPU is used automatically
 when one is present. The rules are in [SPEC.md](SPEC.md).
 
-What is in it (v0.19.0):
+What is in it (v0.20.0):
 
 | Paradigm | Command | Section |
 |---|---|---|
@@ -331,6 +331,21 @@ started from, and warns when the reward went up but the answers got worse. In ou
 added nothing after fine-tuning on good examples, so fine-tune first:
 [docs/grpo-how-it-works.md](docs/grpo-how-it-works.md).
 
+**Learning from a stronger model (distillation).** A big model is better, a small one is
+faster and cheaper to run. When you have many questions but answers for only a few hundred, leave
+the other answers empty. A big model learns from your answers and fills the gaps, then a small one
+learns from both:
+
+```bash
+mw finetune train tickets.csv --model Qwen/Qwen3.5-4B -o teacher       # rows without an answer are skipped
+mw finetune check tickets.csv --method distill --teacher teacher       # is the teacher good, and how long does it take?
+mw finetune train tickets.csv --method distill --teacher teacher       # trains Qwen3.5-0.8B
+```
+
+The result is compared with the same small model tuned on your answers alone, so you see what
+the teacher added. Its answers are in `teacher_answers.jsonl`, for you to read and correct:
+[docs/distill-how-it-works.md](docs/distill-how-it-works.md).
+
 `--max-hours H` keeps a run inside a time limit, and `--resume RUN` continues an interrupted
 one. It needs Python 3.11 and, for the default model, an NVIDIA GPU (Unsloth lists 5 GB of
 memory for it); without one a smaller model trains slowly on the CPU. On Linux it uses all
@@ -341,8 +356,8 @@ comparable and the run is shorter.
 so programs written for that API can use your model. AI agents can check, train and ask
 through [MCP](#use-it-from-claude-or-another-ai-agent-mcp).
 [examples/finetune_kaggle.ipynb](examples/finetune_kaggle.ipynb) runs it on Kaggle's free
-GPUs, and [examples/grpo_kaggle.ipynb](examples/grpo_kaggle.ipynb) compares fine-tuning with and
-without GRPO there. How it works, step by step, and which other methods exist:
+GPUs, [examples/grpo_kaggle.ipynb](examples/grpo_kaggle.ipynb) compares fine-tuning with and
+without GRPO there, and [examples/distill_kaggle.ipynb](examples/distill_kaggle.ipynb) tests distillation. How it works, step by step, and which other methods exist:
 [docs/finetune-how-it-works.md](docs/finetune-how-it-works.md).
 
 ```python
@@ -576,6 +591,7 @@ src/medley_waters/
     worker.py         the Ray Train job: fit, baseline, train (TRL), test, save
     launch.py         check(), train(), resume(): start the job, build the report
     grpo.py           learning from scores: writing answers, trying the reward, GRPO (TRL)
+    distill.py        learning from a stronger model: who answers what, writing, the three jobs
     rewards.py        built-in rewards, your own functions, combining them
     evaluate.py       comparison with the original model, scores, bootstrap intervals, verdict
     model.py          a saved model: predict, evaluate, info
@@ -588,7 +604,8 @@ src/medley_waters/
     paths.py          workspace roots: which paths a tool may touch
 benchmarks/           scripts that produced the measured numbers in docs/
 docs/                 step-by-step "how it works" guides with measurements
-examples/             quickstart.py, mixed_data.py, finetune_kaggle.ipynb, grpo_kaggle.ipynb
+examples/             quickstart.py, mixed_data.py, finetune_kaggle.ipynb, grpo_kaggle.ipynb,
+                      distill_kaggle.ipynb
 tests/                pytest suite; the acceptance criteria for SPEC.md
 ```
 
@@ -685,7 +702,7 @@ mw train ...
 - **GPU-only tabular models** to measure on a real NVIDIA machine: TabDPT, RealMLP, and
   Qwen3-Reranker / Qwen3-Embedding for `mw rag`.
 - **Clustering** as a plugin pack on the same registry.
-- **Fine-tuning:** learning from a stronger model (distillation), then models split across GPUs. DPO when
+- **Fine-tuning:** models split across GPUs. DPO when
   someone has preference data.
 - **RAG:** see the [RAG roadmap](#rag-roadmap-optional-next-steps) below.
 - Model registry / experiment tracking (MLflow), then the no-code UI on top of

@@ -1,5 +1,6 @@
 """Compare the original model, the original model with examples in its prompt, the model a
-run started from, and the fine-tuned model on held-out examples (SPEC FT-20 .. FT-24, FT-35)."""
+run started from, and the fine-tuned model on held-out examples (SPEC FT-20 .. FT-24,
+FT-35). With distillation also the small model tuned directly, and the teacher (FT-40)."""
 from __future__ import annotations
 
 import inspect
@@ -13,8 +14,15 @@ from .chat import IGNORE, Chat, Encoded
 from .data import Example
 
 ORIGINAL, EXAMPLES, START, TUNED = "original", "original_with_examples", "start", "tuned"
+DIRECT, TEACHER = "tuned_directly", "teacher"
 LABELS = {ORIGINAL: "original model", EXAMPLES: "original + examples in prompt", START: "model you started from",
-          TUNED: "fine-tuned"}
+          DIRECT: "tuned directly on your answers", TUNED: "fine-tuned", TEACHER: "teacher"}
+
+
+def label(name: str, method: Optional[str] = None) -> str:
+    return "distilled" if name == TUNED and method == "distill" else LABELS[name]
+
+
 SHORT_ANSWER_WORDS = 5
 SHOTS = 3
 HIGHER = {"loss": False, "exact_match": True, "word_f1": True, "custom": True, "reward": True}
@@ -242,7 +250,10 @@ def summarize(results: dict[str, dict[str, Any]], examples: list[Example], seed:
                            "generated_examples": generated, "scores": {}, "differences": {}}
     for name in results:
         out["scores"][name] = {m: float(np.mean(values(name, m))) for m in metrics if values(name, m) is not None}
-    for rival in (START, ORIGINAL, EXAMPLES):
+    speed = {k: r["seconds_per_answer"] for k, r in results.items() if k in (TUNED, TEACHER) and "seconds_per_answer" in r}
+    if TEACHER in speed:
+        out["seconds_per_answer"] = speed
+    for rival in (START, DIRECT, ORIGINAL, EXAMPLES):
         if rival not in results:
             continue
         rows = {}
@@ -253,7 +264,22 @@ def summarize(results: dict[str, dict[str, Any]], examples: list[Example], seed:
         out["differences"][rival] = rows
     out["verdict"] = {rival: rows[primary]["verdict"] for rival, rows in out["differences"].items()}
     out["advice"] = " ".join([advice(out["verdict"])] + warnings(out))
+    if TEACHER in results:
+        out["teacher"] = _to_teacher(values, primary, groups, DIRECT if DIRECT in results else ORIGINAL, seed)
     return out
+
+
+def _to_teacher(values: Callable, metric: str, groups: list[str], before: str, seed: int) -> dict[str, Any]:
+    """How far the small model still is from its teacher, and which part of the way from
+    `before` it has come. That part means nothing unless the teacher is clearly ahead (FT-40)."""
+    small, big, base = values(TUNED, metric), values(TEACHER, metric), values(before, metric)
+    groups = groups[:len(small)]
+    ahead = paired_difference(base, big, groups, HIGHER[metric], seed)
+    part = None
+    if ahead["verdict"] == "better":
+        part = float((small.mean() - base.mean()) / (big.mean() - base.mean()))
+    return {"difference": paired_difference(big, small, groups, HIGHER[metric], seed), "ahead_of": before,
+            "ahead_by": ahead, "gap_closed": part}
 
 
 def advice(verdict: dict[str, str]) -> str:
@@ -261,6 +287,8 @@ def advice(verdict: dict[str, str]) -> str:
     if base == "worse" or shots == "worse":
         better = "the original model" if base == "worse" else "the original model with a few examples in its prompt"
         return f"Fine-tuning made answers worse: use {better} instead."
+    if DIRECT in verdict:
+        return _advice_distilled(verdict)
     if start == "worse":
         return "This training made answers worse: keep the model you started from."
     if start == "no clear difference":
@@ -277,6 +305,19 @@ def advice(verdict: dict[str, str]) -> str:
             ", with and without examples in the prompt." if shots == "better" else ".")
     return "Fine-tuning helped: it beats the original model" + (
         ", with and without examples in the prompt." if shots == "better" else ".")
+
+
+def _advice_distilled(verdict: dict[str, str]) -> str:
+    direct, others = verdict[DIRECT], [verdict.get(ORIGINAL), verdict.get(EXAMPLES)]
+    if direct == "worse":
+        return ("The teacher's answers made the small model worse: use the one tuned directly on your answers instead "
+                "(the folder direct inside this run).")
+    if direct == "no clear difference":
+        return ("No clear gain over the same small model tuned directly on your answers (the folder direct inside this "
+                "run), so the teacher made no clear difference here. A larger test set would make small gains visible.")
+    return "Distillation helped: it beats the same small model tuned directly on your answers" + (
+        ", and the original model." if all(v in (None, "better") for v in others) else
+        ". It is not clearly better than the original model with a few examples in its prompt.")
 
 
 def warnings(c: dict[str, Any]) -> list[str]:

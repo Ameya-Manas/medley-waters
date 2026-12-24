@@ -1,4 +1,4 @@
-"""Settings of a fine-tuning run (SPEC FT-3, FT-4, FT-12, FT-19, FT-24, FT-32).
+"""Settings of a fine-tuning run (SPEC FT-3, FT-4, FT-12, FT-19, FT-24, FT-32, FT-37).
 
 `Settings` is the one place options are declared: the command line, the saved
 `settings.json` and `describe_options()` (for an agent or a UI) all come from it.
@@ -15,11 +15,12 @@ from typing import Any, Callable, Optional
 
 DEFAULT_MODEL_GPU = "Qwen/Qwen3.5-2B"
 DEFAULT_MODEL_CPU = "Qwen/Qwen3.5-0.8B"
-METHODS = ("sft", "dpo", "grpo")
-BUILT = ("sft", "grpo")
+METHODS = ("sft", "dpo", "grpo", "distill")
+BUILT = ("sft", "grpo", "distill")
 # Where the methods differ. GRPO changes a model in small steps, so its learning rate is lower.
 DEFAULTS: dict[str, dict[str, Any]] = {"sft": {"epochs": 3.0, "lr": 5e-4, "rank": 16},
-                                       "grpo": {"lr": 5e-5, "rank": 16, "samples": 8}}
+                                       "grpo": {"lr": 5e-5, "rank": 16, "samples": 8},
+                                       "distill": {"epochs": 3.0, "lr": 5e-4, "rank": 16}}
 MAX_LENGTH_CAP = 2048
 INSTALL = 'pip install "medley-waters[finetune]"'
 
@@ -46,9 +47,15 @@ def _opt(default: Any, help: str, **meta: Any) -> Any:
 @dataclass
 class Settings:
     model: Optional[str] = _opt(None, f"Hugging Face text-generation model with a chat template (default "
-                                      f"{DEFAULT_MODEL_GPU}; {DEFAULT_MODEL_CPU} without a GPU)")
+                                      f"{DEFAULT_MODEL_GPU}; {DEFAULT_MODEL_CPU} without a GPU, and as the small model "
+                                      "of distill)")
     method: str = _opt("sft", "sft learns from example answers; grpo tries several answers and learns from their "
-                              "scores (experimental, needs --reward); dpo is planned", choices=METHODS)
+                              "scores (experimental, needs --reward); distill lets a stronger model answer the "
+                              "rows without an answer, and a small model learns from both (needs --teacher); "
+                              "dpo is planned", choices=METHODS)
+    teacher: Optional[str] = _opt(None, "distill: who answers the rows without an answer. The folder of a finished run "
+                                        "(best), a Hugging Face model, or the teacher_answers.jsonl of an earlier run",
+                                  only="distill")
     start: Optional[str] = _opt(None, "folder of a finished run to continue from, instead of the original model")
     reward: Optional[str] = _opt(None, "grpo: what makes an answer good. exact_match, word_overlap, json or your own "
                                        "FILE.py:FUNCTION, called as function(answer, row); several with commas, "
@@ -99,7 +106,7 @@ class Settings:
         if self.gpus != "auto" and not (self.gpus.isascii() and self.gpus.isdigit()):
             raise FinetuneError(f"--gpus must be auto or a number, got {self.gpus!r}")
         if self.method not in BUILT:
-            raise FinetuneError(f"--method {self.method} is planned but not built yet; use {' or '.join(BUILT)}")
+            raise FinetuneError(f"--method {self.method} is planned but not built yet; use one of {', '.join(BUILT)}")
         for f in fields(self):
             only = f.metadata.get("only")
             if only and only != self.method and getattr(self, f.name) is not None:
@@ -113,6 +120,15 @@ class Settings:
             from .rewards import parse
 
             parse(self.reward)
+        if self.method == "distill":
+            if not self.teacher:
+                raise FinetuneError("--method distill needs --teacher: the folder of a finished run, or a Hugging Face "
+                                    "model")
+            if self.start:
+                raise FinetuneError("--start does not work with --method distill: the small model begins from the "
+                                    "original model, once with your answers alone and once with the teacher's too")
+            if self.generate == 0:
+                raise FinetuneError("--method distill compares written answers, so --generate must be at least 1")
         for name, value in DEFAULTS[self.method].items():
             if getattr(self, name) is None and not (name == "rank" and self.start):
                 setattr(self, name, value)
@@ -169,7 +185,7 @@ def add_arguments(parser) -> None:
                 kw["choices"] = f.metadata["choices"]
             else:
                 kw["metavar"] = {"eval_data": "FILE", "metric": "FILE.py:FUNCTION", "model": "NAME",
-                                 "start": "RUN", "reward": "SCORE", "max_hours": "H", "gpus": "auto|N", "prompt_col": "COL", "answer_col": "COL",
+                                 "start": "RUN", "teacher": "RUN|MODEL", "reward": "SCORE", "max_hours": "H", "gpus": "auto|N", "prompt_col": "COL", "answer_col": "COL",
                                  "system": "TEXT"}.get(f.name, "N")
         parser.add_argument(flag(f.name), **kw)
 

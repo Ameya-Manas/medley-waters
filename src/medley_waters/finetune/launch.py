@@ -33,6 +33,10 @@ def train(data: Any, *, out: Optional[str | Path] = None, show: Optional[Callabl
         raise FinetuneError(f"{folder} already holds a run; choose another --out, or continue it with --resume {folder}")
     state = {"settings": settings.to_dict(), "data": prepared["data"]}
     (folder / STATE).write_text(json.dumps(state, indent=2, default=str), encoding="utf-8")
+    if settings.method == "distill":
+        from . import distill
+
+        return distill.run(folder, settings, prepared, show)
     return _finish(folder, settings, prepared, _launch(folder, settings, prepared, "train", show))
 
 
@@ -58,6 +62,10 @@ def resume(run: str | Path, data: Any = None, *, show: Optional[Callable[[dict],
     prepared = _prepare(source, settings)
     if prepared["data"]["fingerprint"] != state["data"]["fingerprint"]:
         raise FinetuneError("The data has changed since this run started, so it cannot be resumed; start a new run")
+    if settings.method == "distill":
+        from . import distill
+
+        return distill.run(folder, settings, prepared, show, resuming=True)
     return _finish(folder, settings, prepared, _launch(folder, settings, prepared, "train", show, resuming=True))
 
 
@@ -65,7 +73,13 @@ def check(data: Any, *, show: Optional[Callable[[dict], None]] = None, **options
     """Everything up to the first training step: what the data holds, what fits, how long it takes."""
     folder, settings, prepared = _plan(data, options, tempfile.mkdtemp(prefix="mw-finetune-check-"))
     try:
-        result = _launch(folder, settings, prepared, "check", show)
+        if settings.method == "distill":
+            from . import distill
+
+            Path(folder).mkdir(parents=True, exist_ok=True)
+            result = distill.check(folder, settings, prepared, show)
+        else:
+            result = _launch(folder, settings, prepared, "check", show)
         return {"model": settings.model, "data": prepared["data"], **result}
     finally:
         shutil.rmtree(folder, ignore_errors=True)
@@ -118,8 +132,12 @@ def _plan(data: Any, options: dict[str, Any], out: Optional[str | Path]) -> tupl
     _workers(settings, device)
     if settings.start:
         _open_start(settings)
+    if settings.teacher:
+        from .distill import open_teacher
+
+        open_teacher(settings)
     if settings.model is None:
-        settings.model = DEFAULT_MODEL_GPU if device == "cuda" else DEFAULT_MODEL_CPU
+        settings.model = DEFAULT_MODEL_GPU if device == "cuda" and settings.method != "distill" else DEFAULT_MODEL_CPU
     if settings.metric:
         settings.metric = _absolute_metric(settings.metric)
     if settings.reward:
@@ -130,9 +148,12 @@ def _plan(data: Any, options: dict[str, Any], out: Optional[str | Path]) -> tupl
         settings.eval_data = str(Path(settings.eval_data).absolute())
     if Path(settings.model).is_dir():
         settings.model = str(Path(settings.model).absolute())
+    if settings.teacher == settings.model:
+        raise FinetuneError(f"--teacher and --model are the same model, {settings.model}. The teacher should be bigger, or "
+                            "tuned on your answers")
     prepared = _prepare(data, settings)
     first = prepared["split"]["test"][0]  # a mistake in the user's function should show now, not after training
-    if settings.metric:
+    if settings.metric and first.has_answer:
         call_score(load_function(settings.metric), first.answer, first.row)
     if settings.reward:
         from .rewards import Reward
@@ -175,12 +196,22 @@ def _prepare(data: Any, s: Settings) -> dict[str, Any]:
     from .rewards import needs_answers
 
     need_answer = s.method != "grpo" or needs_answers(s.reward)
-    examples = load_examples(data, s.prompt_col, s.answer_col, s.system, need_answer=need_answer)
+    asked: Optional[list] = [] if s.method == "distill" else None  # questions for the teacher
+    examples = load_examples(data, s.prompt_col, s.answer_col, s.system, need_answer=need_answer and asked is None,
+                             unanswered=asked)
     test: Optional[Examples] = None
     if s.eval_data:
         test = load_examples(s.eval_data, s.prompt_col, s.answer_col, s.system, need_answer=need_answer)
-    seen = _questions_of(s.start) if s.start else {}
-    split = split_examples(examples.examples, s.seed, test.examples if test else None, seen)
+    seen = _questions_of(s.start or s.teacher) if s.start or s.teacher else {}
+    if asked is None:
+        parts = {"split": split_examples(examples.examples, s.seed, test.examples if test else None, seen)}
+    else:
+        from . import distill
+
+        everything = [*examples.examples, *asked]
+        parts = distill.split(examples.examples, asked, s.seed, test.examples if test else None, seen)
+        examples.examples = everything
+    split = parts["split"]
     source = None if examples.source is None else os.path.abspath(examples.source)
     info = {"source": source, "rows": examples.rows, "usable": len(examples.examples),
             "dropped": examples.dropped, "shape": examples.shape.kind, "columns": examples.shape.columns,
@@ -189,18 +220,43 @@ def _prepare(data: Any, s: Settings) -> dict[str, Any]:
             "fingerprint": examples.fingerprint() + (test.fingerprint() if test else ""),
             "test_from": s.eval_data or "held out from the data",
             "split": {k: len(v) for k, v in split.items()}}
+    if asked is not None:
+        info["unanswered"] = len(asked)
     if test:
         held = {e.group() for e in test.examples}
         info["training_rows_also_in_eval_data"] = sum(e.group() in held for e in examples.examples)
-    if s.start:
+    if s.start or (s.teacher and Path(s.teacher).is_dir() and (Path(s.teacher) / REPORT).exists()):
         known = {*seen.get("train", ()), *seen.get("valid", ())}
-        info["test_questions_seen_by_start"] = sum(e.key() in known for e in split["test"]) if known else None
-    return {"data": info, "split": split, "shape": examples.shape, "seen": seen}
+        info["test_questions_seen_by_start" if s.start else "test_questions_seen_by_teacher"] = sum(e.key() in known for e in split["test"]) if known else None
+    return {"data": info, **parts, "shape": examples.shape, "seen": seen}
+
+
+def _announce(progress: Progress, prepared: dict[str, Any], settings: Settings) -> None:
+    """What was read, and what to be careful about."""
+    info = prepared["data"]
+    lost = sum(info["dropped"].values())
+    note = f"; {lost:,} left out ({', '.join(f'{n:,} {w}' for w, n in info['dropped'].items())})" if lost else ""
+    open_ = f", {info['unanswered']:,} of them without an answer" if info.get("unanswered") else ""
+    progress.write("data", f"{info['description']}. {info['usable']:,} usable examples{open_}{note}")
+    if info["few_examples"]:
+        progress.write("data", f"Warning: fewer than {FEW_EXAMPLES} examples, so expect an uncertain result",
+                       warning=True)
+    who, option = ("start", "--start") if settings.start else ("teacher", "--teacher")
+    known = info.get(f"test_questions_seen_by_{who}", 0)
+    if known != 0:
+        progress.write("data", "Warning: " + (
+            f"{known:,} of the {info['split']['test']:,} test questions were already in the data of the model given "
+            f"with {option}" if known else f"the run given with {option} does not say which questions it was trained on")
+            + (", so the test may look better than it is" if settings.start else ", so the teacher's own score may look "
+               "better than it is"), warning=True)
 
 
 # ---- the job -----------------------------------------------------------------------
 def _launch(folder: Path, settings: Settings, prepared: dict[str, Any], mode: str,
-            show: Optional[Callable[[dict], None]], resuming: bool = False) -> dict[str, Any]:
+            show: Optional[Callable[[dict], None]], resuming: bool = False,
+            step: Optional[dict[str, Any]] = None) -> dict[str, Any]:
+    """Run one job and return its report. `step` describes one of several jobs of a run (see
+    distill.py): which class does the work, a line to announce it, and what it needs."""
     import ray
     from ray.train import FailureConfig, RunConfig, ScalingConfig
     from ray.train.torch import TorchTrainer
@@ -218,23 +274,16 @@ def _launch(folder: Path, settings: Settings, prepared: dict[str, Any], mode: st
     part = (free - 1) / workers
     cpus = max(1, int(part)) if workers == 1 else int(part) if part >= 1 else max(0.01, round(part, 2))
     config = {"folder": str(folder), "settings": settings.to_dict(), "split": prepared["split"], "device": device,
-              "mode": mode, "resume": resuming, "started": time.time(), "threads": max(1, min(int(cpus), os.cpu_count() or 1))}
-    info = prepared["data"]
-    lost = sum(info["dropped"].values())
-    note = f"; {lost:,} left out ({', '.join(f'{n:,} {w}' for w, n in info['dropped'].items())})" if lost else ""
+              "mode": mode, "resume": resuming, "started": time.time(),
+              "threads": max(1, min(int(cpus), os.cpu_count() or 1)), **(step or {})}
+    watched = config.get("progress") or folder
     storage = tempfile.mkdtemp(prefix="mw-ray-")
-    with Follow(folder, show):
-        progress = Progress(folder, config["started"])
-        progress.write("data", f"{info['description']}. {info['usable']:,} usable examples{note}")
-        if info["few_examples"]:
-            progress.write("data", f"Warning: fewer than {FEW_EXAMPLES} examples, so expect an uncertain result",
-                           warning=True)
-        if settings.start and info["test_questions_seen_by_start"] != 0:
-            known = info["test_questions_seen_by_start"]
-            progress.write("data", "Warning: " + (
-                f"{known:,} of the {info['split']['test']:,} test questions were already in the data of the model given "
-                "with --start" if known else "the run given with --start does not say which questions it was trained on")
-                + ", so the test may look better than it is", warning=True)
+    with Follow(watched, show):
+        progress = Progress(watched, config["started"])
+        if config.get("note"):
+            progress.write("step", config["note"])
+        else:
+            _announce(progress, prepared, settings)
         trainer = TorchTrainer(
             run, train_loop_config=config,
             scaling_config=ScalingConfig(num_workers=workers, use_gpu=device == "cuda",
@@ -246,7 +295,8 @@ def _launch(folder: Path, settings: Settings, prepared: dict[str, Any], mode: st
             trainer.fit()
         except Exception as exc:
             if not (folder / OUTCOME).exists():
-                hint = f" Resume with: mw finetune train --resume {folder}" if _has_checkpoint(folder) else ""
+                root = config.get("root")  # a run of several jobs can always go on: finished ones are kept
+                hint = f" Resume with: mw finetune train --resume {root or folder}" if root or _has_checkpoint(folder) else ""
                 raise RuntimeError(f"The training job failed: {_cause(exc)}.{hint}") from exc
         finally:
             shutil.rmtree(storage, ignore_errors=True)

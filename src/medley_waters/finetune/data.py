@@ -1,4 +1,4 @@
-"""Read, recognise, clean and split fine-tuning data (SPEC FT-6 .. FT-11, FT-36).
+"""Read, recognise, clean and split fine-tuning data (SPEC FT-6 .. FT-11, FT-36, FT-37).
 
 Every supported shape becomes one `Example`: a list of chat messages ending with the
 assistant's answer (GRPO can do without one), plus the row's other columns for a custom score.
@@ -32,6 +32,7 @@ class Example:
     messages: list[dict[str, str]]  # the last one is the assistant's answer, if the data has answers
     row: dict[str, Any] = field(default_factory=dict)
     index: int = -1  # position in the file
+    taught: bool = False  # the answer was written by a teacher model (FT-37)
 
     @property
     def has_answer(self) -> bool:
@@ -53,6 +54,16 @@ class Example:
     def key(self) -> str:
         """A short fingerprint of the question, to remember what a model was trained on (FT-36)."""
         return hashlib.sha256(self.group().encode()).hexdigest()[:12]
+
+    def context_key(self) -> str:
+        """Like `key`, but of the whole conversation before the answer. A system prompt does
+        not count, so written answers can be reused with another one (FT-38)."""
+        turns = [[m["role"], m["content"]] for m in self.context if m["role"] != "system"]
+        return hashlib.sha256(json.dumps(turns, ensure_ascii=False).encode()).hexdigest()[:16]
+
+    def answered(self, text: str) -> "Example":
+        """The same question with a teacher's answer."""
+        return Example(self.context + [{"role": "assistant", "content": text}], self.row, self.index, taught=True)
 
 
 @dataclass
@@ -148,8 +159,8 @@ def require_method(shape: Shape, need_answer: bool = True) -> None:
     if shape.kind == "prompt_only" and need_answer:
         raise FinetuneError(
             f"This data has questions ('{shape.columns['prompt']}') but no answer column. Learning "
-            "from questions alone needs a score: --method grpo with --reward json or your own function. If the answers "
-            "are in another column, name it with --answer-col")
+            "from questions alone needs a score (--method grpo with --reward json or your own function) or a stronger "
+            "model that writes the answers (--method distill with --teacher). If the answers are in another column, name it with --answer-col")
 
 
 # ---- rows to messages --------------------------------------------------------------
@@ -257,8 +268,12 @@ def read_table(data: Any, text_columns: Optional[list[str]] = None) -> pd.DataFr
 
 
 def load_examples(data: Any, prompt_col: Optional[str] = None, answer_col: Optional[str] = None,
-                  system: Optional[str] = None, shape: Optional[Shape] = None, need_answer: bool = True) -> Examples:
-    """Read a table, work out its shape, drop unusable rows and exact duplicates (FT-6, FT-10)."""
+                  system: Optional[str] = None, shape: Optional[Shape] = None, need_answer: bool = True,
+                  unanswered: Optional[list[Example]] = None) -> Examples:
+    """Read a table, work out its shape, drop unusable rows and exact duplicates (FT-6, FT-10).
+
+    Give a list as `unanswered` to collect the rows with a question but no answer there,
+    instead of dropping them (FT-37)."""
     df = read_table(data)
     if shape is None:
         shape = detect_shape(list(df.columns), prompt_col, answer_col, need_answer)
@@ -274,7 +289,8 @@ def load_examples(data: Any, prompt_col: Optional[str] = None, answer_col: Optio
     seen: set[str] = set()
     out: list[Example] = []
     for i, row in enumerate(df.to_dict(orient="records")):
-        msgs, why = row_messages(row, shape, system, with_answer=shape.kind != "prompt_only")
+        asks = unanswered is not None and _asks_only(row, shape)
+        msgs, why = row_messages(row, shape, system, with_answer=shape.kind != "prompt_only" and not asks)
         if msgs is not None:
             key = json.dumps(msgs, ensure_ascii=False)
             if key in seen:
@@ -283,10 +299,27 @@ def load_examples(data: Any, prompt_col: Optional[str] = None, answer_col: Optio
         if msgs is None:
             dropped[why] = dropped.get(why, 0) + 1
             continue
-        out.append(Example(msgs, row, i))
-    if not out:
+        (unanswered if asks else out).append(Example(msgs, row, i))
+    if unanswered:  # where you answered a question yourself, your answer counts
+        known = {e.context_key() for e in out}
+        fresh = [e for e in unanswered if e.context_key() not in known]
+        if len(fresh) < len(unanswered):
+            dropped["question answered in another row"] = len(unanswered) - len(fresh)
+        unanswered[:] = fresh
+    if not out and not unanswered:
         raise FinetuneError(f"No usable examples ({_reasons(dropped) or 'the file is empty'})")
     return Examples(out, shape, len(df), dropped, None if isinstance(data, pd.DataFrame) else str(data))
+
+
+def _asks_only(row: dict[str, Any], shape: Shape) -> bool:
+    """A question that waits for an answer: an empty answer cell, or a chat ending with the user."""
+    if shape.kind == "prompt_only":
+        return True
+    if shape.kind == "conversation":
+        msgs = _messages(row.get(shape.columns["messages"]))
+        return bool(msgs) and msgs[-1]["role"] == "user"
+    raw = row.get(shape.columns["answer"])
+    return not hasattr(raw, "tolist") and not _text(raw)
 
 
 def _reasons(dropped: dict[str, int]) -> str:
@@ -316,7 +349,7 @@ def split_examples(examples: list[Example], seed: int = 0,
     With your own `test` examples: 90% train, 10% validation, and training questions that
     also appear in the test are removed.
 
-    `seen` holds the questions of the run this one starts from (FT-36). Its training
+    `seen` holds the questions of the run this one starts from or learns from (FT-36). Its training
     questions can only train again here, and its validation questions are never the test.
     """
     if test is not None:
@@ -337,7 +370,7 @@ def split_examples(examples: list[Example], seed: int = 0,
     valid, groups = _take(groups, min(share, MAX_VALID), trained)
     train = [e for g in groups for e in g]
     if trained and not (test and valid):
-        raise FinetuneError("The model given with --start was trained on almost all of these questions, so too few are "
+        raise FinetuneError("The model given with --start or --teacher was trained on almost all of these questions, so too few are "
                             "left for a fair test. Use the file it was trained on, or give new ones with --eval-data")
     if not test or not valid or len(train) < len(examples) / 2:
         raise FinetuneError(f"Cannot hold out examples for a fair test: the data has only {len(by_group)} different "

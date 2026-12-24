@@ -34,29 +34,50 @@ def _json(data: Any) -> int:
 
 
 def print_comparison(c: dict[str, Any]) -> None:
-    from .finetune.evaluate import LABELS, MIN_QUESTIONS
+    from .finetune.evaluate import LABELS, MIN_QUESTIONS, label
 
+    name_of = {k: label(k, c.get("method")) for k in LABELS}
+    model = name_of["tuned"].capitalize()
     names = {"loss": "loss (lower is better)", "exact_match": "exact match", "word_f1": "word overlap",
              "custom": "your metric", "reward": "reward", "answer_words": "words per answer"}
     metrics = list(next(iter(c["scores"].values())))
     print(f"\nHeld-out test: {c['test_examples']:,} examples"
+          + (" with the teacher's answers" if c.get("agreement_only") else "")
           + (f", written answers for {c['generated_examples']:,}" if c["generated_examples"] else ""))
     width = max(len(v) for v in LABELS.values()) + 2
     cols = [names[m] + (" *" if m == c["primary_metric"] else "") for m in metrics]
     print("  " + " " * width + "  ".join(f"{x:<16}" for x in cols))
     for name, row in c["scores"].items():
-        cells = [f"{row[m]:.1f}" if m == "answer_words" else f"{row[m]:.4f}" for m in metrics]
-        print(f"  {LABELS[name]:<{width}}" + "  ".join(f"{v:<{max(16, len(x))}}" for v, x in zip(cells, cols)))
+        cells = [f"{row[m]:.1f}" if m == "answer_words" and m in row else f"{row[m]:.4f}" if m in row else "-"
+                 for m in metrics]
+        print(f"  {name_of[name]:<{width}}" + "  ".join(f"{v:<{max(16, len(x))}}" for v, x in zip(cells, cols)))
     print("  * decides the verdict")
     for rival, rows in c["differences"].items():
         d = rows[c["primary_metric"]]
         if d["questions"] < MIN_QUESTIONS:
-            print(f"Fine-tuned vs {LABELS[rival]}: too few test questions to tell ({d['questions']}; at least "
+            print(f"{model} vs {LABELS[rival]}: too few test questions to tell ({d['questions']}; at least "
                   f"{MIN_QUESTIONS} are needed), difference {d['difference']:+.4f}")
             continue
-        print(f"Fine-tuned vs {LABELS[rival]}: {d['verdict']} ({d['difference']:+.4f}, 95% interval "
+        print(f"{model} vs {LABELS[rival]}: {d['verdict']} ({d['difference']:+.4f}, 95% interval "
               f"{d['low']:+.4f} to {d['high']:+.4f})")
+    if "teacher" in c:
+        _print_gap(c)
+    if "seconds_per_answer" in c:
+        s = c["seconds_per_answer"]
+        print(f"Time per answer: {s['tuned']:.2g} s distilled, {s['teacher']:.2g} s teacher (many at once, on this machine)")
     print(c["advice"])
+
+
+def _print_gap(c: dict[str, Any]) -> None:
+    from .finetune.evaluate import LABELS
+
+    t, before = c["teacher"], LABELS[c["teacher"]["ahead_of"]]
+    if t["gap_closed"] is not None:
+        print(f"The teacher is {t['ahead_by']['difference']:+.4f} against the small model {before}; "
+              f"distillation closed {t['gap_closed']:.0%} of that gap")
+    else:
+        print(f"The teacher itself is not clearly better than the small model {before} on this test "
+              f"({t['ahead_by']['difference']:+.4f})")
 
 
 def cmd_check(args) -> int:
@@ -73,11 +94,46 @@ def cmd_check(args) -> int:
           + _too_long(tok))
     mem = f", {h['peak_memory_gb']:.1f} GB of memory at peak" if h["peak_memory_gb"] else ""
     print(f"Hardware:  {_gpu_name(h)}, {h['precision']}{mem}")
+    if "teacher" in r:
+        return _print_teacher(r, args)
     print(f"Training:  up to about {duration(t['estimated_training_seconds'])} for {t['planned_updates']:,} updates, "
           "plus the comparison with the original model")
     if t.get("tried_before"):
         return _print_tried(t, args)
     print("Nothing was trained. Next: mw finetune train " + str(args.data))
+    return 0
+
+
+def _short(text: str, n: int = 160) -> str:
+    text = " ".join(text.split())
+    return text if len(text) <= n else text[:n] + "..."
+
+
+def _print_teacher(r: dict[str, Any], args) -> int:
+    """What the teacher can do and how long all three steps take (SPEC FT-39)."""
+    from .finetune.progress import duration
+
+    t, e = r["teacher"], r["estimate"]
+    if t.get("file"):
+        print(f"Teacher:   answers from {t['name']}")
+    else:
+        how = ", 4-bit" if t["quantized"] else ""
+        shots = f" with {t['examples_in_prompt']} of your examples in its prompt" if t["examples_in_prompt"] else ""
+        print(f"Teacher:   {t['name']}{shots}{how}; about {duration(e['teacher_writes'])} to answer "
+              f"{e['answers_to_write']:,} questions")
+        tried = t["tried"]
+        if tried["with_your_answers"]:
+            print(f"           {tried['metric'].replace('_', ' ')} {tried['score']:.2f} on {tried['questions']} questions "
+                  "that you answered")
+        if tried["unusable"]:
+            print(f"           {tried['unusable']:.0%} of its answers are empty or cut off")
+        x = tried["example"]
+        print(f"Example:   {_short(x['question'])}\n  teacher  {_short(x['teacher']) or '(empty)'}"
+              + (f"\n  yours    {_short(x['yours'])}" if x["yours"] else ""))
+    if e["tuned_directly"] is not None:
+        print(f"Rival:     up to about {duration(e['tuned_directly'])} to tune the small model on your answers alone")
+    print(f"Learning:  up to about {duration(e['distilled'])} to tune it on your answers and the teacher's")
+    print(f"Nothing was trained. Next: mw finetune train {args.data} with the same options")
     return 0
 
 
@@ -91,14 +147,10 @@ def _print_tried(t: dict[str, Any], args) -> int:
     if tried["cut_off"]:
         print(f"           {tried['cut_off']:.0%} of the answers were cut off at the length limit")
 
-    def short(text: str) -> str:
-        text = " ".join(text.split())
-        return text if len(text) <= 160 else text[:160] + "..."
-
     question = " ".join(x["question"].split())  # its end differs from row to row; the start is often an instruction
     print(f"Example:   {question if len(question) <= 160 else '...' + question[-160:]}")
-    print(f"  best     {x['best']['reward']:.2f}  {short(x['best']['answer'])}")
-    print(f"  worst    {x['worst']['reward']:.2f}  {short(x['worst']['answer'])}")
+    print(f"  best     {x['best']['reward']:.2f}  {_short(x['best']['answer'])}")
+    print(f"  worst    {x['worst']['reward']:.2f}  {_short(x['worst']['answer'])}")
     if tried["verdict"] == "ok":
         print(f"Nothing was trained. Next: mw finetune train {args.data} with the same options")
     else:
@@ -133,6 +185,8 @@ def cmd_train(args) -> int:
         return _json({**model.report, "model_path": str(model.folder)})
     r = model.report
     t = r["training"]
+    if r["method"] == "distill":
+        print(_taught(r))
     how = f"trained with GRPO on {r['examples']['train']:,} questions" if r["method"] == "grpo" else (
         f"fine-tuned on {r['examples']['train']:,} examples")
     print(f"\n{r['base_model']} {how} in {duration(t['seconds'])}; "
@@ -146,7 +200,18 @@ def cmd_train(args) -> int:
     if model.merged_path:
         print(f'  mw rag ask "..." --llm hf:{model.merged_path}')
     print(f"  {model.folder / 'test_answers.jsonl'}: the models' test answers side by side")
+    if r["method"] == "distill":
+        print(f"  {model.folder / 'teacher_answers.jsonl'}: what the teacher wrote; correct it and train again with "
+              "--teacher and this file")
     return 0
+
+
+def _taught(r: dict[str, Any]) -> str:
+    t = r["teacher"]
+    left = ", ".join(f"{n:,} {why}" for why, n in t["left_out"].items())
+    if t["never_asked"]:
+        left += (", " if left else "") + f"{t['never_asked']:,} questions without one"
+    return f"\nTeacher: {t['name']}, {t['written']:,} usable answers" + (f" (left out: {left})" if left else "")
 
 
 def cmd_predict(args) -> int:
@@ -190,6 +255,8 @@ def cmd_info(args) -> int:
     print(f"{i['base_model']} fine-tuned with {i['method'].upper()} (LoRA rank {t['lora_rank']})")
     if i["start"]:
         print(f"started:   from {i['start']}")
+    if i["teacher"]:
+        print(f"teacher:   {i['teacher']['name']}, {i['teacher']['written']:,} usable answers")
     if t.get("reward"):
         print(f"reward:    {t['reward']}, {t['answers_per_question']} answers per question")
     print(f"data:      {i['data']['source'] or 'a table in memory'}; {i['data']['description']}")
@@ -260,7 +327,7 @@ def add_finetune_parser(sub) -> None:
     c.set_defaults(func=cmd_check)
 
     t = fs.add_parser("train", help="fine-tune and compare with the original model",
-                      description="Only DATA is required (and --reward with --method grpo). Columns are recognised by name: prompt/completion, "
+                      description="Only DATA is required (and --reward with --method grpo, --teacher with distill). Columns are recognised by name: prompt/completion, "
                                   "question/answer, instruction/input/output, or messages.")
     t.add_argument("data", nargs="?", help="file, folder or glob (csv, jsonl, parquet, xlsx...)")
     add_arguments(t)
