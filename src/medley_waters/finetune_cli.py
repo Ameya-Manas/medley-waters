@@ -7,6 +7,10 @@ import sys
 from typing import Any, Optional
 
 
+METRICS = {"loss": "loss (lower is better)", "exact_match": "exact match", "word_f1": "word overlap",
+           "custom": "your metric", "reward": "reward", "answer_words": "words per answer"}
+
+
 def _kept(training: dict[str, Any]) -> str:
     return f"update {training['best_update']:,}" if training["best_update"] else "the model as it was before training"
 
@@ -38,14 +42,12 @@ def print_comparison(c: dict[str, Any]) -> None:
 
     name_of = {k: label(k, c.get("method")) for k in LABELS}
     model = name_of["tuned"].capitalize()
-    names = {"loss": "loss (lower is better)", "exact_match": "exact match", "word_f1": "word overlap",
-             "custom": "your metric", "reward": "reward", "answer_words": "words per answer"}
     metrics = list(next(iter(c["scores"].values())))
     print(f"\nHeld-out test: {c['test_examples']:,} examples"
           + (" with the teacher's answers" if c.get("agreement_only") else "")
           + (f", written answers for {c['generated_examples']:,}" if c["generated_examples"] else ""))
     width = max(len(v) for v in LABELS.values()) + 2
-    cols = [names[m] + (" *" if m == c["primary_metric"] else "") for m in metrics]
+    cols = [METRICS[m] + (" *" if m == c["primary_metric"] else "") for m in metrics]
     print("  " + " " * width + "  ".join(f"{x:<16}" for x in cols))
     for name, row in c["scores"].items():
         cells = [f"{row[m]:.1f}" if m == "answer_words" and m in row else f"{row[m]:.4f}" if m in row else "-"
@@ -109,6 +111,11 @@ def _short(text: str, n: int = 160) -> str:
     return text if len(text) <= n else text[:n] + "..."
 
 
+def _question(text: str) -> str:
+    text = " ".join(text.split())  # its end differs from row to row; the start is often an instruction
+    return text if len(text) <= 160 else "..." + text[-160:]
+
+
 def _print_teacher(r: dict[str, Any], args) -> int:
     """What the teacher can do and how long all three steps take (SPEC FT-39)."""
     from .finetune.progress import duration
@@ -123,12 +130,12 @@ def _print_teacher(r: dict[str, Any], args) -> int:
               f"{e['answers_to_write']:,} questions")
         tried = t["tried"]
         if tried["with_your_answers"]:
-            print(f"           {tried['metric'].replace('_', ' ')} {tried['score']:.2f} on {tried['questions']} questions "
+            print(f"           {METRICS[tried['metric']]} {tried['score']:.2f} on {tried['questions']} questions "
                   "that you answered")
         if tried["unusable"]:
             print(f"           {tried['unusable']:.0%} of its answers are empty or cut off")
         x = tried["example"]
-        print(f"Example:   {_short(x['question'])}\n  teacher  {_short(x['teacher']) or '(empty)'}"
+        print(f"Example:   {_question(x['question'])}\n  teacher  {_short(x['teacher']) or '(empty)'}"
               + (f"\n  yours    {_short(x['yours'])}" if x["yours"] else ""))
     if e["tuned_directly"] is not None:
         print(f"Rival:     up to about {duration(e['tuned_directly'])} to tune the small model on your answers alone")
@@ -147,8 +154,7 @@ def _print_tried(t: dict[str, Any], args) -> int:
     if tried["cut_off"]:
         print(f"           {tried['cut_off']:.0%} of the answers were cut off at the length limit")
 
-    question = " ".join(x["question"].split())  # its end differs from row to row; the start is often an instruction
-    print(f"Example:   {question if len(question) <= 160 else '...' + question[-160:]}")
+    print(f"Example:   {_question(x['question'])}")
     print(f"  best     {x['best']['reward']:.2f}  {_short(x['best']['answer'])}")
     print(f"  worst    {x['worst']['reward']:.2f}  {_short(x['worst']['answer'])}")
     if tried["verdict"] == "ok":
