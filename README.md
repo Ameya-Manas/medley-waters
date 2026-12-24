@@ -316,8 +316,8 @@ same held-out questions: the original model, the original model with a few of yo
 in its prompt, and the fine-tuned one. The verdict comes with a 95% interval, and says so
 when fine-tuning was not needed.
 
-**Learning from scores (GRPO).** When you can check an answer more easily than write a perfect
-one, let the model try several answers and learn from their scores:
+**Learning from scores (GRPO, experimental).** When you can check an answer more easily than
+write a perfect one, let the model try several answers and learn from their scores:
 
 ```bash
 mw finetune check tickets.csv --method grpo --reward json --start mw-models/<model>   # anything left to learn?
@@ -327,7 +327,8 @@ mw finetune train tickets.csv --method grpo --reward json --start mw-models/<mod
 `--reward` is `json` (valid JSON with the right fields and values), `exact_match`,
 `word_overlap`, or your own `my_rewards.py:score`. mw first tries the reward on real answers
 and trains nothing when it has nothing to teach. Afterwards it compares with the model you
-started from, and warns when the reward went up but the answers got worse:
+started from, and warns when the reward went up but the answers got worse. In our GPU test it
+added nothing after fine-tuning on good examples, so fine-tune first:
 [docs/grpo-how-it-works.md](docs/grpo-how-it-works.md).
 
 `--max-hours H` keeps a run inside a time limit, and `--resume RUN` continues an interrupted

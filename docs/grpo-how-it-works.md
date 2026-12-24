@@ -6,6 +6,9 @@ FT-32 to FT-36; the code is [`grpo.py`](../src/medley_waters/finetune/grpo.py) a
 [`rewards.py`](../src/medley_waters/finetune/rewards.py). How LoRA, memory, the test and
 resuming work is in [the fine-tuning guide](finetune-how-it-works.md).
 
+**Experimental:** it works, but in our test on a GPU it added nothing to a model that was already
+fine-tuned on good examples ([section 8](#8-measured)). Start with SFT.
+
 - [1. Using it](#1-using-it)
 - [2. One update, step by step](#2-one-update-step-by-step)
 - [3. The reward](#3-the-reward)
@@ -95,10 +98,12 @@ would not agree with that order, fix the reward before you train on it.
 
 ## 5. Starting from a fine-tuned model
 
-`--start RUN` continues from a finished run, and is the recommended way. SFT learns quickly
-from examples, and GRPO then polishes. In
+`--start RUN` continues from a finished run. If you have example answers, start this way: SFT learns
+faster from them than GRPO does alone. Whether GRPO then adds anything depends on what is
+left to learn. In
 [a study of small image-and-text models](https://arxiv.org/pdf/2512.12690v1) a 2-billion-parameter
-model scored 33.0 with SFT, 31.4 with GRPO alone and 34.7 with both.
+model scored 33.0 with SFT, 31.4 with GRPO alone and 34.7 with both. In our own test GRPO added
+nothing.
 
 The trap is the test. A question the first run trained on is no longer a fair test for the
 second. Every run remembers fingerprints of its questions, and the next one never tests on
@@ -126,17 +131,45 @@ Both are signs of a model that found out how to please the reward. The last word
 | Learning rate (`--lr`) | 5e-5 | The value in the example of that guide. Ten times lower than for SFT, because rewards are a noisy signal |
 | Length of training | 3 passes, at most 300 updates | Writing answers is the slow part; `--epochs` lifts the limit |
 | Pull back to the original model (KL) | none | TRL's default. A low learning rate and choosing the best checkpoint do that job |
-| Choosing the checkpoint | best average reward on up to 128 validation questions, 8 checks | The reward on training questions can rise while held-out answers get worse |
+| Choosing the checkpoint | best average reward on up to 128 validation questions, 8 checks; the model as it was before training counts too | The reward on training questions can rise while held-out answers get worse |
 
 Several GPUs share the answers of each update, as in SFT. A resumed run ends where an
 uninterrupted one would.
 
 ## 8. Measured
 
-**On a GPU: not measured yet.** [`examples/grpo_kaggle.ipynb`](../examples/grpo_kaggle.ipynb)
-compares Qwen3.5-2B with fine-tuning alone and with GRPO after it, with three seeds, on
-Kaggle's two T4s. The task is real: restaurant requests such as "cheap thai food near me", to be
-turned into JSON filters.
+**Qwen3.5-2B on Kaggle's two T4s.** The task is real: 3,000 restaurant requests such as "cheap thai
+food near me", to be turned into JSON filters. Three seeds, each with 300 other test requests
+([notebook](../examples/grpo_kaggle.ipynb)):
+
+| 900 test requests | reward (`json`) |
+|---|---|
+| original model | 0.159 |
+| original + 3 examples in prompt | 0.655 |
+| after SFT | 0.898 |
+| after SFT and 300 updates of GRPO | 0.896 |
+
+- **GRPO added nothing after SFT.** The difference is -0.002, 95% interval -0.009 to +0.006, and no
+  seed shows a clear gain. That is why it is labelled experimental.
+- **There was little left to gain.** After SFT the varied answers already earned 0.89 to 0.94 on
+  average. SFT had seen the right answer to every training request, the best case for SFT.
+- **It costs more.** About 29 minutes of training per run, against 10 to 11 for SFT.
+
+Two more runs, with one seed each, so take them as hints:
+
+| 300 test requests | reward | exact match |
+|---|---|---|
+| original + 3 examples in prompt | 0.674 | 18% |
+| GRPO alone, from the original model | 0.850 | 38% |
+| SFT | 0.898 | 64% |
+| SFT, then GRPO with a learning rate of 2e-4 | 0.782 | 35% |
+
+- **GRPO does learn from scores.** On its own it took the model from 0.155 to 0.850, clearly
+  better than examples in the prompt. The `json` reward compares with the example answers, so
+  this is not a test without them.
+- **A higher learning rate did damage.** At four times the default, validation fell from 0.90 to 0.76
+  by the first check and never recovered. mw saved the best of those checkpoints, although
+  the starting model was better. Now the starting model is a candidate too.
 
 **A tiny model on a CPU.** The same task with SmolLM2-135M and 400 training requests:
 
@@ -156,8 +189,11 @@ turned into JSON filters.
 ## 9. If the result is poor
 
 - **"Nothing was trained":** section 4 says which of the three cases you have.
-- **No clear difference:** normal when SFT already does well. Look at how often the scores differ
-  in `check`; below about a third there is little left to learn.
+- **No clear difference:** normal when SFT already does well. Look at the average reward in
+  `check`: in our test it was about 0.9 after SFT, and GRPO gained nothing although the scores
+  still differed for more than half of the questions.
+- **"Kept the model as it was before training":** no check beat the starting model. Try a lower
+  `--lr`, or accept that this reward has nothing more to teach it.
 - **The reward rises but the answers are worse:** the reward misses something. Add it, for
   example `--reward json,my_rewards.py:polite`.
 - **Answers are cut off:** raise `--max-new-tokens`.

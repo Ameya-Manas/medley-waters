@@ -205,6 +205,24 @@ class GrpoJob(Job):
         return float(np.mean(self.team.merge([self.reward(answer_text(self.chat, x), e) for x, e in zip(ids, mine)])))
 
     # ---- training -------------------------------------------------------------------------------
+    def train(self) -> None:
+        """The model as it was before training counts as a checkpoint too, "update 0" (FT-34)."""
+        import torch
+
+        before = self.tried["validation_reward_before"]
+        weights = {name: p.detach().cpu().clone() for name, p in self.model.named_parameters() if p.requires_grad}
+        super().train()
+        result = self.report["training"]
+        if result["best_validation_reward"] > before:
+            return
+        now = dict(self.model.named_parameters())
+        with torch.no_grad():
+            for name, saved in weights.items():
+                now[name].copy_(saved)
+        result.update({"best_update": 0, "best_validation_reward": before})
+        self.progress.write("train", f"No check beat the validation reward before training ({before:.4f}), so the model "
+                                     "stays as it was")
+
     def make_trainer(self, common: dict[str, Any], callbacks: list):
         os.environ.setdefault("TRL_EXPERIMENTAL_SILENCE", "1")  # `rollout_func` may change; pyproject pins trl < 2
         from datasets import Dataset

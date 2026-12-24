@@ -1350,7 +1350,8 @@ original model. It learns from example answers (supervised fine-tuning, SFT) or 
   used once. Up to 3 passes over the questions and at most 300 updates (`--epochs` lifts the
   limit; `--max-hours` plans only as many as fit), learning rate 5e-5, constant after a warm-up. Eight times per run the model answers
   up to 128 validation questions, greedily, and the checkpoint with the best average reward
-  is kept. There is no early stopping, because this average is noisy. FT-13 to FT-18, FT-26 and
+  is kept. The model as it was before training counts as update 0: when no check beats it, the
+  run MUST save it unchanged and say so. There is no early stopping, because this average is noisy. FT-13 to FT-18, FT-26 and
   FT-27 hold as for SFT. A question is left out when it leaves no room for the longest answer
   (`--max-new-tokens`; default from the answers in the data, 256 without answers).
 - **FT-35 Honest result.** The reward on held-out questions decides the verdict, unless

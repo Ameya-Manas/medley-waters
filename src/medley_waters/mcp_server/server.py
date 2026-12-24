@@ -856,10 +856,11 @@ def build_server(workspace: Workspace, *, max_jobs: int = 1, python: Optional[st
         max_hours: time budget. gpus: 'auto' uses all GPUs of this machine. system: system
         prompt. eval_data: own test examples. generate: test questions each model answers in
         writing (default 200). Defaults for the rest are good.
-        method 'grpo' learns from scores instead of examples: the model writes several answers
-        (samples, default 8) to each question and reward says which are good: 'json' (valid
+        method 'grpo' (experimental) learns from scores instead of examples: the model writes
+        several answers (samples, default 8) to each question and reward says which are good: 'json' (valid
         JSON with the right fields and values), 'exact_match', 'word_overlap', or several with
-        commas. It works best with start: the folder of a finished 'sft' run on the same data.
+        commas. Run 'sft' first when there are example answers, then pass its folder as start;
+        a gain on top of it is not certain.
         max_new_tokens: longest answer. resume: folder of an
         interrupted run to continue (then only max_hours and gpus may be given with it).
         For predicting a category or a number from table columns use train_model instead.

@@ -48,7 +48,7 @@ class Settings:
     model: Optional[str] = _opt(None, f"Hugging Face text-generation model with a chat template (default "
                                       f"{DEFAULT_MODEL_GPU}; {DEFAULT_MODEL_CPU} without a GPU)")
     method: str = _opt("sft", "sft learns from example answers; grpo tries several answers and learns from their "
-                              "scores (needs --reward); dpo is planned", choices=METHODS)
+                              "scores (experimental, needs --reward); dpo is planned", choices=METHODS)
     start: Optional[str] = _opt(None, "folder of a finished run to continue from, instead of the original model")
     reward: Optional[str] = _opt(None, "grpo: what makes an answer good. exact_match, word_overlap, json or your own "
                                        "FILE.py:FUNCTION, called as function(answer, row); several with commas, "

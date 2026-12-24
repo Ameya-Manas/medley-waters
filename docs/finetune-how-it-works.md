@@ -340,7 +340,7 @@ are likely to have the data for it, when it fits a free Kaggle GPU, and when
 
 | Method | What is different | In mw? |
 |---|---|---|
-| [GRPO](https://huggingface.co/papers/2402.03300) | Compares each answer with the average of its group, so no second model is needed | **Yes:** [`--method grpo`](grpo-how-it-works.md) |
+| [GRPO](https://huggingface.co/papers/2402.03300) | Compares each answer with the average of its group, so no second model is needed | **Yes, experimental:** [`--method grpo`](grpo-how-it-works.md). No gain after SFT in our GPU test |
 | [DAPO](https://huggingface.co/papers/2503.14476) | GRPO with every word weighted equally, and other fixes for stability | **Yes:** its loss is what `--method grpo` uses |
 | [Dr. GRPO](https://huggingface.co/papers/2503.20783) | Corrects the preference for short answers in another way | No: one fix is enough |
 | [GSPO](https://huggingface.co/papers/2507.18071), [SAPO](https://huggingface.co/papers/2511.20347), [VESPO](https://huggingface.co/papers/2602.10693) | Stay stable when the model has changed a lot since it wrote the answers | No: mw uses each answer once, right after it is written |

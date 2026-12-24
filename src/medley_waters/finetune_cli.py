@@ -7,6 +7,10 @@ import sys
 from typing import Any, Optional
 
 
+def _kept(training: dict[str, Any]) -> str:
+    return f"update {training['best_update']:,}" if training["best_update"] else "the model as it was before training"
+
+
 def _options(args) -> dict[str, Any]:
     """Only the options the user gave; Settings holds the defaults."""
     from dataclasses import fields
@@ -132,7 +136,7 @@ def cmd_train(args) -> int:
     how = f"trained with GRPO on {r['examples']['train']:,} questions" if r["method"] == "grpo" else (
         f"fine-tuned on {r['examples']['train']:,} examples")
     print(f"\n{r['base_model']} {how} in {duration(t['seconds'])}; "
-          f"stopped after {t['updates']:,} updates ({t['stopped_because']}), kept update {t['best_update']:,}")
+          f"stopped after {t['updates']:,} updates ({t['stopped_because']}), kept {_kept(t)}")
     if sum(r["tokens"]["left_out_too_long"].values()):
         print("Length limit" + _too_long(r["tokens"]) + f": {r['tokens']['max_length']:,} tokens")
     print_comparison(r["comparison"])
@@ -191,7 +195,7 @@ def cmd_info(args) -> int:
     print(f"data:      {i['data']['source'] or 'a table in memory'}; {i['data']['description']}")
     print(f"examples:  {i['examples']['train']:,} train, {i['examples']['valid']:,} validation, "
           f"{i['examples']['test']:,} test")
-    print(f"training:  {t['updates']:,} updates, best at {t['best_update']:,}, stopped: {t['stopped_because']}")
+    print(f"training:  {t['updates']:,} updates, kept {_kept(t)}, stopped: {t['stopped_because']}")
     print(f"hardware:  {_gpu_name(h)}, {h['precision']}" + (", 4-bit" if h["quantized"] else ""))
     print(f"model:     {i['merged'] or 'adapter only (needs ' + i['base_model'] + ')'}")
     print_comparison(i["comparison"])

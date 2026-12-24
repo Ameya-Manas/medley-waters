@@ -182,6 +182,23 @@ def test_ft34_a_resumed_run_ends_the_same(trained, work, half_trained, monkeypat
     assert resumed.report["comparison"]["scores"] == trained.report["comparison"]["scores"]
 
 
+def test_ft34_training_that_only_harms_keeps_the_starting_model(work, half_trained, capsys):
+    """A learning rate far too high breaks the model within a few updates."""
+    model = finetune.train(str(work / "orders.csv"), out=work / "harm", start=str(half_trained.folder), epochs=0.5,
+                           adapter_only=True, **{**GRPO, "lr": 0.05})
+    t, c = model.report["training"], model.report["comparison"]
+    before = t["tried_before"]["validation_reward_before"]
+    assert max(h["validation_reward"] for h in t["validation_history"]) < before
+    assert t["best_update"] == 0 and t["best_validation_reward"] == before
+    assert c["scores"]["tuned"] == c["scores"]["start"] and "kept that model unchanged" in c["advice"]
+    rows = [json.loads(x) for x in (model.folder / "test_answers.jsonl").read_text().splitlines()]
+    assert all(r["tuned"] == r["start"] for r in rows)
+    again = finetune.load(model.folder).evaluate(str(work / "orders.csv"), generate=16)  # from the saved adapter
+    assert again["scores"]["start"]["reward"] == again["scores"]["tuned"]["reward"]
+    assert main(["finetune", "info", str(model.folder)]) == 0
+    assert "as it was before training" in capsys.readouterr().out
+
+
 def test_ft34_a_time_budget_plans_fewer_updates(tmp_path):
     from medley_waters.finetune.hardware import Fit
 

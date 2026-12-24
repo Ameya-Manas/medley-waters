@@ -528,6 +528,9 @@ class Job:
         results[TUNED] = tuned
         test = self.held["test"]
         self.report["comparison"] = summarize(results, test, self.s.seed)
+        if self.report["training"]["best_update"] == 0:
+            self.report["comparison"]["advice"] += (" No checkpoint did better in validation than the model before this "
+                                                    "training, so mw kept that model unchanged.")
         self.report["examples_in_prompt"] = baseline.get("shots") or []
         self.report["generation"] = {"max_new_tokens": self.max_new}
         with open(self.folder / "test_answers.jsonl", "w", encoding="utf-8") as fh:
