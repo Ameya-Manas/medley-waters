@@ -1289,7 +1289,8 @@ original model. It learns from example answers (supervised fine-tuning, SFT), fr
   many, `0` the CPU. One process per GPU holds the whole model and they split each update
   between them, so batch size, learning rate and number of updates MUST stay those of one
   GPU (only a batch that does not divide evenly is rounded, and mw says so). The fit test
-  runs on each GPU and the smallest result counts; scoring is divided too. One process
+  runs on each GPU and the smallest result counts; scoring is divided too. Processes on one
+  machine load models in turn. One process
   writes files and progress. A problem in one process stops all of them with its message.
   Linux only: elsewhere `auto` means one GPU and a larger number is refused.
 - **FT-18 One prompt format.** Training, evaluation and prediction build prompts with the

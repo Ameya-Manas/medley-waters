@@ -483,6 +483,37 @@ def test_ft17_visible_gpus_follow_the_environment(monkeypatch):
     assert launch._visible_gpus() == 2
 
 
+def test_ft17_processes_load_models_in_turn(tiny_model, tmp_path, monkeypatch):
+    """Two at once broke the first run on a new machine: one checked downloaded GPU code while
+    the other one imported it. Threads stand in for processes; the lock treats them alike."""
+    import threading
+    import time
+
+    import huggingface_hub.constants
+    from transformers import AutoModelForCausalLM
+
+    from medley_waters.finetune.hardware import load_model, pick_precision
+
+    real, inside, seen, models = AutoModelForCausalLM.from_pretrained, [], [], []
+
+    def slow(*a, **k):
+        inside.append(1)
+        time.sleep(0.3)
+        seen.append(len(inside))
+        inside.pop()
+        return real(*a, **k)
+
+    monkeypatch.setattr(AutoModelForCausalLM, "from_pretrained", slow)
+    monkeypatch.setattr(huggingface_hub.constants, "HF_HUB_CACHE", str(tmp_path / "hub"))
+    threads = [threading.Thread(target=lambda: models.append(load_model(tiny_model, pick_precision("cpu")))) for _ in range(3)]
+    [t.start() for t in threads]
+    [t.join() for t in threads]
+    assert seen == [1, 1, 1] and len(models) == 3 and not models[0].training
+    (tmp_path / "file").write_text("")
+    monkeypatch.setattr(huggingface_hub.constants, "HF_HUB_CACHE", str(tmp_path / "file"))  # a cache that cannot be written
+    assert load_model(tiny_model, pick_precision("cpu"))
+
+
 def test_ft17_the_batch_is_shared_not_multiplied(monkeypatch):
     from medley_waters.finetune.team import Team
     from medley_waters.finetune.worker import effective_batch

@@ -6,8 +6,8 @@ that helps and what mw does. The rules are SPEC FT-37 to FT-41; the code is
 [`distill.py`](../src/medley_waters/finetune/distill.py). How LoRA, memory and the test work is in
 [the fine-tuning guide](finetune-how-it-works.md).
 
-**New:** so far measured only in one small trial on a CPU ([section 7](#7-measured)).
-[`examples/distill_kaggle.ipynb`](../examples/distill_kaggle.ipynb) repeats it with real models on free GPUs.
+In our test on two free Kaggle GPUs, 300 answers and a teacher made a small model about as good as the teacher
+itself, clearly better than the 300 answers alone ([section 7](#7-measured)).
 
 - [1. Using it](#1-using-it)
 - [2. When it helps](#2-when-it-helps)
@@ -40,7 +40,7 @@ The first command skips the rows without an answer. The third one lets the teach
 them, and tunes Qwen3.5-0.8B (or `--model NAME`) on your answers and the teacher's.
 
 `--teacher` can also be a model from Hugging Face that was never tuned on your task. It then sees three of
-your examples in its prompt. A tuned teacher is usually better, and faster because its prompts are short.
+your examples in its prompt. A tuned teacher was a little better in our test, and it is faster because its prompts are short.
 
 ## 2. When it helps
 
@@ -144,27 +144,48 @@ answer already written.
 
 ## 7. Measured
 
-One trial on a CPU with very small models (SmolLM2, 360 million parameters teaching 135 million), restaurant
-requests turned into JSON, 300 answers of our own, 800 questions without one, 300 test questions,
-one seed. The score is the `json` reward: 1 is perfect.
+**On GPUs** (two T4s, [`examples/distill_kaggle.ipynb`](../examples/distill_kaggle.ipynb)): restaurant requests turned into JSON.
+Qwen3.5-4B learned from 300 answers, wrote 3,000 more, and taught Qwen3.5-0.8B. Two seeds with different requests,
+1,199 test questions. The score is the `json` reward: 1 is perfect.
 
 | Model | Score | Against tuned directly (95% interval) |
 |---|---|---|
-| Tuned directly | 0.719 | |
-| Teacher | 0.774 | +0.055 (+0.028 to +0.084) |
-| **Copying the teacher's answers** | **0.752** | **+0.033 (+0.012 to +0.055)** |
-| Word-by-word corrections (reverse KL) | 0.728 | +0.009 (-0.012 to +0.030) |
-| Word-by-word corrections (forward KL) | 0.717 | -0.001 |
+| Original 0.8B | 0.009 | |
+| Original with 3 examples in the prompt | 0.593 | |
+| 0.8B tuned directly on the 300 answers | 0.722 | |
+| **0.8B distilled** | **0.864** | **+0.142 (+0.072 to +0.215)** |
+| The 4B teacher | 0.866 | +0.145 (+0.087 to +0.206) |
+| Word-by-word corrections, forward KL | 0.868 | +0.146 (+0.078 to +0.217) |
+| Word-by-word corrections, reverse KL | 0.851 | +0.130 (+0.048 to +0.214) |
 
-Copying closed about 60% of the gap. The corrections had fewer training steps (80 against 178), so this
-does not settle which is better. One seed and one task prove little.
+- **The gain is large but its size varies:** +0.204 with one seed and +0.080 with the other. Direct tuning
+  on 300 answers depends on luck (0.646 and 0.798); the distilled model was steadier (0.850 and 0.878).
+- **Corrections were not better than copying:** +0.004 (-0.004 to +0.012) and -0.012 (-0.029 to +0.004). They
+  need both models in memory (14.3 GB) and about 20 minutes on one GPU, so they stay out of mw.
+- **What real answers would give:** the 0.8B model tuned on 3,300 real answers scored 0.888. That was one run on other
+  test questions, so compare it only roughly.
+- **Speed:** 0.17 to 0.18 seconds per answer against 0.30 for the teacher, 16 questions at a time on one T4. That
+  is 1.7 times as fast, less than the difference in size suggests.
+- **Time:** 8 to 12 minutes to tune the teacher, then 26 to 33 minutes for the distillation run, direct tuning and all tests
+  included.
+- **An untuned teacher** with three examples in its prompt scored 0.84 and 0.81, against 0.87 and 0.90 after tuning
+  (only 50 questions each).
+
+A third seed was planned. It stopped in its first minute because of a mistake in mw, which is fixed: two processes loaded the
+same model at the same moment on a new machine.
+
+**On a CPU,** in an earlier trial with very small models (360 million parameters teaching 135 million, one
+seed, 300 test questions), direct tuning scored 0.719, copying 0.752 (+0.033, +0.012 to +0.055) and the teacher 0.774.
+
+This is one task with short answers and a teacher that was clearly ahead. On other tasks the gain can be smaller or zero, which is why every
+run compares with direct tuning.
 
 ## 8. The alternatives
 
 | Method | How the teacher helps | In mw? |
 |---|---|---|
 | **Copying its answers** (sequence-level distillation) | It writes, the small model imitates | **Yes.** Works with any two models, and you can read and correct what is taught |
-| [Word-by-word corrections](https://huggingface.co/papers/2306.13649) (on-policy distillation) | The small model writes, and the teacher says for every word how likely each alternative was | Not yet. It needs both models in memory with the same vocabulary. TRL has a trainer for it, which the notebook tests; it gets in if it beats copying |
+| [Word-by-word corrections](https://huggingface.co/papers/2306.13649) (on-policy distillation) | The small model writes, and the teacher says for every word how likely each alternative was | No: as good as copying in our test, not better ([section 7](#7-measured)). It needs both models in memory with the same vocabulary. TRL has a trainer for it, and the notebook shows how to use it |
 | Copying probabilities (forward or reverse KL on the teacher's answers) | Like copying, plus the teacher's second and third choices | No: the same limits as above. [A study](https://arxiv.org/pdf/2605.08737) found that forward KL also passes on rare mistakes of the teacher |
 | Several answers per question | The teacher answers with some randomness and the best or all are kept | No: needs a score to pick the best. With one, see [GRPO](grpo-how-it-works.md) |
 | A commercial model as the teacher | The same, through an API | No: the terms of OpenAI and Anthropic forbid using their answers to train competing models. Whatever wrote the answers in your file, check its terms first |
@@ -172,7 +193,7 @@ does not settle which is better. One seed and one task prove little.
 | Making the model itself smaller (pruning, 4-bit) | No teacher; fewer or shorter numbers | 4-bit for training only. For running, other tools do it well |
 
 In [a comparison on small models](https://arxiv.org/pdf/2609.35259) copying reached 73% and corrections 72%.
-Copying is simpler, so mw started there.
+Our own test says the same, and copying is simpler.
 
 Other fine-tuning methods are in [the main guide](finetune-how-it-works.md#11-the-alternatives).
 

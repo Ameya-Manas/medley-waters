@@ -353,8 +353,8 @@ are likely to have the data for it, when it fits a free Kaggle GPU, and when
 
 | Method | What is different | In mw? |
 |---|---|---|
-| Copying its answers | The stronger model answers your questions, and yours is fine-tuned on them | **Yes:** [`--method distill`](distill-how-it-works.md). In [a study of small models](https://arxiv.org/pdf/2609.35259) it did as well as the next one: 73% and 72% |
-| [On-policy distillation](https://huggingface.co/papers/2306.13649) | Your model writes, and the stronger one corrects every word choice | Not yet: it lost to copying in our small trial, and the [Kaggle notebook](../examples/distill_kaggle.ipynb) tests it on a GPU. In [the Qwen3 report](https://www.thinkingmachines.ai/blog/on-policy-distillation/) it beat reinforcement learning (74.4% against 67.6% on a maths test) with a tenth of the GPU hours |
+| Copying its answers | The stronger model answers your questions, and yours is fine-tuned on them | **Yes:** [`--method distill`](distill-how-it-works.md). In [a study of small models](https://arxiv.org/pdf/2609.35259) it did as well as the next one: 73% and 72%. So it did in our GPU test |
+| [On-policy distillation](https://huggingface.co/papers/2306.13649) | Your model writes, and the stronger one corrects every word choice | No: [not better than copying](distill-how-it-works.md#7-measured) in our GPU test, and it needs both models in memory. In [the Qwen3 report](https://www.thinkingmachines.ai/blog/on-policy-distillation/) it beat reinforcement learning (74.4% against 67.6% on a maths test) with a tenth of the GPU hours |
 | Self-distillation | The teacher is the same model with extra hints, such as the solution | No: [a study](https://arxiv.org/pdf/2609.39118) found that it helps only in narrow cases and can ruin a model |
 
 ### Learning from preferences
