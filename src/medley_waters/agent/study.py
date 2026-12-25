@@ -367,6 +367,7 @@ class Study:
         """Measure up to ``batch_size`` proposals and keep those that clearly help."""
         results, runnable = [], []
         for action in actions[: self.s.batch_size]:
+            action = dict(action) if isinstance(action, dict) else action
             r: dict[str, Any] = {"batch": self.batches + 1, "source": source, "action": action, "label": _label(action)}
             results.append(r)
             try:
@@ -374,6 +375,7 @@ class Study:
             except StudyError as exc:
                 r.update(verdict="invalid", note=str(exc))
                 continue
+            r["label"] = _label(action)
             if kind == "tune":
                 self.state["tune"] = True
                 r.update(verdict="noted", note="the final models are tuned for longer")
@@ -464,6 +466,8 @@ class Study:
                 raise StudyError("no columns would be left")
             return "change", {"drop": list(dict.fromkeys(cols))}
         name, text = str(action.get("name") or "").strip(), str(action.get("formula") or "")
+        text = self._spell_out(text, [t["action"] for t in self.tried] + same_batch)
+        action["formula"] = text
         if not name or "=" in name or "`" in name or len(name) > 60:
             raise StudyError("give the new column a short name")
         if name in self.X.columns or name == self.s.target or name in self.state["formulas"] or name in self.removed:
@@ -480,6 +484,19 @@ class Study:
         if v.nunique() < 2:
             raise StudyError("the new column has the same value in every row")
         return "change", {"formulas": {name: text}}
+
+    def _spell_out(self, text: str, actions: list) -> str:
+        """Models like to build on a column that they proposed a line earlier. Put its formula in
+        the place of its name, so that every idea stands on its own."""
+        import re
+
+        made = {str(a.get("name")): str(a.get("formula")) for a in actions
+                if isinstance(a, dict) and a.get("do") == "add_column"}
+        for name in [n for n in made if n and n not in self.columns]:
+            quoted = rf"`{re.escape(name)}`|(?<![\w`]){re.escape(name)}(?![\w`])"
+            if len(text) < 1000 and name not in made[name]:
+                text = re.sub(quoted, lambda _: f"({made[name]})", text)
+        return text
 
     def _formula_columns(self, name: str) -> list[str]:
         from ..data.formulas import Formula

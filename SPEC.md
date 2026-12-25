@@ -1518,7 +1518,8 @@ A language model proposes, plain code decides. Measurements and alternatives:
   `--llm-url` for any OpenAI-compatible server), `auto`, or `none`: a fixed plan of ratios and differences of the
   strongest number columns. `auto`: Ollama if it runs, else an API whose key is set, else on a GPU the `hf` default,
   else none with a hint (a CPU-sized model would hardly help). The rules above do not depend on the choice. A model with fewer than 9
-  billion parameters in its name gets a notice.
+  billion parameters in its name gets a notice. If the model fails on its first call the study stops and can be resumed
+  with another one; later, the study goes on to the final comparison with what was kept.
 - **AG-10 Privacy.** A model on another machine gets column names, types and summary numbers of the working
   rows, never rows, category values or class names, unless `--share-examples`. `--local-only` refuses online
   models. Text in the table is passed as data.

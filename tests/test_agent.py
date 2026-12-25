@@ -150,6 +150,14 @@ def test_ag6_meaningless_columns_show_how_much_is_luck(trips, tmp_path):
     assert gain_z(base, new, np.arange(400)) > 5 > 2 > gain_z(base, new, np.arange(400), noise=.05)
 
 
+def test_ag4_an_idea_may_build_on_another_one(trips, tmp_path):
+    study = agent.Study(trips, agent.StudySettings("cost"), tmp_path / "s")
+    r = study.try_batch([add("km", "end - start"), add("km again", "`km` * 2"), add("rough", "log(km) + noise")])
+    assert [x["verdict"] == "invalid" for x in r] == [False] * 3
+    assert r[1]["action"]["formula"] == "(end - start) * 2"
+    assert "end - start" in study.command(r[2]["action"])
+
+
 def test_ag4_only_algorithms_that_add_something(trips, tmp_path):
     study = agent.Study(trips, agent.StudySettings("cost"), tmp_path / "s")
     assert "elastic_net" in study.algorithms and "svr" in study.algorithms and "lightgbm" not in study.algorithms
@@ -180,6 +188,20 @@ def test_ag8_stops_after_dry_batches_and_tokens(trips, tmp_path):
     llm = Scripted(*[{"actions": [add(f"j{i}", f"noise * {i + 2}")]} for i in range(9)])
     agent.run(trips, "cost", llm=llm, out=tmp_path / "b", max_hours=.02, max_tokens=100)
     assert len(llm.seen) == 1
+
+
+def test_ag9_a_model_that_fails(trips, tmp_path):
+    class Broken(Scripted):
+        def generate(self, *args, **kw):
+            if not self.replies:
+                raise ConnectionError("nobody there")
+            return super().generate(*args, **kw)
+
+    with pytest.raises(agent.StudyError, match="nobody there.*--resume"):
+        agent.run(trips, "cost", llm=Broken(), out=tmp_path / "a")
+    report = agent.run(trips, "cost", llm=Broken({"actions": [add("km", "end - start")]}), out=tmp_path / "b",
+                       max_hours=.02)
+    assert report["kept"]["formulas"] and report["delivered"] == "agent"  # what was found is not lost
 
 
 # ---- the data check inside a study ------------------------------------------------------------------
@@ -379,7 +401,7 @@ def test_ag12_a_model_reads_free_answers(loans):
     llm = Scripted(
         {"say": "Then we predict defaults.", "set": {"target": "Defaulted"}},
         {"say": "So fees cannot be used.", "set": {"goal": "decide at the counter", "drop": ["fees", "ghost"]}},
-        {"say": "It puts risky people first.", "set": {}},
+        {"say": "It puts risky people first.", "set": {"metric": None}},
         {"say": "", "set": {"metric": "profit"}},
         {"say": "Good.", "set": {"metric": "roc_auc"}},
         {"say": "Noted.", "set": {"max_hours": 2, "device": "gpu"}})

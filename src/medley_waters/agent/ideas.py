@@ -9,7 +9,7 @@ from typing import Any, Callable, Optional
 import pandas as pd
 
 from .models import choose_llm, is_online, is_small, read_json
-from .study import Study, StudySettings
+from .study import Study, StudyError, StudySettings
 
 MAX_COLUMNS_SHOWN = 80
 REPLY_TOKENS = 1600
@@ -31,6 +31,7 @@ Reply with one JSON object and nothing else, compact, without extra spaces or li
 Rules:
 - Propose BATCH different actions, at least BATCH-2 of them add_column. Read the results of earlier ideas and build \
 on them. When nothing useful is left, reply with only {"actions": [{"do": "stop"}]}.
+- Never repeat an idea that is in the results, also not under another name.
 - {"do": "tune"} tunes the final model for longer. Use it at most once.
 - Formulas: only listed column names, numbers, + - * / ( ), ** with a number, comparisons (a < 5, city == "Pune"), \
 and, or, log(x), sqrt(x), abs(x), min(x, y), max(x, y). Put names with spaces or symbols in `backticks`. \
@@ -140,8 +141,10 @@ def fixed_plan(study: Study) -> list[dict]:
     out = []
     for i, a in enumerate(numbers):
         for b in numbers[i + 1:]:
-            out.append({"do": "add_column", "name": f"{a} per {b}", "formula": f"`{a}` / `{b}`"})
-            out.append({"do": "add_column", "name": f"{a} minus {b}", "formula": f"`{a}` - `{b}`"})
+            for word, sign in (("per", "/"), ("minus", "-")):
+                name = f"{a} {word} {b}"
+                name = name if len(name) <= 60 else f"{a[:24]} {word} {b[:24]} {len(out)}"
+                out.append({"do": "add_column", "name": name, "formula": f"`{a}` {sign} `{b}`"})
     weak = [c for c in sorted(strength, key=strength.get) if strength[c] < .01 and c in study.X_work.columns]
     if weak and len(weak) < study.X_work.shape[1] - 1:
         out.insert(study.s.batch_size - 1, {"do": "drop_columns", "columns": weak})
@@ -191,7 +194,15 @@ def run(data: pd.DataFrame, /, target: str, *, llm: Any = "auto", llm_url: Optio
         if llm is None:
             actions, found = fixed_plan(study), []
         else:
-            actions, found = propose(study, llm, share)
+            try:
+                actions, found = propose(study, llm, share)
+            except Exception as exc:
+                study.log("model_failed", error=str(exc)[:500])
+                if not study.tried:  # most likely a wrong name, key or address
+                    raise StudyError(f"{llm.name} does not answer: {exc}. Fix that, or choose another --llm, and go "
+                                     f"on with --resume {study.folder}") from exc
+                why = f"{llm.name} stopped answering ({str(exc)[:200]})"
+                break
         suspicions += [x for x in found if x["column"] not in {y["column"] for y in suspicions}]
         ideas = [a for a in actions if a.get("do") != "stop"]  # "stop" counts only when it stands alone
         if not ideas:
