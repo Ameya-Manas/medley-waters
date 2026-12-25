@@ -24,6 +24,7 @@ import pandas as pd
 KEEP_Z = 2.0             # gain in standard errors
 PLACEBOS = 8             # shuffled columns that show how much any new column moves the score
 MAX_ROWS = 20_000        # rows used to compare ideas
+SLOW_ROWS = 5_000        # kernel models are not offered above this
 FOLDS = 5
 TIME_BLOCKS = 40         # neighbouring rows in time count as one observation
 MIN_ROWS = 100
@@ -337,6 +338,18 @@ class Study:
         """Columns that an idea may use now."""
         return [c for c in self.X_work.columns if c not in self.state["drop"]] + list(self.state["formulas"])
 
+    @property
+    def algorithms(self) -> list[str]:
+        """What ``try_algorithm`` may add: neither what ``mw train`` compares by itself nor what
+        would take minutes at this size."""
+        from ..core import REGISTRY
+        from ..ray_backend.auto import SHORTLIST, loss_candidates
+
+        known = {a.name for a in REGISTRY.list(self.paradigm, available_only=True)}
+        slow = {"svc", "svr"} if len(self.X_ideas) > SLOW_ROWS else set()
+        return sorted(known - slow - {"text_transformer", "tabicl", "tabm"} - set(SHORTLIST[self.paradigm])
+                      - set(loss_candidates(self.profile)))
+
     def seconds(self) -> float:
         return self.spent + time.time() - self.started
 
@@ -431,11 +444,10 @@ class Study:
             return do, None
         if do == "try_algorithm":
             name = str(action.get("name") or "")
-            known = {a.name for a in REGISTRY.list(self.paradigm, available_only=True)} - {"text_transformer"}
-            if name not in known:
-                raise StudyError(f"unknown algorithm {name!r}; options: {', '.join(sorted(known))}")
-            if name == self.reference:
-                raise StudyError(f"{name} is already the model that compares the ideas")
+            if name not in self.algorithms:
+                if name in {a.name for a in REGISTRY.list(self.paradigm)}:
+                    raise StudyError(f"{name} is in the final comparison anyway, or too slow here")
+                raise StudyError(f"unknown algorithm {name!r}; options: {', '.join(self.algorithms)}")
             return "algorithm", name
         if do == "drop_columns":
             cols = action.get("columns")

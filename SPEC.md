@@ -1493,7 +1493,7 @@ A language model proposes, plain code decides. Measurements and alternatives:
   otherwise stratified at random. Descriptions, ideas, training and selection use the other rows
   only. The locked rows are scored once, at the end. A column that names the groups is not a feature.
 - **AG-4 A menu, not code.** The only actions are `add_column` (a formula, F-15), `drop_columns`,
-  `try_algorithm` (a registered one) and `tune` (tune the final model for longer); a reply with nothing but `stop`
+  `try_algorithm` (a registered one that `mw train` does not compare by itself; kernel models up to 5,000 rows) and `tune` (tune the final model for longer); a reply with nothing but `stop`
   ends the ideas. Anything else, a repeated idea, or a formula that uses the target is refused with a reason that the
   proposer sees. Text from a model is never executed.
 - **AG-5 Batches.** Up to 8 ideas at a time, each compared with the table so far on the same 5

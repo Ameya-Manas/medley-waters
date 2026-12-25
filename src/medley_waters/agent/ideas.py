@@ -35,6 +35,7 @@ on them. When nothing useful is left, reply with only {"actions": [{"do": "stop"
 - Formulas: only listed column names, numbers, + - * / ( ), ** with a number, comparisons (a < 5, city == "Pune"), \
 and, or, log(x), sqrt(x), abs(x), min(x, y), max(x, y). Put names with spaces or symbols in `backticks`. \
 A difference of two date columns is in days.
+- Combined values such as A/12/P and dates are already split into their parts by the program.
 - The target cannot be used.
 - suspicions: list a column only if its MEANING says that it is not known yet when the prediction is made. \
 Usually this list is empty.
@@ -95,17 +96,14 @@ def history(study: Study, last: int = 40) -> str:
 
 def propose(study: Study, llm, share_examples: bool) -> tuple[list[dict], list[dict]]:
     """One batch of actions, and columns that the model finds suspicious."""
-    from ..core import REGISTRY
-
     s = study.s
-    algorithms = sorted({a.name for a in REGISTRY.list(study.paradigm, available_only=True)}
-                        - {"text_transformer", study.reference})
     prompt = "\n\n".join(filter(None, [
         f"Goal: {s.goal}" if s.goal else "",
         describe_table(study, share_examples),
         f"Columns added so far: {', '.join(f'{k} = {v}' for k, v in study.state['formulas'].items())}"
         if study.state["formulas"] else "",
-        f"Algorithms to try: {', '.join(algorithms)}",
+        f"Algorithms to try (the usual boosted trees, forests and linear models are compared anyway): "
+        f"{', '.join(study.algorithms)}" if study.algorithms else "",
         history(study),
         f"Propose the next batch of {s.batch_size} actions as one JSON object."]))
     messages = [{"role": "user", "content": prompt}]

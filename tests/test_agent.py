@@ -150,6 +150,14 @@ def test_ag6_meaningless_columns_show_how_much_is_luck(trips, tmp_path):
     assert gain_z(base, new, np.arange(400)) > 5 > 2 > gain_z(base, new, np.arange(400), noise=.05)
 
 
+def test_ag4_only_algorithms_that_add_something(trips, tmp_path):
+    study = agent.Study(trips, agent.StudySettings("cost"), tmp_path / "s")
+    assert "elastic_net" in study.algorithms and "svr" in study.algorithms and "lightgbm" not in study.algorithms
+    r = study.try_batch([{"do": "try_algorithm", "name": n} for n in ("elastic_net", "xgboost", "magic")])
+    assert r[0]["verdict"] in ("added to the final comparison", "clearly worse")
+    assert "anyway" in r[1]["note"] and "unknown algorithm" in r[2]["note"]
+
+
 def test_ag8_continues_after_an_interruption(trips, tmp_path):
     s = agent.StudySettings("cost", max_batches=3)
     first = agent.Study(trips, s, tmp_path / "s")
