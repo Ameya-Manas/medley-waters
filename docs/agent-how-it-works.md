@@ -3,7 +3,7 @@
 Point it at a table. It asks what you need, checks the data, tries the ideas of a language model, and tells you
 whether they beat plain `mw train`. The language model only *proposes*. Plain code measures, decides and
 writes the report. This page explains why, how to choose a model (also for a PC with 16 GB of memory), what we
-measured, and what else could have been done. The rules are SPEC AG-1 to AG-12; the code is in
+measured, and what else could have been done. The rules are SPEC AG-1 to AG-14; the code is in
 [`agent/`](../src/medley_waters/agent/).
 
 **The ideas part is experimental** ([section 5](#5-measured)). The checks, the locked test and the comparison are not.
@@ -15,6 +15,7 @@ measured, and what else could have been done. The rules are SPEC AG-1 to AG-12; 
 - [5. Measured](#5-measured)
 - [6. The alternatives](#6-the-alternatives)
 - [7. What it cannot do yet](#7-what-it-cannot-do-yet)
+- [8. Bring your own assistant](#8-bring-your-own-assistant), or your own ideas
 
 ---
 
@@ -43,8 +44,8 @@ The result is a folder:
 | `log.jsonl` | one line per step, for a UI or for you |
 | `study.json` | the state, for `--resume` |
 
-In Python: `agent.run(df, "defaulted", llm="ollama:qwen3.5:9b")`. To bring your own ideas, use
-`agent.Study` and call `try_batch` and `finish`; the same rules apply to you.
+In Python: `agent.run(df, "defaulted", llm="ollama:qwen3.5:9b")`. Ideas can also come from Claude, Cursor or VS Code,
+or from you: see [section 8](#8-bring-your-own-assistant).
 
 ## 2. What happens, step by step
 
@@ -195,4 +196,48 @@ Not measured: tables with hidden column names, larger open models, more than two
   not on the menu.
 - A single locked test has luck of its own. On small tables its interval is wide, and the report shows it.
 - One locked test cannot be used twice. If you change your mind after reading the report and run again on the same table,
-  the new test is no longer unseen.
+  the new test is no longer unseen. The report of the second study says so.
+
+## 8. Bring your own assistant
+
+If you use Claude, Cursor or VS Code, you already have a strong model. Add mw to it once
+([how](../README.md#use-it-from-claude-or-another-ai-agent-mcp)) and ask for a study in your own words. It needs no API key and no
+model on your machine. The assistant gets four tools:
+
+| Tool | What it does |
+|---|---|
+| `study_start` | checks the data, puts open questions to you, locks a fifth of the rows away, describes the table |
+| `study_try` | measures up to eight ideas and says which were kept, and how sure that is |
+| `study_finish` | the two final trainings and the locked test, once |
+| `study_info` | where a study stands, for example to go on tomorrow |
+
+The same steps work without any assistant, with your own ideas:
+
+```bash
+mw study start loans.csv -t defaulted              # asks what the data check wants to know
+mw study try mw-models/study-defaulted-20261226-101500 --add "burden = loan / income" --drop branch
+mw study finish mw-models/study-defaulted-20261226-101500
+```
+
+**What the assistant cannot do.** It proposes from the same short menu, and the rules of sections 2 and 3 are in plain code on
+your machine. It sees results for the working rows only. After `study_finish` has begun, no further idea is measured.
+And the questions of the data check go to *you*: Claude shows them as a form
+([elicitation](https://claude.com/changelog/mcp-elicitation)). A program that has no forms gets them as text with the
+request to ask you, and the report then says "the user, through an assistant".
+
+**What it still can do.** An assistant that may read your files, such as Claude Code, can open the table and look at every row, the
+locked ones too. The study protects you from honest mistakes, not from an assistant that goes looking. It can also start
+a second study after it has read the report of the first. That is not refused, because you may have a good reason, but the new report
+says that the test is no longer quite unseen.
+
+**What leaves your machine.** The assistant's model gets the column names, types, summary numbers and results. Example values only
+if it asks for them with `share_examples`, which its instructions tie to your consent.
+
+TRIAL_SECTION
+
+| Alternative | Why it is not used |
+|---|---|
+| One tool that runs the whole study with mw's own language model | that is `mw agent`; here the point is to use the model you already have |
+| The server asks the assistant's model for ideas ("sampling" in MCP) | one loop would do, but few programs ever supported it, and MCP has [marked it for removal](https://modelcontextprotocol.io/seps/2577-deprecate-roots-sampling-and-logging) |
+| One long-lived process per study | saves about 8 seconds per step; but it holds memory for as long as you think, and is lost when the program closes |
+| The assistant writes Python in its own sandbox | more freedom, and nobody checks the rules; see [section 6](#6-the-alternatives) |

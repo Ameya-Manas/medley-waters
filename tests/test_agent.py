@@ -426,6 +426,95 @@ def test_ag12_names_are_forgiving(loans):
     assert [c._column(x) for x in ("loan_status", "`Loan Status`", "loan statsu", "status")] == ["Loan Status"] * 3 + [None]
 
 
+# ---- a study in steps ------------------------------------------------------------------------------------------
+def test_ag13_open_questions_stop_the_start(loans, tmp_path):
+    settings = agent.StudySettings("defaulted")
+    with pytest.raises(agent.OpenQuestions) as e:
+        agent.Study(loans, settings, tmp_path / "a", answers={})
+    assert [q["id"] for q in e.value.questions] == ["leak:fees"] and e.value.questions[0]["not_known"] == "leave out fees"
+    assert not (tmp_path / "a").exists()
+    s = agent.Study(loans, settings, tmp_path / "a", answers={"leak:fees": True}, answered_by="Dana")
+    assert "fees" in s.X.columns and s.decisions[0]["by"] == "Dana"
+    s = agent.Study(loans, settings, tmp_path / "b", answers={"leak:fees": None}, answered_by="Dana")
+    assert "fees" not in s.X.columns and s.decisions[0]["by"] == "assumed"
+    s = agent.Study(loans, settings, tmp_path / "c", answers={}, careful=True)
+    assert "fees" not in s.X.columns and s.decisions[0]["by"] == "assumed"
+    with pytest.raises(agent.StudyError, match="no question leak:age"):
+        agent.Study(loans, settings, tmp_path / "d", answers={"leak:fees": True, "leak:age": True})
+
+
+def test_ag13_the_view_says_nothing_about_the_locked_rows(trips, tmp_path):
+    s = agent.Study(trips, agent.StudySettings("cost"), tmp_path / "s")
+    s.try_batch([add("km", "end - start"), add("cheat", "cost * 2")])
+    view = s.view()
+    assert view["locked"] == {"rows": 180, "split": "at random"} and view["left"]["batches"] == 4
+    assert view["tried"][0]["verdict"] == "kept" and view["tried"][0]["error_change_pct"] < 0
+    assert "note" in view["tried"][1] and "720 rows" in view["table"] and "Pune" not in view["table"]
+    assert "Pune" in s.view(share_examples=True)["table"]
+
+
+def test_ag13_no_ideas_once_the_test_was_started(trips, tmp_path, monkeypatch):
+    s = agent.Study(trips, agent.StudySettings("cost", max_hours=.02), tmp_path / "s")
+    monkeypatch.setattr(s, "_open_test", lambda models: 1 / 0)  # a crash in the middle of the end
+    with pytest.raises(ZeroDivisionError):
+        s.finish()
+    again = agent.Study(trips, s.s, tmp_path / "s", resume=True)
+    assert "final test" in again.over()
+    with pytest.raises(agent.StudyError, match="no more ideas"):
+        again.try_batch([add("km", "end - start")])
+    assert again.finish()["delivered"] == "plain"
+
+
+def test_ag8_a_step_does_not_repeat_the_check(trips, tmp_path, monkeypatch):
+    from medley_waters.data import checks
+
+    first = agent.Study(trips, agent.StudySettings("cost"), tmp_path / "s")
+    monkeypatch.setattr(checks, "check_data", lambda *a, **kw: 1 / 0)
+    again = agent.Study(trips, first.s, tmp_path / "s", resume=True)
+    assert again.check == first.check and (again.base == first.base).all()
+    np.save(tmp_path / "s" / "base.npy", first.base * 2)  # left over from a crash: measured again
+    assert np.allclose(agent.Study(trips, first.s, tmp_path / "s", resume=True).base, first.base)
+
+
+def test_ag14_a_second_study_of_the_same_table_says_so(finished, trips):
+    _, out, *_ = finished
+    s = agent.Study(trips, agent.StudySettings("cost", max_hours=.02), out.parent / "second")
+    assert s.tested_before == 1
+    report = s.finish()
+    assert "already tested in 1 earlier study" in (out.parent / "second" / "report.md").read_text(encoding="utf-8")
+    assert report["tested_before"] == 1
+    assert agent.Study(trips.head(800), agent.StudySettings("cost"), out.parent / "third").tested_before == 0
+
+
+def test_mw_study_commands(loans, tmp_path, capsys):
+    from medley_waters.cli import main
+
+    loans.to_csv(tmp_path / "loans.csv", index=False)
+    data, study = str(tmp_path / "loans.csv"), str(tmp_path / "s")
+    start = ["study", "start", data, "-t", "defaulted", "-o", study, "--max-hours", ".02"]
+    assert main(start) == 2
+    assert '--answer "leak:fees=yes"' in capsys.readouterr().out
+    assert main([*start, "--answer", "leak:fees=perhaps"]) == 1 and "yes, no or unknown" in capsys.readouterr().err
+    assert main([*start, "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["status"] == "needs_answers"
+    assert main([*start, "--answer", "leak:fees=no", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["left_out"] == ["fees"]
+
+    assert main(["study", "try", study]) == 1 and "Which ideas?" in capsys.readouterr().err
+    assert main(["study", "try", study, *["--add=a = age * 2"] * 9]) == 1 and "9 ideas at once" in capsys.readouterr().err
+    assert main(["study", "try", study, "--add", "burden = loan / income", "--drop", "age", "--tune"]) == 0
+    out = capsys.readouterr().out
+    assert "burden = loan / income" in out and "without age" in out and "Batches left: 4" in out
+    (tmp_path / "ideas.json").write_text(json.dumps([add("x", "fees * 2")]))
+    assert main(["study", "try", study, "--ideas", str(tmp_path / "ideas.json"), "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["results"][0]["verdict"] == "invalid"
+    assert main(["study", "finish", study, "--json"]) == 0
+    assert "verdict" in json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+    assert set(np.ravel(mw.load(tmp_path / "s" / "model").predict(loans.head(40)))) <= {"Yes", "No"}
+    assert main(["study", "finish", study]) == 1 and "is finished" in capsys.readouterr().err
+    assert main(["study", "try", str(tmp_path), "--tune"]) == 1 and "holds no study" in capsys.readouterr().err
+
+
 # ---- the command ----------------------------------------------------------------------------------------------
 def test_mw_agent_command(loans, tmp_path, capsys, monkeypatch):
     from medley_waters import agent_cli

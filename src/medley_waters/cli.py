@@ -3,6 +3,7 @@
     mw train  DATA --target COL [--task regression|classification] [--tune-threshold]
     mw check  DATA --target COL      leaks, repeated people or things, time order (SPEC DC)
     mw agent  DATA                   a language model proposes, plain code decides (SPEC AG)
+    mw study start|try|finish        the same study in steps, with your own ideas (SPEC AG)
     mw predict MODEL DATA [-o predictions.csv]
     mw serve  MODEL [--port 8000]
     mw info   MODEL
@@ -763,6 +764,10 @@ def build_parser() -> argparse.ArgumentParser:
     from .agent_cli import add_agent_parser
 
     add_agent_parser(sub)
+
+    from .study_cli import add_study_parser
+
+    add_study_parser(sub)
 
     from .rag_cli import add_rag_parser
 

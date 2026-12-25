@@ -22,7 +22,14 @@ def summary(r: dict[str, Any]) -> list[str]:
     out.append(f"  plain mw train       {number(t['plain']):>9}   (95%: {span(t['plain_interval'])})")
     if "difference" in t:
         out.append(f"  gain                 {number(t['difference']):>9}   (95%: {span(t['difference_interval'])})")
+    if r.get("tested_before"):
+        out.append(tested_before(r["tested_before"]))
     return out
+
+
+def tested_before(n: int) -> str:
+    return (f"This table was already tested in {n} earlier stud{'y' if n == 1 else 'ies'} in the same folder. If their "
+            "reports led to this one, its locked test is no longer quite unseen, and the scores may be a little too good.")
 
 
 def assumptions(r: dict[str, Any]) -> list[str]:
@@ -31,7 +38,7 @@ def assumptions(r: dict[str, Any]) -> list[str]:
         if d["by"] != "assumed":
             continue
         undo = f" If you do know it in time: --keep {','.join(d['drop'])}" if d["action"].startswith("left out") else ""
-        out.append(f"{d['finding']}. {d['question'] or ''} You were not asked, so: {d['action']}.{undo}")
+        out.append(f"{d['finding']}. {d['question'] or ''} Nobody answered this, so: {d['action']}.{undo}")
     return out
 
 
@@ -42,6 +49,8 @@ def markdown(r: dict[str, Any]) -> str:
         out += [f"Goal: {r['goal']}", ""]
     out += [f"{r['rows']:,} rows, {r['task']}, measured by {t['metric']} "
             f"({'higher' if t['higher_is_better'] else 'lower'} is better).", ""]
+    if r.get("tested_before"):
+        out += [tested_before(r["tested_before"]), ""]
     if assumptions(r):
         out += ["## What was assumed", "", *[f"- {a}" for a in assumptions(r)], ""]
     if r["notes"]:
@@ -80,6 +89,8 @@ def markdown(r: dict[str, Any]) -> str:
         u = r["llm"]
         out += [f"Ideas came from {u['model']} ({u['calls']} calls, {u['input_tokens'] + u['output_tokens']:,} tokens"
                 + (", online" if u["online"] else ", on this machine") + ").", ""]
+    elif any(e["source"] == "assistant" for e in r["experiments"]):
+        out += ["Ideas came from an assistant, through `mw mcp`.", ""]
     return "\n".join(out)
 
 

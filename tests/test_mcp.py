@@ -25,7 +25,8 @@ FAST_RAG = {"embedding.model": "hashing", "retrieval.reranker": None, "llm.provi
 EXPECTED_TOOLS = {"workspace_info", "rag_search", "rag_ask", "rag_index_info", "rag_index",
                   "list_algorithms", "check_data", "train_model", "predict", "explain", "list_models",
                   "model_info", "job_status", "list_jobs", "cancel_job", "recommend_train", "recommend",
-                  "finetune_check", "finetune_train", "finetune_predict"}
+                  "finetune_check", "finetune_train", "finetune_predict",
+                  "study_start", "study_try", "study_finish", "study_info"}
 
 
 @pytest.fixture(scope="module")
@@ -259,6 +260,94 @@ def test_p8_check_data_before_training(server, root, tmp_path_factory):
     outside.write_text("a,b\n1,2\n")
     assert call(server, "check_data", {"data": str(outside), "target": "b"}).is_error
     assert call(server, "check_data", {"data": "left.csv", "target": "left", "new_data": str(outside)}).is_error
+
+
+def done(server, out):
+    """The result of a job, however long it takes."""
+    while out["status"] in ("queued", "running"):
+        out = ok(call(server, "job_status", {"job_id": out["id"], "wait_seconds": 120}))
+    assert out["status"] == "succeeded", out
+    return out["result"]
+
+
+def test_ag13_a_study_through_the_tools(server, root, tmp_path_factory):
+    import numpy as np
+    import pandas as pd
+
+    r = np.random.default_rng(0)
+    start, km = r.uniform(0, 5000, 500).round(1), r.uniform(1, 40, 500).round(1)
+    cost = 3 * km + r.normal(0, 3, 500)
+    pd.DataFrame({"start": start, "end": start + km, "city": r.choice(["Pune", "Delhi"], 500),
+                  "invoice": cost * 1.18, "cost": cost}).to_csv(root / "trips.csv", index=False)
+    args = {"data": "trips.csv", "target": "cost", "max_hours": 0.01, "neural": "off", "out": "mw-models/trips"}
+    asked = done(server, ok(call(server, "study_start", args)))
+    assert asked["status"] == "needs_answers" and asked["questions"][0]["id"].endswith(":invoice")
+    assert not (root / "mw-models" / "trips").exists()
+    begun = done(server, ok(call(server, "study_start", {**args, "answers": {asked["questions"][0]["id"]: "no"}})))
+    assert begun["status"] == "ready" and begun["left_out"] == ["invoice"] and "Pune" not in begun["table"]
+    assert begun["decisions"][0]["by"] == "the user, through an assistant"
+
+    r = call(server, "study_try", {"study": "trips", "ideas": [{"do": "tune"}] * 9})
+    assert r.is_error and "1 to 8" in r.content[0].text
+    assert call(server, "study_try", {"study": "trips", "ideas": [{"do": "run_code"}]}).is_error
+    assert call(server, "study_try", {"study": "docs", "ideas": [{"do": "tune"}]}).is_error
+    r = call(server, "predict", {"model": "trips", "data": "trips.csv"})
+    assert r.is_error and "study_finish" in r.content[0].text
+    tried = done(server, ok(call(server, "study_try", {"study": "trips", "ideas": [
+        {"do": "add_column", "name": "km", "formula": "end - start"},
+        {"do": "add_column", "name": "cheat", "formula": "invoice / 1.18"}]})))
+    assert [x["verdict"] for x in tried["results"]] == ["kept", "invalid"]
+    assert ok(call(server, "study_info", {"study": "trips"}))["batches_left"] == 4
+
+    end = done(server, ok(call(server, "study_finish", {"study": "trips"})))
+    assert end["delivered"] == "the model with the kept ideas" and end["test"]["difference_interval"][0] > 0
+    r = call(server, "study_try", {"study": "trips", "ideas": [{"do": "tune"}]})
+    assert r.is_error and "finished" in r.content[0].text
+    info = ok(call(server, "study_info", {"study": "trips"}))
+    assert info["status"] == "finished" and info["result"]["verdict"] == end["verdict"]
+    assert any(m["name"] == "trips" and m["verdict"] for m in ok(call(server, "list_models")))
+    assert done(server, ok(call(server, "predict", {"model": "trips", "data": "trips.csv"})))["rows"] == 500
+
+    # A study folder from elsewhere cannot make the server read outside its folders
+    outside = tmp_path_factory.mktemp("elsewhere") / "x.csv"
+    outside.write_text("a,b\n1,2\n")
+    (root / "mw-models" / "foreign").mkdir()
+    (root / "mw-models" / "foreign" / "study.json").write_text(json.dumps({"settings": {"data": str(outside)}}))
+    for tool, more in (("study_try", {"ideas": [{"do": "tune"}]}), ("study_finish", {})):
+        r = call(server, tool, {"study": "foreign", **more})
+        assert r.is_error and "outside" in r.content[0].text
+
+
+@pytest.mark.parametrize("mode", ["auto", "legacy"])  # protocols since 2026-07-28, and before
+def test_ag13_the_user_answers_in_a_form(server, root, mode):
+    """A client with forms: the question goes to the user, not to the assistant."""
+    import numpy as np
+    import pandas as pd
+    from mcp.types import ElicitResult
+
+    r = np.random.default_rng(0)
+    y = r.integers(0, 2, 300)
+    pd.DataFrame({"x": r.normal(size=300) + y, "refund": y * r.uniform(5, 9, 300), "left": y}).to_csv(
+        root / "form.csv", index=False)
+    seen = []
+
+    def start(action, content):
+        async def user(ctx, params):
+            seen.append(params)
+            return ElicitResult(action=action, content=content)
+
+        async def go():
+            async with Client(server, elicitation_callback=user, mode=mode) as c:
+                return await c.call_tool("study_start", {"data": "form.csv", "target": "left", "wait_seconds": 200,
+                                                          "out": f"mw-models/form-{mode}"})
+
+        return ok(asyncio.run(go()))["result"]
+
+    assert start("decline", None)["status"] == "needs_answers" and len(seen) == 1
+    begun = start("accept", {"q0": "no"})
+    field = seen[-1].requested_schema["properties"]["q0"]
+    assert "refund already known" in field["title"] and field["enum"] == ["yes", "no", "unknown"]
+    assert begun["status"] == "ready" and begun["left_out"] == ["refund"] and begun["decisions"][0]["by"] == "you"
 
 
 def test_p6_predict_writes_file_with_summary(server, trained):

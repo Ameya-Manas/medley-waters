@@ -14,7 +14,7 @@ from __future__ import annotations
 
 from .ideas import run
 from .models import choose_llm, is_online
-from .study import Study, StudyError, StudySettings
+from .study import OpenQuestions, Study, StudyError, StudySettings
 from .talk import Conversation
 
-__all__ = ["Conversation", "Study", "StudyError", "StudySettings", "choose_llm", "is_online", "run"]
+__all__ = ["Conversation", "OpenQuestions", "Study", "StudyError", "StudySettings", "choose_llm", "is_online", "run"]
