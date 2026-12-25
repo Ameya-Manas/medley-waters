@@ -145,34 +145,34 @@ answer already written.
 ## 7. Measured
 
 **On GPUs** (two T4s, [`examples/distill_kaggle.ipynb`](../examples/distill_kaggle.ipynb)): restaurant requests turned into JSON.
-Qwen3.5-4B learned from 300 answers, wrote 3,000 more, and taught Qwen3.5-0.8B. Two seeds with different requests,
-1,199 test questions. The score is the `json` reward: 1 is perfect.
+Qwen3.5-4B learned from 300 answers, wrote 3,000 more, and taught Qwen3.5-0.8B. Three seeds with different requests,
+1,799 test questions. The score is the `json` reward: 1 is perfect.
 
 | Model | Score | Against tuned directly (95% interval) |
 |---|---|---|
 | Original 0.8B | 0.009 | |
-| Original with 3 examples in the prompt | 0.593 | |
-| 0.8B tuned directly on the 300 answers | 0.722 | |
-| **0.8B distilled** | **0.864** | **+0.142 (+0.072 to +0.215)** |
-| The 4B teacher | 0.866 | +0.145 (+0.087 to +0.206) |
-| Word-by-word corrections, forward KL | 0.868 | +0.146 (+0.078 to +0.217) |
-| Word-by-word corrections, reverse KL | 0.851 | +0.130 (+0.048 to +0.214) |
+| Original with 3 examples in the prompt | 0.607 | |
+| 0.8B tuned directly on the 300 answers | 0.739 | |
+| **0.8B distilled** | **0.866** | **+0.128 (+0.080 to +0.199)** |
+| The 4B teacher | 0.863 | +0.125 (+0.083 to +0.192) |
+| Word-by-word corrections, forward KL | 0.863 | +0.125 (+0.077 to +0.205) |
+| Word-by-word corrections, reverse KL | 0.847 | +0.108 (+0.053 to +0.200) |
 
-- **The gain is large but its size varies:** +0.204 with one seed and +0.080 with the other. Direct tuning
-  on 300 answers depends on luck (0.646 and 0.798); the distilled model was steadier (0.850 and 0.878).
-- **Corrections were not better than copying:** +0.004 (-0.004 to +0.012) and -0.012 (-0.029 to +0.004). They
+The intervals count the differences between seeds as well as between questions. They are approximate, because the third seed
+ran on another day and was added from its summary.
+
+- **The gain is large but its size varies:** +0.100, +0.204 and +0.080 with the three seeds. Direct tuning
+  on 300 answers depends on luck (0.646 to 0.798); the distilled model was steadier (0.850 to 0.878).
+- **Corrections were not better than copying:** -0.003 (-0.018 to +0.009) and -0.020 (-0.035 to -0.002). They
   need both models in memory (14.3 GB) and about 20 minutes on one GPU, so they stay out of mw.
-- **What real answers would give:** the 0.8B model tuned on 3,300 real answers scored 0.888. That was one run on other
-  test questions, so compare it only roughly.
+- **What real answers would give:** the 0.8B model tuned on 3,300 real answers scored 0.888, on the same test questions where
+  the distilled one scored 0.872. That is one seed.
 - **Speed:** 0.17 to 0.18 seconds per answer against 0.30 for the teacher, 16 questions at a time on one T4. That
   is 1.7 times as fast, less than the difference in size suggests.
-- **Time:** 8 to 12 minutes to tune the teacher, then 26 to 33 minutes for the distillation run, direct tuning and all tests
+- **Time:** 8 to 13 minutes to tune the teacher, then 26 to 33 minutes for the distillation run, direct tuning and all tests
   included.
-- **An untuned teacher** with three examples in its prompt scored 0.84 and 0.81, against 0.87 and 0.90 after tuning
+- **An untuned teacher** with three examples in its prompt scored 0.78, 0.84 and 0.81, against 0.81, 0.87 and 0.90 after tuning
   (only 50 questions each).
-
-A third seed was planned. It stopped in its first minute because of a mistake in mw, which is fixed: two processes loaded the
-same model at the same moment on a new machine.
 
 **On a CPU,** in an earlier trial with very small models (360 million parameters teaching 135 million, one
 seed, 300 test questions), direct tuning scored 0.719, copying 0.752 (+0.033, +0.012 to +0.055) and the teacher 0.774.
