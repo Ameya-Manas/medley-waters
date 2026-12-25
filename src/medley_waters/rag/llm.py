@@ -177,6 +177,9 @@ class LLM:
     def generate(self, system: str, messages: list[dict[str, str]], max_tokens: int = 1024) -> Generation:
         raise NotImplementedError  # pragma: no cover
 
+    def unload(self) -> None:
+        """Give a local model's memory back; the next call loads it again. Nothing for an API."""
+
 
 def plain_messages(messages: list[dict]) -> list[dict]:
     """Tool turns written as ordinary text, for a model that was not given tools."""
@@ -271,6 +274,22 @@ class OllamaLLM(LLM):
         text = "\n".join(b.get("text", "") for b in m["content"] if b.get("type") == "text")
         return {"role": m["role"], "content": text, **({"images": images} if images else {})}
 
+    def unload(self) -> None:
+        try:
+            req = urllib.request.Request(self.base + "/api/generate", headers={"Content-Type": "application/json"},
+                                         data=json.dumps({"model": self.model, "keep_alive": 0}).encode("utf-8"))
+            urllib.request.urlopen(req, timeout=10).close()
+        except (urllib.error.URLError, OSError):  # it also leaves by itself after a while
+            pass
+
+    def _context(self, characters: int, max_tokens: int) -> Optional[int]:
+        """Ollama cuts a long prompt silently at 4,096 tokens (its default below 24 GB of GPU
+        memory), so ask for more when needed. Never less than before: a change reloads the model."""
+        need = characters // 3 + max_tokens
+        size = next((n for n in (4096, 8192, 16384, 32768, 65536) if n >= need), 131072)
+        self._num_ctx = max(size, getattr(self, "_num_ctx", 4096))
+        return self._num_ctx if self._num_ctx > 4096 else None
+
     def _post(self, body: dict) -> dict:
         req = urllib.request.Request(self.base + "/api/chat", data=json.dumps(body).encode("utf-8"),
                                      headers={"Content-Type": "application/json"})
@@ -288,6 +307,10 @@ class OllamaLLM(LLM):
             "options": {"temperature": self.temperature, "num_predict": max_tokens}}
         if use_tools:
             body["tools"] = [{"type": "function", "function": t} for t in tools]
+        context = self._context(sum(len(str(m.get("content"))) for m in body["messages"])
+                                + len(json.dumps(body.get("tools") or "")), max_tokens)
+        if context:
+            body["options"]["num_ctx"] = context
         if getattr(self, "_think_off", True):
             body["think"] = False  # thinking models (Qwen3.5) answer directly; Q-35
         while True:
@@ -353,6 +376,18 @@ class HFLLM(LLM):
             out["tool_calls"] = [{"type": "function", "function": {"name": c["name"], "arguments": c["arguments"]}}
                                  for c in m["tool_calls"]]
         return out
+
+    def unload(self) -> None:
+        import gc
+
+        with _HF_LOCK:
+            found = _HF.pop((self.model, self.device), None) is not None
+        if found:
+            gc.collect()
+            if self.device == "cuda":
+                import torch
+
+                torch.cuda.empty_cache()
 
     def _load(self):
         key = (self.model, self.device)
@@ -607,9 +642,19 @@ class OpenAILLM(LLM):
         if tools:
             kwargs["tools"] = [{"type": "function", "function": t} for t in tools]
             kwargs["tool_choice"] = "none" if tool_choice == "none" else "auto"
-        resp = self.client.chat.completions.create(
-            model=self.model, messages=[{"role": "system", "content": system}] + messages,
-            max_completion_tokens=max(max_tokens, 2048) if not self.base_url else max_tokens, **kwargs)
+        kwargs.update(model=self.model, messages=[{"role": "system", "content": system}] + messages,
+                      max_completion_tokens=max(max_tokens, 2048) if not self.base_url else max_tokens)
+        if self.base_url and getattr(self, "_think_off", True):  # vLLM, llama.cpp, SGLang; as with Ollama (Q-35)
+            try:
+                resp = self.client.chat.completions.create(
+                    **kwargs, extra_body={"chat_template_kwargs": {"enable_thinking": False}})
+            except Exception as exc:
+                if getattr(exc, "status_code", None) not in (400, 422):
+                    raise
+                self._think_off = False  # a server that does not know the setting
+                resp = self.client.chat.completions.create(**kwargs)
+        else:
+            resp = self.client.chat.completions.create(**kwargs)
         msg = resp.choices[0].message
         text = strip_thinking(msg.content or "")
         calls = []
@@ -703,6 +748,9 @@ class TracedLLM(LLM):
     supports_tools = property(lambda self: bool(getattr(self.inner, "supports_tools", False)))
     supports_cached_prefix = property(lambda self: bool(getattr(self.inner, "supports_cached_prefix", False)))
     name = property(lambda self: self.inner.name)
+
+    def unload(self) -> None:
+        self.inner.unload()
 
     def usage(self) -> dict[str, Any]:
         return {"calls": self.calls, "input_tokens": self.input_tokens,

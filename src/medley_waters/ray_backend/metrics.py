@@ -17,6 +17,7 @@ METRIC_MODES = {
     # multi-label (SPEC C-4)
     "f1_micro": "max", "f1_samples": "max", "hamming_loss": "min",
 }
+REGRESSION_METRICS = ("r2", "rmse", "mae", "tweedie_deviance", "rmsle")
 DEFAULT_METRIC = {Paradigm.REGRESSION: "rmse", Paradigm.CLASSIFICATION: "f1_macro"}
 
 # Extra regression metrics, computed only when asked for (SPEC G-4)

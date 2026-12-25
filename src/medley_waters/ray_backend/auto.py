@@ -227,6 +227,24 @@ def _refit_one(spec, params: dict, build_opts: dict, X, y) -> bytes:
     return cloudpickle.dumps(build_estimator(spec, params, build_opts).fit(X, y))
 
 
+def refit_on(model: TrainedModel, X, y) -> TrainedModel:
+    """The model that ``auto_train`` just returned, with the same settings, trained on other
+    rows: for example on all of them, after a test on some (SPEC AG-9)."""
+    from ..core.targets import TargetEncoder
+    from .ensemble import EnsembleEstimator
+
+    opts = model.recipe["build_opts"]
+    fitted = [cloudpickle.loads(b) for b in ray.get([
+        _refit_one.options(**refit_resources(REGISTRY.get(model.paradigm, name), opts)).remote(
+            REGISTRY.get(model.paradigm, name), params, opts, X, y) for name, params in model.recipe["members"]])]
+    old = model.estimator
+    est = fitted[0] if len(fitted) == 1 else EnsembleEstimator(
+        fitted, old.names, old.method, old.weights, old.meta, TargetEncoder().fit(y, model.paradigm.value))
+    new = replace(model, estimator=est, oof=None)  # out-of-fold rows belong to the earlier table
+    new.recipe = model.recipe
+    return new
+
+
 def auto_train(
     paradigm: str | Paradigm,
     X,
@@ -240,6 +258,8 @@ def auto_train(
     text_model: Optional[str | bool] = None,
     neural: Any = None,
     search: str = "auto",
+    also: Optional[list[str]] = None,
+    tune_seconds: Optional[float] = None,
     **train_kwargs: Any,
 ) -> tuple[TrainedModel, pd.DataFrame]:
     """Compare a shortlist, optionally tune the winner, optionally ensemble the top
@@ -254,6 +274,8 @@ def auto_train(
     neural        neural tabular models TabICL and TabM (SPEC M-4): "auto" adds each one up
                   to its row limit, "on" adds them whatever the size, "off" never. None
                   (default): env MW_NEURAL, else "auto"
+    also          algorithms to compare in addition to the shortlist
+    tune_seconds  stop starting new search trials after this time (each search)
     search        how tune_samples picks settings (SPEC T-7): "auto", "tpe" or "random"
     """
     paradigm = Paradigm.parse(paradigm)
@@ -311,6 +333,10 @@ def auto_train(
 
     available = {s.name for s in REGISTRY.list(paradigm, available_only=True)}
     names = [n for n in (candidates or SHORTLIST[paradigm]) if candidates or n in available]
+    for n in also or []:
+        REGISTRY.get(paradigm, n).build()  # an unknown name or a missing library fails here
+        if n not in names:
+            names.append(n)
     candidate_params: dict[str, dict] = {}
     if text_model:  # SPEC N-6: opt-in, competes like any other candidate
         REGISTRY.get(paradigm, TEXT_MODEL_ALGORITHM).build()  # fail fast without the extra
@@ -376,7 +402,8 @@ def auto_train(
     tune_name = tunable[0] if tunable else None
     if tune_samples > 1 and tune_name:
         tuned = train(paradigm, tune_name, X, y, refit=False, params=candidate_params.get(tune_name),
-                      tune_options=TuneOptions(num_samples=tune_samples, metric=metric, search=search),
+                      tune_options=TuneOptions(num_samples=tune_samples, metric=metric, search=search,
+                                               time_budget_s=tune_seconds),
                       **train_kwargs)
         rows.append({"algorithm": f"{tune_name} (tuned)", **tuned.metrics,
                      "device": tuned.estimator.device_used_})
@@ -392,7 +419,8 @@ def auto_train(
         try:
             tuned = train(paradigm, blend_linear, X, y, refit=False,
                           tune_options=TuneOptions(num_samples=min(tune_samples, LINEAR_TUNE_SAMPLES),
-                                                   metric=metric, search=search), **train_kwargs)
+                                                   metric=metric, search=search,
+                                                   time_budget_s=tune_seconds), **train_kwargs)
             rows.append({"algorithm": f"{blend_linear} (tuned)", **tuned.metrics,
                          "device": tuned.estimator.device_used_})
             if _better(tuned.metrics[metric], models[blend_linear].metrics[metric], metric):
@@ -453,6 +481,9 @@ def auto_train(
         final.target_profile = {**profile, "selection_metric": metric,
                                 "extra_candidates": extra_losses, "losses_tried": tried,
                                 "target_transform": transform or "none"}
+    final.recipe = {"build_opts": build_opts,
+                    "members": [(m, final.params["members"][m]) for m in final.estimator.names]
+                    if final.algorithm == "ensemble" else [(final.algorithm, final.params)]}
     final.feature_check = check_report
     final.text_check = text_report
 

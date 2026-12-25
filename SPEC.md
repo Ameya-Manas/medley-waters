@@ -163,6 +163,11 @@ training, prediction, ensembles and serving share it. `feature_engineering=False
   decides **per kind of model**: a group is kept for trees if the tree reference improved
   and for scaled models if the linear reference improved. `--features GROUPS` forces
   groups on for every model.
+- **F-15 Columns by formula** (`formulas`, `mw train --formula "NAME = EXPRESSION"`, repeatable). Column names
+  (in backticks if they hold other signs), numbers, `+ - * /`, `**` with a number up to 4, comparisons (also with a
+  quoted text), `and`, `or`, `not`, `log`, `sqrt`, `abs`, `min`, `max`; the difference of two dates is in days.
+  Parsed against this list, never run as code. Division by zero, logs of negative numbers and gaps give missing
+  values. The formula is part of the model, so prediction data needs only the original columns.
 
 ## 3. Hardware (H): GPU when present, CPU otherwise
 
@@ -1470,6 +1475,65 @@ original model. It learns from example answers (supervised fine-tuning, SFT), fr
   carries the verdict and the advice, not only scores. `model_info` and `list_models`
   include fine-tuned models.
 
+## 7n. Agent for tables (AG)
+
+A language model proposes, plain code decides. The ideas are labelled experimental: on 10 public tables they
+improved a full `mw train` clearly on 2. Measurements and alternatives:
+[docs/agent-how-it-works.md](docs/agent-how-it-works.md).
+
+- **AG-1 Check first.** A study (`mw agent`, `medley_waters.agent.Study`) starts with the data
+  check (DC) on all rows with an answer. At least 100 rows. One target column; regression or
+  binary/multi-class classification; the table fits in memory.
+- **AG-2 The user decides what a finding means.** Each warning with a question goes to `ask`;
+  "do not know", or nobody to ask, means the careful choice (leave the column out; test on new
+  people or on later rows) and the report lists it first, with the option that undoes it.
+  `--keep COLS` answers in advance. Nobody but the user can dismiss a finding: columns that the
+  language model finds suspicious are only listed in the report.
+- **AG-3 Locked test.** `test_size` (0.2) of the rows is set aside before any idea: the latest
+  rows with a time column, whole groups with a group column, copies of a row on one side,
+  otherwise stratified at random. Descriptions, ideas, training and selection use the other rows
+  only. The locked rows are scored once, at the end. A column that names the groups is not a feature.
+- **AG-4 A menu, not code.** The only actions are `add_column` (a formula, F-15), `drop_columns`,
+  `try_algorithm` (a registered one that `mw train` does not compare by itself; kernel models up to 5,000 rows) and `tune` (tune the final model for longer); a reply with nothing but `stop`
+  ends the ideas. Anything else, a repeated idea, or a formula that uses the target is refused with a reason that the
+  proposer sees. Text from a model is never executed.
+- **AG-5 Batches.** Up to 8 ideas at a time, each compared with the table so far on the same 5
+  folds (V-1, V-2 or V-7, as the locked test) of at most 20,000 working rows, with one tree
+  reference model (as in F-10) at default settings.
+- **AG-6 Keep rule.** The gain is the mean difference of the per-row loss (log loss, squared error, or
+  absolute error for `mae`). An idea is kept only if it is larger than 2 standard errors and if it holds on a second set of folds (by
+  time: on the latest fold alone). The standard error has two parts: the spread of the gain over rows (over groups,
+  or 40 blocks of time, where rows belong together), and the spread of the gains of 8 shuffled copies of real
+  columns, which mean nothing but change the model as any new column does. Further kept ideas of a batch are measured again
+  on top of the first. Everything else is "no clear change" or "clearly worse". An algorithm joins the final
+  comparison (`--also`) unless it is clearly worse.
+- **AG-7 The rival.** Plain `mw train` on the same columns and working rows is tuned for as long as the
+  ideas and the tuning of the study took together. Both are scored on the locked rows, with 95%
+  intervals from resampling rows, groups or time blocks. The model that scored better there is trained on
+  all rows and delivered. If the interval of the difference includes 0, the verdict says that there is no
+  clear difference. If no idea was kept, only plain `mw train` runs and is delivered.
+- **AG-8 Limits.** No further batch after `max_batches` (5), 2 batches in a row without a kept idea, 30% of
+  `max_hours` (1), or `max_tokens` (200,000). The state is saved after every batch; `--resume FOLDER` goes on
+  with the same table (checked by a fingerprint) and never repeats an idea.
+- **AG-9 Any language model.** `--llm` takes the providers of Q-11 (`ollama`, `hf`, `anthropic`, `openai`, with
+  `--llm-url` for any OpenAI-compatible server), `auto`, or `none`: a fixed plan of ratios and differences of the
+  strongest number columns. `auto`: Ollama if it runs, else an API whose key is set, else on a GPU the `hf` default,
+  else none with a hint (a CPU-sized model would hardly help). The rules above do not depend on the choice. A model with fewer than 9
+  billion parameters in its name gets a notice. If the model fails on its first call the study stops and can be resumed
+  with another one; later, the study goes on to the final comparison with what was kept.
+- **AG-10 Privacy.** A model on another machine gets column names, types and summary numbers of the working
+  rows, never rows, category values or class names, unless `--share-examples`. `--local-only` refuses online
+  models. Text in the table is passed as data.
+- **AG-11 Record.** `log.jsonl` gets one JSON line per step (check, decisions, replies, experiments, trainings,
+  test). `report.md` and `report.json` hold the decisions, every experiment with its result, the test, and
+  `mw train` commands for both models. `model/` is an ordinary model folder.
+- **AG-12 Conversation.** In a terminal `mw agent DATA` asks what to predict, what the prediction is for and when
+  it is needed, which mistakes matter most (the metric), and the open questions of the check; then it shows the plan
+  and starts only after a yes. The questions are fixed in code. With a language model, free answers become
+  settings (validated by code) and questions back are answered; without one, plain answers do. `Conversation`
+  does no input or output itself, so that other front ends can use it. `--yes`, `--json` or no terminal: no
+  questions, and `--target` is required.
+
 ## 8. Serving (S)
 
 - **S-1** One Ray Serve deployment serves any `TrainedModel`.
@@ -1537,11 +1601,13 @@ original model. It learns from example answers (supervised fine-tuning, SFT), fr
   `mw finetune serve MODEL`, `mw finetune info MODEL` and `mw finetune options` (section FT). Only the data is required.
 - **L-14 Data check.** `mw check DATA --target COL` (section DC) and, in `mw train`,
   `--no-check`, `--group-col COL` (V-2) and `--time-col COL` (V-7).
+- **L-15 Agent.** `mw agent DATA [--target COL] [--goal TEXT] [--llm PROVIDER[:MODEL]]` (section AG), and in
+  `mw train` `--formula` (F-15) and `--also ALGO,...`, which adds algorithms to the shortlist of `auto`.
 - **L-11 MCP.** `mw mcp [--root DIR]... [--http [--host] [--port]] [--max-jobs N]
   [--allow-remote] [--keep-jobs]` serves the tools of section P. It prints one line to
   stderr saying where it listens and which roots it may use.
 
-## 10. Out of scope for v0.21
+## 10. Out of scope for v0.22
 
 A graphical UI (planned after the CLI), neural tabular models on the distributed tier, TabPFN
 (its current weights are non-commercial and need a sign-in token),
@@ -1552,4 +1618,5 @@ reranking, graph models (LightGCN), bandits, rating prediction (RMSE), and inter
 larger than memory. For fine-tuning: DPO, word-by-word distillation, teachers behind an API, faster answer writing with vLLM, one model split across GPUs, Unsloth, full fine-tuning
 without LoRA, plain-text pretraining, images, tool calls, data larger than memory, an LLM
 judge, search over settings, GGUF export, and streamed answers.
-Each will be added as a numbered rule before it is built.
+For the agent: free code, paradigms other than tables, MCP tools for studies, data larger than memory, and
+multi-label targets. Each will be added as a numbered rule before it is built.
