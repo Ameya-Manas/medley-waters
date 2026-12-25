@@ -33,7 +33,7 @@ class FineTunedModel:
     def info(self) -> dict[str, Any]:
         r = self.report
         return {"kind": "finetune", "path": str(self.folder), "base_model": r["base_model"], "method": r["method"],
-                "start": self.settings.start,
+                "start": self.settings.start, "teacher": r.get("teacher"),
                 "merged": None if self.merged_path is None else str(self.merged_path),
                 "data": {k: v for k, v in r["data"].items() if k != "fingerprint"}, "examples": r.get("examples"),
                 "hardware": r.get("hardware"),
@@ -115,8 +115,8 @@ class FineTunedModel:
     def evaluate(self, data: Any, *, metric: Optional[str] = None, generate: Optional[int] = None,
                  device: Optional[str] = None, show: Optional[Callable[[str], None]] = None) -> dict[str, Any]:
         """The same comparison on other examples (FT-20)."""
-        from .evaluate import EXAMPLES, ORIGINAL, START, TUNED, answer_losses, generate_answers, score_answers, summarize
-        from .evaluate import with_shots
+        from .evaluate import (DIRECT, EXAMPLES, ORIGINAL, START, TUNED, answer_losses, generate_answers, label,
+                               score_answers, summarize, with_shots)
         from .hardware import free_memory, load_model
         from .rewards import Reward
 
@@ -135,9 +135,7 @@ class FineTunedModel:
 
         def score(name: str, model, chat, precision, extra: list[dict]) -> None:
             if show:
-                from .evaluate import LABELS
-
-                show(f"Scoring the {LABELS[name]} on {len(examples)} examples")
+                show(f"Scoring the {label(name, self.report['method'])} on {len(examples)} examples")
             contexts = [with_shots(e.context, extra) for e in examples]
             items = [chat.encode(c, e.answer) for c, e in zip(contexts, examples)] if answered else []
             answers = generate_answers(model, chat, contexts[:n], self.report["generation"]["max_new_tokens"],
@@ -154,13 +152,14 @@ class FineTunedModel:
         score(ORIGINAL, original, chat, precision, [])
         if shots:
             score(EXAMPLES, original, chat, precision, shots)
-        started = Path(self.settings.start or "") / "adapter"
-        if self.settings.start and started.exists():  # last: the adapter changes the original in memory
+        rival, adapter = (DIRECT, self.folder / "direct" / "adapter") if self.report["method"] == "distill" else (
+            START, Path(self.settings.start or "") / "adapter" if self.settings.start else None)
+        if adapter and adapter.exists():  # last: the adapter changes the original in memory
             from peft import PeftModel
 
-            score(START, PeftModel.from_pretrained(original, str(started)).eval(), chat, precision, [])
-        ordered = {k: results[k] for k in (ORIGINAL, EXAMPLES, START, TUNED) if k in results}
-        return summarize(ordered, examples, self.settings.seed)
+            score(rival, PeftModel.from_pretrained(original, str(adapter)).eval(), chat, precision, [])
+        ordered = {k: results[k] for k in (ORIGINAL, EXAMPLES, START, DIRECT, TUNED) if k in results}
+        return {**summarize(ordered, examples, self.settings.seed), "method": self.report["method"]}
 
     def _shape_for(self, data: Any) -> Shape:
         """The training columns when present, otherwise whatever the file's names say."""

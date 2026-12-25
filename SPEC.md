@@ -1,6 +1,6 @@
 # Medley-Waters Specification
 
-Status: v0.19 draft · Scope: Regression, Classification, RAG (section Q), recommendation (section U), LLM fine-tuning (section FT) and an MCP server (section P). Clustering
+Status: v0.20 draft · Scope: Regression, Classification, RAG (section Q), recommendation (section U), LLM fine-tuning (section FT) and an MCP server (section P). Clustering
 must follow the same contracts when it arrives.
 
 Each rule is numbered so tests and pull requests can cite it ("implements D-3").
@@ -1222,8 +1222,8 @@ LightGBM, XGBoost and CatBoost, including the loss variants of section G.
 ## 7m. LLM fine-tuning (FT)
 
 `mw finetune` adapts a small open language model and reports whether the result beats the
-original model. It learns from example answers (supervised fine-tuning, SFT) or from scores
-(GRPO), with LoRA, on GPUs or on the CPU. Code: `medley_waters.finetune`.
+original model. It learns from example answers (supervised fine-tuning, SFT), from scores
+(GRPO) or from a stronger model (distillation), with LoRA, on GPUs or on the CPU. Code: `medley_waters.finetune`.
 
 **Commands and outputs**
 
@@ -1234,7 +1234,8 @@ original model. It learns from example answers (supervised fine-tuning, SFT) or 
   with an empty question gets an empty answer.
 - **FT-3 Run folder.** `adapter/` (the LoRA weights), `merged/` (an ordinary Hugging Face
   model; left out with `--adapter-only`), `report.json` with the exact settings,
-  `test_answers.jsonl`, `progress.jsonl` and `questions.json` (FT-36). The merge starts from the original weights in
+  `test_answers.jsonl`, `progress.jsonl` and `questions.json` (FT-36); with distillation also
+  `direct/` and `teacher_answers.jsonl` (FT-38, FT-40). The merge starts from the original weights in
   their own precision, also after 4-bit training, except that bf16 weights are stored as
   fp16: bf16 rounds away changes as small as LoRA's. `mw rag --llm hf:RUN/merged` MUST work
   and MUST NOT convert it to bf16. `predict`, `eval` and `serve` use the original model plus
@@ -1255,7 +1256,8 @@ original model. It learns from example answers (supervised fine-tuning, SFT) or 
   keep the spelling of the file (D-4).
 - **FT-7 Other methods' data.** Preference data (`chosen`/`rejected`) is recognised and MUST
   be refused by name (DPO: planned). Questions without answers are accepted by GRPO when no
-  reward needs an answer (FT-32); otherwise the error names GRPO.
+  reward needs an answer (FT-32), and answered by the teacher in distillation (FT-37);
+  otherwise the error names both. SFT leaves out rows without an answer.
 - **FT-8 Loss.** Only the assistant's tokens count, including the end-of-turn token.
 - **FT-9 Length.** An example longer than `--max-length` is left out and counted, never cut.
   Default: the longest example when it is at most 512 tokens or 1.5 times the 99th
@@ -1287,7 +1289,8 @@ original model. It learns from example answers (supervised fine-tuning, SFT) or 
   many, `0` the CPU. One process per GPU holds the whole model and they split each update
   between them, so batch size, learning rate and number of updates MUST stay those of one
   GPU (only a batch that does not divide evenly is rounded, and mw says so). The fit test
-  runs on each GPU and the smallest result counts; scoring is divided too. One process
+  runs on each GPU and the smallest result counts; scoring is divided too. Processes on one
+  machine load models in turn. One process
   writes files and progress. A problem in one process stops all of them with its message.
   Linux only: elsewhere `auto` means one GPU and a larger number is refused.
 - **FT-18 One prompt format.** Training, evaluation and prediction build prompts with the
@@ -1364,6 +1367,40 @@ original model. It learns from example answers (supervised fine-tuning, SFT) or 
   predecessors trained and validated on. Questions the starting model was trained on MUST
   NOT become test or validation questions, and its validation questions MUST NOT become test
   questions. With `--eval-data`, mw warns when the test has such questions.
+
+**Learning from a stronger model (distillation)**
+
+- **FT-37 Who answers what.** `--method distill` needs `--teacher`: a finished run, a Hugging
+  Face model, or a `teacher_answers.jsonl` (FT-38). Rows with an answer are the user's and
+  always count first; the teacher answers only questions without one. With at least 20
+  answers of the user, validation and test questions are drawn from those alone, and a
+  question in either MUST NOT be given to the teacher to write training answers for. FT-36
+  holds for a teacher that is a run: nothing it learned from becomes a test question. The small
+  model is Qwen3.5-0.8B unless `--model` names another, and MUST differ from the teacher.
+- **FT-38 Writing.** A run answers as it was trained, and its system prompt is taken over. A
+  model that was not tuned sees up to three of the user's examples in its prompt. Answers
+  are greedy. `teacher_answers.jsonl` gets one line per question as it is written: `id`,
+  `row`, `question`, `answer`, `problem`. Empty and cut-off answers and questions too long to
+  read are marked there, left out of training and counted. The file can be corrected and
+  given as `--teacher` to train again or to train another small model.
+- **FT-39 Is the teacher better?** Before writing, the teacher and the small model tuned
+  directly answer the user's validation questions. When the teacher is `worse` (FT-22) the
+  run MUST stop, name both scores and point to the directly tuned model. When it is only not
+  ahead, mw warns and goes on, because so few questions cannot settle it. `check`
+  loads the teacher, scores up to 32 answers, shows one, and estimates the time of each step.
+- **FT-40 Honest result.** The same small model tuned directly on the user's answers alone is
+  an extra contestant, saved in `direct/` as a complete run, and the verdict and advice are
+  about it first. The teacher's scores on the test are shown but are no part of the verdict. The report
+  gives the part of the gap to the teacher that was closed, only when the teacher is
+  clearly ahead, and the time per answer of both.
+- **FT-41 Running.** Three jobs run one after the other, so one model is in memory at a time:
+  tuning directly, writing, tuning on both kinds of answers. A tenth of the teacher's answers (at most
+  200) joins the validation questions. A resumed run keeps finished jobs and written
+  answers. With `--max-hours` direct tuning ends after 30% of the time and writing after 60%; questions
+  without an answer by then are left out and counted. FT-13 to FT-18 hold for each job.
+  With fewer than 20 answers of the user there is no direct tuning, and without
+  `--eval-data` the test then uses the teacher's answers: the report MUST say that it shows only agreement
+  with the teacher.
 
 **Serving and agents**
 
@@ -1452,7 +1489,7 @@ original model. It learns from example answers (supervised fine-tuning, SFT) or 
   [--allow-remote] [--keep-jobs]` serves the tools of section P. It prints one line to
   stderr saying where it listens and which roots it may use.
 
-## 10. Out of scope for v0.19
+## 10. Out of scope for v0.20
 
 A graphical UI (planned after the CLI), neural tabular models on the distributed tier, TabPFN
 (its current weights are non-commercial and need a sign-in token),
@@ -1460,7 +1497,7 @@ text features and language models on the distributed tier (N-9), ASHA early tria
 experiment tracking, multi-output regression, multi-label on the distributed tier, and the
 RAG items listed in Q-17, and for recommendation: semantic-id retrieval (TIGER), LLM
 reranking, graph models (LightGCN), bandits, rating prediction (RMSE), and interactions
-larger than memory. For fine-tuning: DPO, distillation, faster answer writing with vLLM, one model split across GPUs, Unsloth, full fine-tuning
+larger than memory. For fine-tuning: DPO, word-by-word distillation, teachers behind an API, faster answer writing with vLLM, one model split across GPUs, Unsloth, full fine-tuning
 without LoRA, plain-text pretraining, images, tool calls, data larger than memory, an LLM
 judge, search over settings, GGUF export, and streamed answers.
 Each will be added as a numbered rule before it is built.

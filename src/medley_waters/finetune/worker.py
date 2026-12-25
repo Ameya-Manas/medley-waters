@@ -3,7 +3,7 @@ GPU for the whole run: load, fit test, score the original, train, score again, s
 With several GPUs, one such process runs on each (FT-17); see team.py.
 
 `Job` learns from example answers (SFT). `GrpoJob` in grpo.py replaces the steps that
-differ when a model learns from scores.
+differ when a model learns from scores, and distill.py holds the three jobs of distillation.
 
 Everything is written to the run folder, so an interrupted run can be resumed.
 """
@@ -20,7 +20,7 @@ from typing import Any, Optional
 import numpy as np
 
 from .data import Example
-from .evaluate import EXAMPLES, ORIGINAL, START, TUNED
+from .evaluate import DIRECT, EXAMPLES, ORIGINAL, START, TUNED
 from .settings import MAX_LENGTH_CAP, FinetuneError, Settings, load_function
 from .team import Team
 
@@ -29,7 +29,7 @@ OUTCOME = "outcome.json"
 BASELINE = "baseline.json"
 CHECKS_PER_RUN = 12  # validation checks (and checkpoints) over a full run
 PATIENCE = 3
-RIVALS = (ORIGINAL, EXAMPLES, START)
+RIVALS = (ORIGINAL, EXAMPLES, START, DIRECT)
 
 
 def run(config: dict[str, Any]) -> None:
@@ -63,7 +63,11 @@ def run(config: dict[str, Any]) -> None:
     ray.train.report({"ok": float(outcome["ok"])})
 
 
-def _job(config: dict[str, Any]) -> "Job":
+def _job(config: dict[str, Any]):
+    if config.get("job"):
+        from .distill import JOBS
+
+        return JOBS[config["job"]](config)
     if config["settings"].get("method") == "grpo":
         from .grpo import GrpoJob
 
@@ -99,11 +103,18 @@ def effective_batch(asked: Optional[int], n_train: int, workers: int = 1) -> int
     return max(1, round(batch / workers)) * workers
 
 
+def with_arrays(result: dict[str, Any]) -> dict[str, Any]:
+    """What `score` returned, read back from a JSON file."""
+    return {**result, "loss": None if result["loss"] is None else np.array(result["loss"]),
+            "scores": {m: np.array(x) for m, x in result["scores"].items()}}
+
+
 class Job:
     checks_per_run, patience = CHECKS_PER_RUN, PATIENCE
     checked = "loss"  # what a validation check measures, and whether more of it is better
     more_is_better = False
     all_done = "all epochs done"
+    tuned_label = "fine-tuned model"
 
     def __init__(self, config: dict[str, Any]) -> None:
         from .progress import Progress
@@ -115,7 +126,7 @@ class Job:
         self.split: dict[str, list[Example]] = config["split"]
         self.started = config["started"]
         self.team = Team.current()
-        self.progress = Progress(self.folder, self.started, silent=not self.team.lead)
+        self.progress = Progress(config.get("progress") or self.folder, self.started, silent=not self.team.lead)
         self.report: dict[str, Any] = {}
         self.four_bit = self.fused = False
         self.reward = None
@@ -137,9 +148,13 @@ class Job:
         self.test_seconds = baseline[ORIGINAL]["seconds"]
         self.train()
         tuned = self.score(TUNED)
+        self.after_training()
         if self.team.lead:
             self.finish(baseline, tuned)
         return self.report
+
+    def after_training(self) -> None:
+        """Runs on every process while the trained model is still in memory."""
 
     # ---- text to tokens -----------------------------------------------------------------
     def open_model(self) -> None:
@@ -163,7 +178,8 @@ class Job:
         self.open_model()
         train = [(e, self.chat.encode_training(e.messages)) for e in self.split["train"]]
         lengths = [max(len(x) for x in enc) for _, enc in train]
-        self.max_length = pick_max_length(lengths, self.s.max_length, self.limit, MAX_LENGTH_CAP)
+        self.max_length = max(pick_max_length(lengths, self.s.max_length, self.limit, MAX_LENGTH_CAP),
+                              self.cfg.get("max_length_at_least") or 0)
         too_long = {}
         self.train_items = [x for _, enc in train for x in enc if len(enc) and max(map(len, enc)) <= self.max_length]
         self.shot_pool = [e for (e, _), n in zip(train, lengths) if n <= self.max_length]
@@ -251,7 +267,7 @@ class Job:
             "method": self.s.method, "lora_rank": self.s.rank, "trained_parameters": sum(p.numel() for p in params),
             "learning_rate": self.s.lr, "batch_size": self.batch, "examples_at_once": self.fit.micro_batch,
             "planned_updates": self.updates,
-            "estimated_training_seconds": round(eta, 1)}
+            "estimated_training_seconds": round(eta, 3)}
         from .progress import duration
 
         many = f"{self.team.size} x " if self.team.size > 1 else ""
@@ -384,12 +400,12 @@ class Job:
         return self.report
 
     # ---- scoring --------------------------------------------------------------------------
-    def score(self, name: str, shots: Optional[list[dict]] = None) -> dict[str, Any]:
+    def score(self, name: str, shots: Optional[list[dict]] = None, part: str = "test") -> dict[str, Any]:
         """Loss on every test example; written answers for the first `generate` of them.
         Several GPUs divide the examples among them."""
         from .evaluate import LABELS, answer_losses, generate_answers, score_answers, with_shots
 
-        test, items = self.held["test"], self.held_items["test"]
+        test, items = self.held[part], self.held_items[part]
         contexts = [e.context for e in test]
         if shots:
             contexts = [with_shots(c, shots) for c in contexts]
@@ -399,20 +415,23 @@ class Job:
         off = self.model.disable_adapter() if name in (ORIGINAL, EXAMPLES) else contextlib.nullcontext()
         n = min(self.s.generate, len(test))
         batch = 16 if self.device == "cuda" else 4
-        label = {EXAMPLES: "original model with examples in its prompt", TUNED: "fine-tuned model"}.get(name, LABELS[name])
+        label = {EXAMPLES: "original model with examples in its prompt", TUNED: self.tuned_label}.get(name, LABELS[name])
         t = time.time()
         with off:
-            self.progress.write("evaluate", f"Scoring the {label} on {len(test)} test examples")
+            self.progress.write("evaluate", f"Scoring the {label} on {len(test)} "
+                                            f"{'test' if part == 'test' else 'validation'} examples")
             loss = answer_losses(self.model, self.team.share(items), self.chat.pad_id, self.precision.autocast,
                                  max(1, batch // 2)) if items else None
+            writing = time.time()
             answers = generate_answers(self.model, self.chat, self.team.share(contexts[:n]), self.max_new,
                                        self.precision.autocast, batch, lambda k: self.progress.write(
                                            "evaluate", "", done=min(n, k * self.team.size), of=n)) if n else []
+            writing = (time.time() - writing) / max(1, len(answers))  # on one GPU
         loss, answers = None if loss is None else np.array(self.team.merge(loss)), self.team.merge(answers)
         scores = {}
         if n and self.team.lead:  # the user's own functions run once per answer
             scores = score_answers(answers, test[:n], load_function(self.s.metric) if self.s.metric else None, self.reward)
-        return {"loss": loss, "answers": answers, "scores": scores,
+        return {"loss": loss, "answers": answers, "scores": scores, **({"seconds_per_answer": writing} if n else {}),
                 "seconds": max(self.team.gather(round(time.time() - t, 1)))}
 
     def baseline(self) -> dict[str, Any]:
@@ -423,9 +442,7 @@ class Job:
         path = self.folder / BASELINE
         if self.cfg.get("resume") and path.exists():
             saved = json.loads(path.read_text(encoding="utf-8"))
-            return {k: {**v, "loss": None if v["loss"] is None else np.array(v["loss"]),
-                        "scores": {m: np.array(x) for m, x in v["scores"].items()}}
-                    if k in RIVALS else v for k, v in saved.items()}
+            return {k: with_arrays(v) if k in RIVALS else v for k, v in saved.items()}
         out: dict[str, Any] = {ORIGINAL: self.score(ORIGINAL)}
         if self.s.start:
             out[START] = self.score(START)
@@ -524,8 +541,7 @@ class Job:
     def finish(self, baseline: dict[str, Any], tuned: dict[str, Any]) -> None:
         from .evaluate import summarize
 
-        results = {k: baseline[k] for k in RIVALS if k in baseline}
-        results[TUNED] = tuned
+        results = self.contestants(baseline, tuned)
         test = self.held["test"]
         self.report["comparison"] = summarize(results, test, self.s.seed)
         if self.report["training"]["best_update"] == 0:
@@ -540,6 +556,9 @@ class Job:
                 row.update({k: r["answers"][i] for k, r in results.items()})
                 fh.write(json.dumps(row, ensure_ascii=False) + "\n")
         self.save()
+
+    def contestants(self, baseline: dict[str, Any], tuned: dict[str, Any]) -> dict[str, Any]:
+        return {**{k: baseline[k] for k in RIVALS if k in baseline}, TUNED: tuned}
 
     def save(self) -> None:
         from .hardware import free_memory

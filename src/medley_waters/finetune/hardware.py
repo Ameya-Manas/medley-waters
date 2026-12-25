@@ -3,8 +3,10 @@ from __future__ import annotations
 
 import contextlib
 import gc
+from contextlib import contextmanager
 from dataclasses import dataclass
-from typing import Any, Callable, Optional
+from pathlib import Path
+from typing import Any, Callable, Iterator, Optional
 
 from .settings import FinetuneError
 
@@ -72,8 +74,32 @@ def load_model(name: str, precision: Precision, four_bit: bool = False):
             load_in_4bit=True, bnb_4bit_quant_type="nf4", bnb_4bit_use_double_quant=True,
             bnb_4bit_compute_dtype=precision.dtype)
         kw["device_map"] = {"": torch.cuda.current_device() if precision.device == "cuda" else "cpu"}
-    model = AutoModelForCausalLM.from_pretrained(name, **kw)
-    return model if four_bit else model.to(precision.device)
+    with one_at_a_time():
+        model = AutoModelForCausalLM.from_pretrained(name, **kw)
+        model = model if four_bit else model.to(precision.device)
+        return model.train().eval()  # both modes, because each can bring its own GPU code
+
+
+@contextmanager
+def one_at_a_time() -> Iterator[None]:
+    """The processes of this machine load models in turn. On first use transformers fetches
+    GPU code for some models and checks its files; that check fails when another process
+    imports the same code at that moment, because Python then writes into its folder."""
+    from filelock import FileLock
+    from huggingface_hub.constants import HF_HUB_CACHE
+
+    lock = None
+    try:
+        Path(HF_HUB_CACHE).mkdir(parents=True, exist_ok=True)
+        lock = FileLock(Path(HF_HUB_CACHE) / ".medley-waters.lock")
+        lock.acquire()
+    except (OSError, NotImplementedError):  # a cache that cannot be written, or without locks
+        lock = None
+    try:
+        yield
+    finally:
+        if lock:
+            lock.release()
 
 
 def model_limit(config) -> Optional[int]:
