@@ -74,8 +74,8 @@ class Conversation:
             return f"What do you want to predict? The columns are: {shown}."
         if "goal" not in self.asked:
             self.current = "goal"
-            return (f"What will you use the prediction of {self.values['target']} for, and at what moment do you need it? "
-                    "That decides which columns may be used.")
+            return (f"What will you use the prediction of {self.values['target']} for, and at what moment do you need "
+                    "it? That decides which columns may be used.")
         if "metric" not in self.asked:
             self.current = "metric"
             options = "\n".join(f"  {i}. {name}: {text}" for i, (name, text) in enumerate(self._metrics().items(), 1))

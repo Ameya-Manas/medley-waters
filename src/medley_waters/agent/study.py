@@ -5,8 +5,8 @@ a short menu. This module decides what counts:
 
 - the data check comes first, and its open questions get a careful answer (AG-1, AG-2);
 - a fifth of the rows is locked away and used once, at the end (AG-3);
-- every idea is measured on the same folds, and kept only when its gain is larger than
-  twice its standard error (AG-5, AG-6);
+- every idea is measured on the same folds, and kept only when its gain is clearly larger
+  than luck: the spread over rows, and what shuffled columns do (AG-5, AG-6);
 - plain ``mw train`` gets the same time and is measured on the same locked rows (AG-7).
 """
 from __future__ import annotations
@@ -22,13 +22,14 @@ import numpy as np
 import pandas as pd
 
 KEEP_Z = 2.0             # gain in standard errors
+PLACEBOS = 8             # shuffled columns that show how much any new column moves the score
 MAX_ROWS = 20_000        # rows used to compare ideas
 FOLDS = 5
 TIME_BLOCKS = 40         # neighbouring rows in time count as one observation
 MIN_ROWS = 100
 BOOTSTRAPS = 400
 MIN_TUNE_SECONDS = 20
-ACTIONS = ("add_column", "drop_columns", "try_algorithm", "tune", "stop")
+ACTIONS = ("add_column", "drop_columns", "try_algorithm", "tune")
 
 
 class StudyError(ValueError):
@@ -129,7 +130,19 @@ class Study:
             for k in ("state", "tried", "batches", "dry", "spent"):
                 setattr(self, k, saved[k])
         self.base = self._losses([self.state])[0]
+        if isinstance(self.base, str):
+            raise StudyError(f"The table cannot be learned: {self.base}")
+        self.noise = saved["noise"] if saved else self._placebo_noise()
         self._save_state()
+
+    def _placebo_noise(self) -> float:
+        """Standard deviation of the gain (mean loss per row) of columns that mean nothing."""
+        names = self._placebos
+        states = [{**self.state, "hide": [c for c in names if c != name]} for name in names]
+        gains = [float(np.nanmean(self.base - x)) for x in self._losses(states) if not isinstance(x, str)]
+        noise = float(np.std(gains, ddof=1)) if len(gains) > 2 else 0.0
+        self.log("placebos", gains=gains, noise=noise)
+        return noise
 
     def _decide(self, df: pd.DataFrame, ask) -> tuple[list[dict], dict]:
         """An answer for every warning of the data check: the user's, or else the careful one."""
@@ -205,7 +218,8 @@ class Study:
             work, test = time_holdout(self.paradigm, self.y, self.times, s.test_size)
         else:
             n = max(2, round(1 / s.test_size))
-            work, test = make_splits(self.paradigm, self.y, n, self.groups, random_state=s.seed)[0]
+            work, test = make_splits(self.paradigm, self.y, n, _shuffled(self.groups, s.seed),
+                                     random_state=s.seed)[0]
         self.work, self._test = np.asarray(work), np.asarray(test)
         # The columns shown to whoever has the ideas come from the working rows only
         self.X_work = self.X.iloc[self.work].reset_index(drop=True)
@@ -239,6 +253,7 @@ class Study:
         self.X_ideas, self.y_ideas = self.X_work.iloc[rows].reset_index(drop=True), self.y_work.iloc[rows]
         self.y_ideas = self.y_ideas.reset_index(drop=True)
         times, groups = (self._part(self._part(v, self.work), rows) for v in (self.times, self.groups))
+        self.other_folds = None  # there is only one order of time
         if times is not None:
             for folds in (FOLDS, 3, 2):
                 try:
@@ -251,15 +266,27 @@ class Study:
             self.units = order * TIME_BLOCKS // len(order)
         else:
             self.folds = make_splits(self.paradigm, self.y_ideas, FOLDS, groups, random_state=s.seed)
+            self.other_folds = make_splits(self.paradigm, self.y_ideas, FOLDS, _shuffled(groups, s.seed + 1),
+                                           random_state=s.seed + 1)
             self.units = groups if groups is not None else np.arange(len(rows))
         self.encoder = TargetEncoder().fit(self.y, self.paradigm.value)
         self.build_opts = {"device": "cpu", "column_types": s.column_types, "id_columns": self.ids,
                            "target_transform": self.transform,
                            **text_build_opts(self.X_ideas, "tfidf", None, s.column_types)}
-        self._refs = (ray.put(self.X_ideas), ray.put(self.y_ideas))
+        # Shuffled copies of real columns: they mean nothing, but a model with one more column is
+        # another model. How much its error moves is the luck that every idea has too.
+        rng = np.random.default_rng(s.seed)
+        columns = [c for c in self.X_ideas.columns if c not in self.ids and self.X_ideas[c].nunique() > 1]
+        picks = rng.permutation(columns * (PLACEBOS // max(len(columns), 1) + 1))[:PLACEBOS] if columns else []
+        self._placebos = [f"shuffled {i} {c}" for i, c in enumerate(picks)]
+        shuffled = {name: self.X_ideas[c].iloc[rng.permutation(len(self.X_ideas))].reset_index(drop=True)
+                    for name, c in zip(self._placebos, picks)}
+        self._refs = (ray.put(pd.concat([self.X_ideas, pd.DataFrame(shuffled)], axis=1)), ray.put(self.y_ideas))
+        self.noise = 0.0
 
     # ---- measuring ----------------------------------------------------------------------------
-    def _losses(self, states: list[dict], algorithm: Optional[str] = None) -> list[np.ndarray | str]:
+    def _losses(self, states: list[dict], algorithm: Optional[str] = None,
+                folds: Optional[list] = None) -> list[np.ndarray | str]:
         """The loss of every row, predicted by a model that did not see it, for each state;
         or the error message. All states run side by side on the same folds."""
         import ray
@@ -268,13 +295,14 @@ class Study:
 
         spec = REGISTRY.get(self.paradigm, algorithm or self.reference)
         loss = "absolute" if self.metric == "mae" else "squared"
-        jobs = [[_fold_loss.remote(spec, self.build_opts, *self._refs, self.encoder, st["drop"], st["formulas"],
-                                   tr, va, loss) for tr, va in self.folds] for st in states]
+        jobs = [[_fold_loss.remote(spec, self.build_opts, *self._refs, self.encoder,
+                                   st["drop"] + st.get("hide", self._placebos), st["formulas"],
+                                   tr, va, loss) for tr, va in folds or self.folds] for st in states]
         out: list[np.ndarray | str] = []
         for parts in jobs:
             row_loss = np.full(len(self.y_ideas), np.nan)
             try:
-                for (_, va), values in zip(self.folds, ray.get(parts)):
+                for (_, va), values in zip(folds or self.folds, ray.get(parts)):
                     row_loss[va] = values
                 out.append(row_loss)
             except Exception as exc:
@@ -287,8 +315,20 @@ class Study:
         mean = float(np.nanmean(losses))
         return mean ** 0.5 if self.paradigm.value == "regression" and self.metric != "mae" else mean
 
+    def _confirm(self, state: dict, loss: np.ndarray) -> bool:
+        """Measure a promising table once more, on other folds. Part of a gain is luck with the
+        folds, and the best of eight ideas has more luck than most."""
+        if self.other_folds is None:  # by time: it must help in the latest part too
+            latest = self.folds[-1][1]
+            return bool((self.base - loss)[latest].mean() > 0)
+        old, new = self._losses([self.state, state], folds=self.other_folds)
+        if isinstance(old, str) or isinstance(new, str):
+            return False
+        return gain_z((self.base + old) / 2, (loss + new) / 2, self.units, self.noise) > KEEP_Z \
+            and gain_z(old, new, self.units, self.noise) > KEEP_Z / 2
+
     def _compare(self, new: np.ndarray) -> dict[str, float]:
-        z = gain_z(self.base, new, self.units)
+        z = gain_z(self.base, new, self.units, self.noise)
         return {"gain_pct": round(100 * (1 - self.score(new) / max(self.score(self.base), 1e-12)), 2), "z": round(z, 2)}
 
     # ---- ideas -----------------------------------------------------------------------------------
@@ -324,8 +364,6 @@ class Study:
             if kind == "tune":
                 self.state["tune"] = True
                 r.update(verdict="noted", note="the final models are tuned for longer")
-            elif kind == "stop":
-                r.update(verdict="noted", note="stop")
             else:
                 runnable.append((kind, r, change))
         changes = [x for x in runnable if x[0] == "change"]
@@ -365,6 +403,10 @@ class Study:
                     r.update(verdict="no clear change", note="helps alone, but not on top of the better idea")
                     continue
                 r.update(again)
+            if not self._confirm(merged, loss):
+                r.update(verdict="no clear change", note="not confirmed on "
+                         + ("the latest rows" if self.other_folds is None else "other folds"))
+                continue
             self.state, self.base = merged, loss
             r["verdict"] = "kept"
             kept += 1
@@ -385,7 +427,7 @@ class Study:
         do, key = action["do"], _key(action)
         if any(_key(t["action"]) == key for t in self.tried) or any(_key(a) == key for a in same_batch):
             raise StudyError("already tried")
-        if do in ("tune", "stop"):
+        if do == "tune":
             return do, None
         if do == "try_algorithm":
             name = str(action.get("name") or "")
@@ -472,7 +514,7 @@ class Study:
 
         atomic_write_json(self.folder / "study.json", {
             "settings": asdict(self.s), "decisions": self.decisions, "split": self.split, "state": self.state,
-            "tried": self.tried, "batches": self.batches, "dry": self.dry, "spent": round(self.seconds(), 1),
+            "noise": self.noise, "tried": self.tried, "batches": self.batches, "dry": self.dry, "spent": round(self.seconds(), 1),
             "rows": len(self.y), "fingerprint": self._fingerprint()})
 
     def _fingerprint(self) -> str:
@@ -603,13 +645,13 @@ class Study:
         if high < 0:
             return "The ideas did harm on the locked test, so you get plain mw train."
         got = "the study's model" if test["difference"] > 0 else "plain mw train"
-        return f"No clear difference from plain mw train on the locked test. You get {got}, which scored slightly better."
+        return f"No clear difference from plain mw train on the locked test. You get {got}: it scored slightly better."
 
 
 # ---- helpers ------------------------------------------------------------------------------------------
-def gain_z(base: np.ndarray, new: np.ndarray, units: np.ndarray) -> float:
+def gain_z(base: np.ndarray, new: np.ndarray, units: np.ndarray, noise: float = 0.0) -> float:
     """Mean gain per row in standard errors. Rows of one unit (a person, a period) are not
-    independent, so the error is counted over units."""
+    independent, so the error is counted over units. ``noise``: what a meaningless column does."""
     rows = ~np.isnan(base) & ~np.isnan(new)
     d = base[rows] - new[rows]
     if not len(d) or np.allclose(d, 0):
@@ -619,8 +661,16 @@ def gain_z(base: np.ndarray, new: np.ndarray, units: np.ndarray) -> float:
     if n < 2:
         return 0.0
     total = np.bincount(unit, weights=d - d.mean())
-    se = float(np.sqrt((total ** 2).sum() * n / (n - 1)) / len(d))
+    se = float(np.hypot(np.sqrt((total ** 2).sum() * n / (n - 1)) / len(d), noise))
     return float(d.mean() / se) if se > 0 else 0.0
+
+
+def _shuffled(groups: Optional[np.ndarray], seed: int) -> Optional[np.ndarray]:
+    """Other numbers for the same groups: splits by group depend on nothing else."""
+    if groups is None:
+        return None
+    _, codes = np.unique(groups, return_inverse=True)
+    return np.random.default_rng(seed).permutation(codes.max() + 1)[codes]
 
 
 def _members(units: np.ndarray) -> list[np.ndarray]:
@@ -669,7 +719,8 @@ def _remote():
 
         warnings.simplefilter("ignore")
         X = X.drop(columns=drop)
-        est = build_estimator(spec, {}, {**build_opts, "feature_engineering": {"formulas": formulas}})
+        threads = {spec.threads_param: 1} if spec.threads_param else {}  # one CPU per task: more would only fight
+        est = build_estimator(spec, threads, {**build_opts, "feature_engineering": {"formulas": formulas}})
         est.fit(take(X, tr), take(y, tr))
         P = fold_predictions(est, take(X, va), encoder)
         Y = np.asarray(encoder.transform(take(y, va)))

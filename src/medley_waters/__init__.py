@@ -25,7 +25,7 @@ from . import recommend  # noqa: E402  (recommendation systems, SPEC U)
 from . import finetune  # noqa: E402  (LLM fine-tuning, SPEC FT)
 from . import agent  # noqa: E402  (a language model proposes, plain code decides, SPEC AG)
 
-__version__ = "0.21.0"
+__version__ = "0.22.0"
 
 
 def list_algorithms(

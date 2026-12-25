@@ -65,7 +65,7 @@ def cmd_agent(args) -> int:
     given: dict[str, Any] = {
         "goal": args.goal or "", "task": args.task, "metric": args.metric, "drop": _split_list(args.drop),
         "keep": _split_list(args.keep), "group_col": args.group_col, "time_col": args.time_col,
-        "id_columns": None if not args.id_columns else [] if args.id_columns == "none" else _split_list(args.id_columns),
+        "id_columns": ([] if args.id_columns == "none" else _split_list(args.id_columns)) if args.id_columns else None,
         "column_types": _column_types(args) or None, "max_hours": args.max_hours, "max_batches": args.max_batches,
         "test_size": args.test_size, "neural": args.neural, "device": args.device, "seed": args.seed}
     data, target = args.data, args.target
@@ -82,6 +82,8 @@ def cmd_agent(args) -> int:
     df = load_dataset(data, memory_limit_bytes=0, distributed=False)
     say(f"{data}: {len(df):,} rows, {df.shape[1]} columns")
     llm = agent.choose_llm(args.llm, url=args.llm_url, local_only=args.local_only, device=args.device)
+    if llm is None and args.llm == "auto":
+        say(f"No language model found, so a fixed plan of simple ideas is tried. {agent.models.HINT}.")
     ask = None
     if not args.resume and talk:
         chosen = {k: v for k, v in given.items() if k in ("goal", "metric", "drop", "keep", "group_col", "time_col")}
@@ -143,7 +145,7 @@ def add_agent_parser(sub) -> None:
     a.add_argument("--llm", default="auto", metavar="PROVIDER[:MODEL]",
                    help=f"who has the ideas: {', '.join(PROVIDERS)}; e.g. ollama:qwen3.5:9b, hf:Qwen/Qwen3.5-4B, "
                         "anthropic, openai:MODEL. auto (default): Ollama if running, else Claude or OpenAI if their "
-                        "key is set, else a local model. none: a fixed plan")
+                        "key is set, else on a GPU a small local model, else none. none: a fixed plan")
     a.add_argument("--llm-url", help="Ollama or OpenAI-compatible server (vLLM, LM Studio, ...)")
     a.add_argument("--local-only", action="store_true", help="never use an online model")
     a.add_argument("--share-examples", action="store_true",

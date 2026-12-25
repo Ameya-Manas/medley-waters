@@ -115,7 +115,7 @@ def test_ag7_the_better_model_is_delivered_and_the_command_repeats_it(finished, 
 def test_ag11_every_step_is_a_line_and_the_report_has_its_parts(finished):
     report, out, _, said = finished
     events = [json.loads(line)["event"] for line in (out / "log.jsonl").read_text(encoding="utf-8").splitlines()]
-    assert events[0] == "started" and events[-1] == "finished" and events.count("experiment") == 7
+    assert events[0] == "started" and events[-1] == "finished" and events.count("experiment") == 6
     assert events.count("test") == 1 and events.index("test") > events.index("trained")
     text = (out / "report.md").read_text(encoding="utf-8")
     for part in ("The data check", "The locked test", "Every experiment", "Repeat it", "worth a second look"):
@@ -139,13 +139,24 @@ def test_ag3_the_ideas_never_touch_the_locked_rows(trips, tmp_path):
         agent.Study(trips, agent.StudySettings("cost"), tmp_path / "s")
 
 
+def test_ag6_meaningless_columns_show_how_much_is_luck(trips, tmp_path):
+    study = agent.Study(trips, agent.StudySettings("cost"), tmp_path / "s")
+    assert study.noise > 0 and len(study._placebos) == 8
+    assert not set(study._placebos) & set(study.columns)
+    r = study.try_batch([add("km", "end - start"), {"do": "drop_columns", "columns": study._placebos[0]}])
+    assert r[0]["verdict"] == "kept" and r[1]["verdict"] == "invalid"
+    base = np.ones(400)
+    new = base - np.random.default_rng(0).normal(.05, .1, 400)
+    assert gain_z(base, new, np.arange(400)) > 5 > 2 > gain_z(base, new, np.arange(400), noise=.05)
+
+
 def test_ag8_continues_after_an_interruption(trips, tmp_path):
     s = agent.StudySettings("cost", max_batches=3)
     first = agent.Study(trips, s, tmp_path / "s")
     first.try_batch([add("km", "end - start")])
     again = agent.Study(trips, s, tmp_path / "s", resume=True)
     assert again.state == first.state and again.batches == 1 and len(again.tried) == 1
-    assert (again.work == first.work).all() and np.allclose(again.base, first.base)
+    assert again.noise == first.noise and (again.work == first.work).all() and np.allclose(again.base, first.base)
     assert again.try_batch([add("x", "end-start")])[0]["note"] == "already tried"
     assert again.try_batch([{"do": "tune"}])[0]["verdict"] == "noted" and again.state["tune"]
     assert "batches" in again.over()
@@ -183,7 +194,8 @@ def test_ag3_people_and_dates_are_locked_away_whole(tmp_path):
     df["y"] = df.x + level + rng.normal(0, .2, 600)
     s = agent.Study(df.drop(columns="day"), agent.StudySettings("y", group_col="patient_id"), tmp_path / "g")
     assert not set(who[s.work]) & set(who[s._test])
-    assert all(not set(s.units[tr]) & set(s.units[va]) for tr, va in s.folds)
+    assert all(not set(s.units[tr]) & set(s.units[va]) for tr, va in s.folds + s.other_folds)
+    assert set(s.folds[0][1]) not in [set(va) for _, va in s.other_folds]
     s = agent.Study(df, agent.StudySettings("y", time_col="day"), tmp_path / "t")
     assert df.day[s.work].max() < df.day[s._test].min()
     assert "--time-col day" in s.command()
@@ -236,8 +248,77 @@ def test_which_models_are_online_or_small():
     assert not is_small(Scripted(provider="anthropic"))
 
 
-def test_choosing_a_model():
+def test_ollama_gets_room_for_the_prompt_and_leaves_the_memory(trips, tmp_path):
+    """Ollama cuts prompts at 4,096 tokens without a word, and holds the model in memory."""
+    import threading
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+
+    asked = []
+
+    class Fake(BaseHTTPRequestHandler):
+        def do_POST(self):
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            asked.append((self.path, body))
+            answer = json.dumps({"message": {"content": '{"actions": [{"do": "stop"}]}'}}).encode()
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(answer)))
+            self.end_headers()
+            self.wfile.write(answer)
+
+        def log_message(self, *_):
+            pass
+
+    server = HTTPServer(("127.0.0.1", 0), Fake)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        llm = agent.choose_llm("ollama:some:9b", url=f"http://127.0.0.1:{server.server_port}", local_only=True)
+        llm.generate("s", [{"role": "user", "content": "short"}], 100)
+        llm.generate("s", [{"role": "user", "content": "long " * 3000}], 1600)
+        llm.generate("s", [{"role": "user", "content": "short"}], 100)
+        agent.run(trips, "cost", llm=llm, out=tmp_path / "s", max_hours=.02)
+    finally:
+        server.shutdown()
+    sizes = [body["options"].get("num_ctx") for path, body in asked[:3]]
+    assert sizes == [None, 8192, 8192]
+    assert asked[-1] == ("/api/generate", {"model": "some:9b", "keep_alive": 0})
+
+
+def test_a_local_openai_server_is_asked_not_to_think(monkeypatch):
+    """Thinking models would use up the reply before they answer (as with Ollama, SPEC Q-35)."""
+    pytest.importorskip("openai")
+    from types import SimpleNamespace
+
+    from medley_waters.rag.llm import OpenAILLM
+
+    monkeypatch.setenv("OPENAI_API_KEY", "x")
+    seen = []
+
+    class Refused(Exception):
+        status_code = 400
+
+    def create(**kw):
+        seen.append("extra_body" in kw)
+        if "extra_body" in kw:
+            raise Refused
+        message = SimpleNamespace(content="hi", tool_calls=None)
+        return SimpleNamespace(choices=[SimpleNamespace(message=message)], usage=None)
+
+    llm = OpenAILLM("m", "http://localhost:1234/v1", 0.0)
+    monkeypatch.setattr(llm.client.chat.completions, "create", create)
+    assert [llm.generate("s", [{"role": "user", "content": "x"}]).text for _ in range(2)] == ["hi", "hi"]
+    assert seen == [True, False, False]  # asked once; this server does not know the setting
+
+
+def test_choosing_a_model(monkeypatch):
     assert agent.choose_llm("none") is None
+    from medley_waters.rag import llm as llm_mod
+
+    monkeypatch.setattr(llm_mod, "ollama_models", lambda *a, **k: None)
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    assert agent.choose_llm("auto", device="cpu") is None  # no surprise download
+    monkeypatch.setattr(llm_mod, "ollama_models", lambda *a, **k: ["qwen3.5:9b"])
+    assert agent.choose_llm("auto").name == "ollama:qwen3.5:9b"
     with pytest.raises(ValueError, match="Unknown language model"):
         agent.choose_llm("gpt")
     with pytest.raises(ValueError, match="local"):

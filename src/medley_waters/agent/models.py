@@ -7,15 +7,19 @@ from typing import Any, Optional
 from urllib.parse import urlparse
 
 PROVIDERS = ("auto", "ollama", "hf", "anthropic", "openai", "none")
+HINT = ("For ideas from a language model, start Ollama (https://ollama.com; ollama pull qwen3.5:9b fits a PC with "
+        "16 GB), set ANTHROPIC_API_KEY or OPENAI_API_KEY, or name one with --llm")
 SMALL_BILLIONS = 9  # below this, ideas were of little use in our trials
 
 
 def choose_llm(name: str = "auto", *, url: Optional[str] = None, local_only: bool = False, device: str = "auto"):
     """``"ollama:qwen3.5:9b"``, ``"hf:Qwen/Qwen3.5-4B"``, ``"anthropic"``, ``"openai:MODEL"``,
     ``"auto"`` or ``"none"``. Returns a model with a ``generate`` method, or None for "none".
-    The same choice as in ``mw rag`` (SPEC Q-11); ``url`` is an Ollama or OpenAI-compatible server."""
+    The same choice as in ``mw rag`` (SPEC Q-11); ``url`` is an Ollama or OpenAI-compatible server.
+    One difference: without a GPU, "auto" does not download a small model that would hardly help."""
     from ..rag.config import LLMConfig
-    from ..rag.llm import make_llm, traced
+    from ..rag.embedders import resolve_device
+    from ..rag.llm import choose_provider, make_llm, traced
 
     provider, _, model = str(name or "auto").partition(":")
     if provider not in PROVIDERS:
@@ -23,7 +27,10 @@ def choose_llm(name: str = "auto", *, url: Optional[str] = None, local_only: boo
                          "e.g. ollama:qwen3.5:9b or anthropic")
     if provider == "none":
         return None
-    llm = make_llm(LLMConfig(provider=provider, model=model or None, base_url=url, allow_api=not local_only), device)
+    cfg = LLMConfig(provider=provider, model=model or None, base_url=url, allow_api=not local_only)
+    if provider == "auto" and choose_provider(cfg) in ("hf", "extractive") and resolve_device(device) != "cuda":
+        return None
+    llm = make_llm(cfg, device)
     if not llm.generative:
         return None
     if local_only and is_online(llm):

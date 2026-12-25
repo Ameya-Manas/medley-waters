@@ -19,18 +19,18 @@ and keeps those that clearly help. The model is boosted trees, so rescaling or t
 does nothing. What helps is knowledge about what the columns MEAN: ratios (cost per person), differences between \
 related columns, totals of parts, durations between dates, conditions experts use.
 
-Reply with one JSON object and nothing else:
+Reply with one JSON object and nothing else, compact, without extra spaces or line breaks:
 {"actions": [
-  {"do": "add_column", "name": "short_name", "formula": "a / b", "why": "a few words"},
-  {"do": "drop_columns", "columns": ["x"], "why": "..."},
-  {"do": "try_algorithm", "name": "one of the listed names", "why": "..."},
-  {"do": "tune", "why": "..."},
-  {"do": "stop", "why": "nothing useful is left"}
+  {"do": "add_column", "name": "short_name", "formula": "a / b"},
+  {"do": "drop_columns", "columns": ["x"]},
+  {"do": "try_algorithm", "name": "one of the listed names"}
  ],
  "suspicions": [{"column": "x", "why": "may be known only after the answer"}]}
 
 Rules:
-- Propose up to BATCH different actions, mostly add_column. Read the results of earlier ideas and build on them.
+- Propose BATCH different actions, at least BATCH-2 of them add_column. Read the results of earlier ideas and build \
+on them. When nothing useful is left, reply with only {"actions": [{"do": "stop"}]}.
+- {"do": "tune"} tunes the final model for longer. Use it at most once.
 - Formulas: only listed column names, numbers, + - * / ( ), ** with a number, comparisons (a < 5, city == "Pune"), \
 and, or, log(x), sqrt(x), abs(x), min(x, y), max(x, y). Put names with spaces or symbols in `backticks`. \
 A difference of two date columns is in days.
@@ -106,10 +106,11 @@ def propose(study: Study, llm, share_examples: bool) -> tuple[list[dict], list[d
         if study.state["formulas"] else "",
         f"Algorithms to try: {', '.join(algorithms)}",
         history(study),
-        f"Propose the next batch (at most {s.batch_size} actions) as one JSON object."]))
+        f"Propose the next batch of {s.batch_size} actions as one JSON object."]))
     messages = [{"role": "user", "content": prompt}]
+    system = SYSTEM.replace("BATCH-2", str(max(1, s.batch_size - 2))).replace("BATCH", str(s.batch_size))
     for attempt in range(2):
-        reply = llm.generate(SYSTEM.replace("BATCH", str(s.batch_size)), messages, max_tokens=REPLY_TOKENS)
+        reply = llm.generate(system, messages, max_tokens=REPLY_TOKENS)
         study.log("reply", text=reply.text[:6000], tokens=[reply.input_tokens, reply.output_tokens])
         data = read_json(reply.text)
         if isinstance(data, list):
@@ -193,18 +194,18 @@ def run(data: pd.DataFrame, /, target: str, *, llm: Any = "auto", llm_url: Optio
         else:
             actions, found = propose(study, llm, share)
         suspicions += [x for x in found if x["column"] not in {y["column"] for y in suspicions}]
-        if not actions:
+        ideas = [a for a in actions if a.get("do") != "stop"]  # "stop" counts only when it stands alone
+        if not ideas:
             why = "there were no further ideas"
             break
-        results = study.try_batch(actions, source="plan" if llm is None else "agent")
+        results = study.try_batch(ideas, source="plan" if llm is None else "agent")
         say(f"\nBatch {study.batches}")
         for r in results:
             say(line(r))
-        if any(isinstance(a, dict) and a.get("do") == "stop" for a in actions):
-            why = "there were no further ideas"
-            break
     say(f"\nNo more ideas: {why}")
     study.log("ideas_ended", why=why, suspicions=suspicions)
+    if llm is not None:
+        llm.unload()  # the final trainings need the memory
     usage = None if llm is None else {"model": llm.name, "online": is_online(llm), "examples_shared": bool(share),
                                       **llm.usage()}
     return study.finish(llm=usage, notes=suspicions)

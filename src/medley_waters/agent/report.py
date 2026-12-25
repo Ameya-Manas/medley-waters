@@ -46,7 +46,7 @@ def markdown(r: dict[str, Any]) -> str:
         out += ["## What was assumed", "", *[f"- {a}" for a in assumptions(r)], ""]
     if r["notes"]:
         out += ["## Columns worth a second look", "",
-                "The language model suspects that these are not known yet when you predict. They were not left out.", "",
+                "The language model suspects that these are not known yet when you predict. They were kept.", "",
                 *[f"- `{n['column']}`: {n['why']}" for n in r["notes"]], ""]
     out += ["## The data check", ""]
     out += [f"- {f['message']}" for f in r["check"]] or ["Nothing was found."]
@@ -59,14 +59,15 @@ def markdown(r: dict[str, Any]) -> str:
     if "agent" in t:
         out.append(f"| With the kept ideas | {number(t['agent'])} | {span(t['agent_interval'])} | "
                    f"{r['seconds']['agent']:.0f} s |")
-    out.append(f"| Plain `mw train` | {number(t['plain'])} | {span(t['plain_interval'])} | {r['seconds']['plain']:.0f} s |")
+    out.append(f"| Plain `mw train` | {number(t['plain'])} | {span(t['plain_interval'])} | "
+               f"{r['seconds']['plain']:.0f} s |")
     if "difference" in t:
         out += ["", f"Gain: {number(t['difference'])} (95% interval {span(t['difference_interval'])})."]
     out += ["", f"The saved model (`{r['model_path']}`, {r['model']}) was then trained on all rows with the same "
                 "settings.", "", "## Every experiment", ""]
     if r["experiments"]:
-        out += ["Change in the error of a quick tree model on the working rows; below 0% is better. An idea is kept only "
-                "if its gain is larger than twice its standard error.", "",
+        out += ["Change in the error of a quick tree model on the working rows; below 0% is better. An idea is kept "
+                "only if its gain is clearly larger than luck, on two sets of folds.", "",
                 "| Batch | Idea | Error | Result |", "|---|---|---|---|"]
         for e in r["experiments"]:
             gain = f"{-e['gain_pct']:+.2f}%" if "gain_pct" in e else ""

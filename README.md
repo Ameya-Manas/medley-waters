@@ -5,11 +5,12 @@ with the same three calls whatever the algorithm. Data can be any size and any
 mix of numbers, categories, dates and free text, and a GPU is used automatically
 when one is present. The rules are in [SPEC.md](SPEC.md).
 
-What is in it (v0.21.0):
+What is in it (v0.22.0):
 
 | Paradigm | Command | Section |
 |---|---|---|
 | Regression and classification (binary, multi-class, multi-label) on tables, text or both | `mw train`, `mw predict`, `mw serve` | [Command line](#command-line) |
+| An agent for tables: a language model of your choice proposes, plain code checks, measures and decides | `mw agent` | [Let an agent try](#let-an-agent-try) |
 | Check whether a table is safe to train on: leaks, repeated people or things, time order | `mw check` | [Check the data](#check-the-data-first) |
 | Retrieval-augmented generation: ask your own documents | `mw rag` | [Ask your documents](#ask-your-documents-rag) |
 | Recommendation systems | `mw recommend` | [Recommend items](#recommend-items-recommendation-systems) |
@@ -24,6 +25,7 @@ Installation is under [Install](#install).
 
 ```bash
 mw check data.csv --target price                            # would a score on this table be too good to be true?
+mw agent data.csv                                           # a conversation, then ideas tested against plain mw train
 mw train data.csv --target price --task regression          # picks the best algorithm, saves the model
 mw train s3://bucket/events/ --target churned --task classification   # large data: distributed on Ray
 mw train news.csv --target tags --label-sep "|"              # multi-label
@@ -76,6 +78,23 @@ answers some of them. Two options of `mw train` deal with the last two:
 
 How it works, what it found in 53 public tables, what it misses, and the alternatives:
 [docs/data-check-how-it-works.md](docs/data-check-how-it-works.md).
+
+### Let an agent try
+
+```bash
+mw agent loans.csv                            # asks what you need, shows a plan, starts after your OK
+mw agent loans.csv --llm ollama:qwen3.5:9b    # a model on your own machine
+mw agent loans.csv --llm anthropic            # or Claude, OpenAI, any OpenAI-compatible server, or none
+```
+
+The language model proposes new columns, columns to leave out and algorithms. Plain code does the rest: it runs the data
+check first, locks a fifth of the rows away, keeps an idea only if its gain is clearly larger than luck, and
+finally trains plain `mw train` with the same time. You get the model that is better on the locked rows, and a report
+that says whether the ideas helped. An online model sees column names and summary numbers, never your rows. Which model
+to choose (also for a PC with 16 GB), what we measured and the alternatives:
+[docs/agent-how-it-works.md](docs/agent-how-it-works.md).
+
+A new column can also be given by hand: `mw train loans.csv --target defaulted --formula "burden = loan / income"`.
 
 ### Explanations, thresholds and text
 
@@ -567,11 +586,16 @@ src/medley_waters/
     schema.py         any input -> DataFrame; column type inference
     preprocess.py     type-aware pipeline (impute, encode, TF-IDF, dates)
     features.py       generic feature engineering (splits, ids, scales, years, sums)
+    checks.py         the data check: leaks, groups, time (mw check, SPEC DC)
+    timeorder.py      reading and ordering time columns
+    formulas.py       new columns by formula (--formula, SPEC F-15)
     interactions.py   target-aware features (arithmetic pairs, target encoding)
     io.py             load a dataset from a file, folder, glob or URI
   devices.py          GPU detection, device policy (auto/gpu/cpu), install hints
   explain.py          SHAP explanations (--explain)
   cli.py              the `mw` command (thin layer over the Python API)
+  agent_cli.py        the `mw agent` command
+  check_cli.py        the `mw check` command
   rag_cli.py          the `mw rag` commands
   recommend_cli.py    the `mw recommend` commands
   finetune_cli.py     the `mw finetune` commands
@@ -629,6 +653,12 @@ src/medley_waters/
     team.py           several GPUs: sharing work, agreeing, combining results
     serving.py        Ray Serve deployment, OpenAI chat format
     progress.py       progress.jsonl
+  agent/              an agent for tables (SPEC AG)
+    study.py          the rules: locked test, keep rule, rival, budget, record
+    ideas.py          what the language model sees and proposes; the fixed plan
+    talk.py           the conversation about what you need
+    models.py         choosing a language model; which are online or small
+    report.py         report.md
   mcp_server/         `mw mcp`: MCP server for AI agents (SPEC P)
     server.py         the tools (RAG in process, tabular work as jobs)
     jobs.py           background jobs: child processes, logs, cancel
@@ -732,6 +762,7 @@ mw train ...
 - **Early stopping of tuning trials** (ASHA) on top of the TPE search that `--tune` uses now.
 - **GPU-only tabular models** to measure on a real NVIDIA machine: TabDPT, RealMLP, and
   Qwen3-Reranker / Qwen3-Embedding for `mw rag`.
+- **Agent:** the same studies as MCP tools, then RAG, recommendations and fine-tuning.
 - **Clustering** as a plugin pack on the same registry.
 - **Fine-tuning:** models split across GPUs. DPO when
   someone has preference data.
