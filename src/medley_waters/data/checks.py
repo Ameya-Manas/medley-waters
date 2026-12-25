@@ -322,7 +322,7 @@ def check_data(data: pd.DataFrame, target: str, *, task: str = "auto", new_data:
     choose_split          False: the way to validate is decided, so findings about groups, time
                           and copies become notes without an option
 
-    Returns {"rows", "columns", "target", "task", "findings", "options"}. Each finding has a
+    Returns {"rows", "columns", "target", "task", "findings", "strength", "options"}. Each finding has a
     kind, a level ("warning" or "note"), its columns, a message, the question to answer, the
     ``mw train`` option that deals with it, and the numbers behind it. Nothing is changed.
     """
@@ -357,7 +357,8 @@ def check_data(data: pd.DataFrame, target: str, *, task: str = "auto", new_data:
 
     X = df.drop(columns=[target])
     ids = [c for c in (detect_id_columns(X) if id_columns is None else id_columns) if c in X.columns]
-    result = {"rows": len(df), "columns": X.shape[1], "target": target, "task": task, "findings": findings}
+    result = {"rows": len(df), "columns": X.shape[1], "target": target, "task": task, "findings": findings,
+              "strength": {}}  # how well each column predicts alone, 0 to 1
     if task == "classification":
         findings += _rare_classes(df[target], target)
     findings += _simple_columns(X, ids)
@@ -370,7 +371,7 @@ def check_data(data: pd.DataFrame, target: str, *, task: str = "auto", new_data:
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")
             _measure(df, X, target, task, ids, findings, rng, new_data, group_col, time_col, column_types,
-                     random_state)
+                     random_state, result["strength"])
     else:
         findings.append(_finding("size", "note", [], f"only {len(df)} rows: too few to measure anything",
                                  rows=len(df)))
@@ -383,7 +384,8 @@ def check_data(data: pd.DataFrame, target: str, *, task: str = "auto", new_data:
     return result
 
 
-def _measure(df, X, target, task, ids, findings, rng, new_data, group_col, time_col, column_types, seed) -> None:
+def _measure(df, X, target, task, ids, findings, rng, new_data, group_col, time_col, column_types, seed,
+             alone) -> None:
     known = {c for f in findings if f["level"] == "warning" for c in f["columns"]}
     schema = infer_schema(X, {k: v for k, v in (column_types or {}).items() if k in X.columns})
     rows = np.sort(rng.choice(len(df), MAX_ROWS, replace=False)) if len(df) > MAX_ROWS else np.arange(len(df))
@@ -415,6 +417,7 @@ def _measure(df, X, target, task, ids, findings, rng, new_data, group_col, time_
         if 0 < gone.mean() < 1:
             only_missing[c] = t.strength(_alone(gone.astype("int64"), True, t, fold))
     findings += _leaks(strength, pure, only_missing, t, target)
+    alone.update({c: round(v, 3) for c, v in strength.items()})
 
     # ---- exact formulas --------------------------------------------------------------------
     if t.classes is None:

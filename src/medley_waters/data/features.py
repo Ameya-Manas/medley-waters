@@ -54,10 +54,10 @@ def feature_options(options: Any) -> dict[str, Any]:
     else:
         out = dict(DEFAULT_GROUPS)
         if isinstance(options, dict):
-            unknown = set(options) - set(DEFAULT_GROUPS) - {"ordinal_skip"}
+            unknown = set(options) - set(DEFAULT_GROUPS) - {"ordinal_skip", "formulas"}
             if unknown:
                 raise ValueError(f"Unknown feature_engineering keys {sorted(unknown)}; "
-                                 f"options: {sorted(DEFAULT_GROUPS) + ['ordinal_skip']}")
+                                 f"options: {sorted(DEFAULT_GROUPS) + ['formulas', 'ordinal_skip']}")
             for k, v in options.items():
                 if k not in DEFAULT_GROUPS:
                     continue
@@ -67,6 +67,7 @@ def feature_options(options: Any) -> dict[str, Any]:
                     out[k] = bool(v)
     out["ordinal_skip"] = list((options or {}).get("ordinal_skip") or []) \
         if isinstance(options, dict) else []
+    out["formulas"] = dict((options or {}).get("formulas") or {}) if isinstance(options, dict) else {}  # SPEC F-15
     return out
 
 
@@ -192,7 +193,8 @@ class FeatureBuilder:
 
     def __init__(self, id_columns: Optional[list[str]] = None, split_columns: bool = True,
                  id_features: bool = True, ordinal: bool = True, years: bool = True,
-                 sums: bool = False, ordinal_skip: Optional[list[str]] = None) -> None:
+                 sums: bool = False, ordinal_skip: Optional[list[str]] = None,
+                 formulas: Optional[dict[str, str]] = None) -> None:
         self.id_columns = list(id_columns or [])
         self.split_columns = split_columns
         self.id_features = id_features
@@ -200,6 +202,7 @@ class FeatureBuilder:
         self.years = years
         self.sums = sums
         self.ordinal_skip = list(ordinal_skip or [])
+        self.formulas = dict(formulas or {})
 
     @classmethod
     def from_options(cls, id_columns, options: Any) -> "FeatureBuilder":
@@ -207,7 +210,7 @@ class FeatureBuilder:
         o = feature_options(options)
         return cls(id_columns, split_columns=o["split"], id_features=o["id_groups"],
                    ordinal=o["ordinal"], years=o["years"], sums=o["sums"],
-                   ordinal_skip=o["ordinal_skip"])
+                   ordinal_skip=o["ordinal_skip"], formulas=o["formulas"])
 
     def fit(self, df: pd.DataFrame) -> "FeatureBuilder":
         self.splits_: dict[str, dict[str, Any]] = {}
@@ -216,6 +219,9 @@ class FeatureBuilder:
         self.years_: dict[str, str] = {}  # feature -> year column
         self.year_ref_: Optional[str] = None
         self.sums_: dict[str, list[str]] = {}  # feature -> member columns
+        from .formulas import learn_formulas
+
+        self.formulas_ = learn_formulas(self.formulas, df) if self.formulas else {}
         candidates = [c for c in df.columns if c not in self.id_columns]
         if self.ordinal:
             for col in candidates:
@@ -316,6 +322,11 @@ class FeatureBuilder:
             present = [c for c in cols if c in df.columns]
             out[feat] = (df[present].apply(pd.to_numeric, errors="coerce").sum(axis=1, min_count=1)
                          .astype("float64") if present else np.nan)
+        if getattr(self, "formulas_", None):
+            from .formulas import add_formulas
+
+            for feat, values in add_formulas(self.formulas_, df).items():
+                out[feat] = values
         for col, rule in self.id_groups_.items():
             if col not in df.columns:
                 out[f"{col}__group_size"] = np.nan
@@ -356,6 +367,7 @@ class FeatureBuilder:
             "year_features": ({"reference": self.year_ref_, "features": dict(self.years_)}
                               if getattr(self, "years_", None) else {}),
             "sum_features": dict(getattr(self, "sums_", {})),
+            "formulas": {f: r["formula"] for f, r in (getattr(self, "formulas_", None) or {}).items()},
         }
 
     def groups_found(self) -> list[str]:

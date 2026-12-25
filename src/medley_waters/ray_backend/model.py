@@ -55,6 +55,7 @@ class TrainedModel:
     # How free-text columns became features, and what the check compared (SPEC N-2)
     text_check: Optional[dict[str, Any]] = None
     versions: dict[str, str] = field(default_factory=_versions)
+    recipe: Any = field(default=None, repr=False)  # how to train it again on other rows (AG-9); not saved
 
     @property
     def key(self) -> str:

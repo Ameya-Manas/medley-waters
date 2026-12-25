@@ -2,6 +2,7 @@
 
     mw train  DATA --target COL [--task regression|classification] [--tune-threshold]
     mw check  DATA --target COL      leaks, repeated people or things, time order (SPEC DC)
+    mw agent  DATA                   a language model proposes, plain code decides (SPEC AG)
     mw predict MODEL DATA [-o predictions.csv]
     mw serve  MODEL [--port 8000]
     mw info   MODEL
@@ -30,6 +31,8 @@ TASKS = ("auto", "regression", "classification")
 
 
 # ---- helpers ------------------------------------------------------------------
+FEATURE_GROUPS = ("split", "id_groups", "ordinal", "years", "sums", "skew", "arithmetic", "target_encoding",
+                  "group_stats")
 TARGET_AWARE = ("arithmetic", "target_encoding", "group_stats")  # SPEC F-11..F-13
 
 
@@ -184,6 +187,11 @@ def cmd_train(args) -> int:
             fe["ordinal_skip"] = _split_list(args.ordinal_skip)
         if args.no_skew_fix:
             fe["skew"] = False
+    if args.formula:  # SPEC F-15
+        from medley_waters.data.formulas import split_formula
+
+        fe = {**(fe if isinstance(fe, dict) else {} if fe else {g: False for g in FEATURE_GROUPS}),
+              "formulas": dict(split_formula(f) for f in args.formula)}
     common = dict(
         cv="auto" if args.cv is None else args.cv,
         feature_engineering=fe, target_transform=args.target_transform,
@@ -258,7 +266,8 @@ def cmd_train(args) -> int:
                                      ensemble=not args.no_ensemble, ensemble_size=args.ensemble_size,
                                      feature_check=not args.no_feature_check,
                                      text_model=_text_model_option(args.text_model),
-                                     neural=args.neural, search=args.search, **common)
+                                     neural=args.neural, search=args.search,
+                                     also=_split_list(args.also) or None, **common)
     else:
         tune = (mw.TuneOptions(num_samples=args.tune, metric=args.metric, search=args.search)
                 if args.tune > 1 else None)
@@ -327,6 +336,8 @@ def cmd_train(args) -> int:
     if eng.get("year_features"):
         yf = eng["year_features"]
         _print(args, f"  years before {yf['reference']}: {', '.join(yf['features'])}")
+    for feat, text in (eng.get("formulas") or {}).items():
+        _print(args, f"  {feat} = {text}")
     for feat, cols in (eng.get("sum_features") or {}).items():
         _print(args, f"  {feat} = {' + '.join(cols)}")
     fc = info.get("feature_check")
@@ -603,6 +614,7 @@ def build_parser() -> argparse.ArgumentParser:
     t.add_argument("-a", "--algorithm", default="auto",
                    help="algorithm name, or 'auto' to compare a shortlist and keep the best (default)")
     t.add_argument("--candidates", help="comma-separated algorithms for --algorithm auto")
+    t.add_argument("--also", metavar="ALGO,...", help="algorithms to compare in addition to the usual shortlist")
     t.add_argument("--tune", type=int, default=0, metavar="N",
                    help="hyperparameter search with N trials on the chosen algorithm")
     t.add_argument("--search", choices=("auto", "tpe", "random"), default="auto",
@@ -673,6 +685,10 @@ def build_parser() -> argparse.ArgumentParser:
                         "numeric pairs), target_encoding (category -> mean target, out-of-fold), "
                         "group_stats (value minus its category's mean). Without it, auto mode "
                         "tries each and keeps it only if cross-validation improves")
+    t.add_argument("--formula", action="append", metavar="NAME=EXPR",
+                   help="add a column calculated from others, e.g. \"speed = distance / minutes\"; "
+                        "repeatable. Allowed: + - * / ( ) **, comparisons, and, or, log, sqrt, abs, min, max; "
+                        "`backticks` around names with spaces")
     t.add_argument("--no-feature-check", action="store_true",
                    help="with --algorithm auto: skip the cross-validated check that keeps optional "
                         "feature groups (ordered scales, years, name-based sums) only if they help")
@@ -743,6 +759,10 @@ def build_parser() -> argparse.ArgumentParser:
     from .check_cli import add_check_parser
 
     add_check_parser(sub)
+
+    from .agent_cli import add_agent_parser
+
+    add_agent_parser(sub)
 
     from .rag_cli import add_rag_parser
 

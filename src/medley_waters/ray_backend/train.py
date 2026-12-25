@@ -29,7 +29,7 @@ from sklearn.model_selection import train_test_split
 from ..core import REGISTRY, AlgorithmSpec, Estimator, Paradigm
 from ..devices import cluster_gpus, device_policy
 from ._compat import patch_tune_snapshot_race
-from .metrics import DEFAULT_METRIC, METRIC_MODES, evaluate, extra_metrics
+from .metrics import DEFAULT_METRIC, METRIC_MODES, NON_NEGATIVE_METRICS, REGRESSION_METRICS, evaluate, extra_metrics
 from .model import TrainedModel
 from .validation import (fold_predictions, groups_from, latest_scores, make_splits, make_time_splits, oof_columns,
                          resolve_cv, scores_from_oof, summarize_folds, take, time_holdout, times_from)
@@ -568,6 +568,9 @@ def check_metric(paradigm: Paradigm, metric: str, profile: Optional[dict] = None
     """Refuse an unknown metric, or one that cannot apply, before any training."""
     if metric not in METRIC_MODES:
         raise ValueError(f"Unknown metric {metric!r}; options: {sorted(METRIC_MODES)}")
+    if (metric in REGRESSION_METRICS) != (paradigm == Paradigm.REGRESSION):
+        fits = [m for m in METRIC_MODES if (m in REGRESSION_METRICS) == (paradigm == Paradigm.REGRESSION)]
+        raise ValueError(f"{metric} is not for {paradigm.value}; options: {', '.join(fits)}")
     if metric == "f1" and y is not None:  # F1 of the second class: binary targets only
         from ..core.targets import TargetEncoder
 
@@ -575,7 +578,6 @@ def check_metric(paradigm: Paradigm, metric: str, profile: Optional[dict] = None
             else "regression"
         if task != "binary":
             raise ValueError(f"f1 is for binary targets (this one is {task}); use f1_macro")
-    from .metrics import NON_NEGATIVE_METRICS
 
     if metric in NON_NEGATIVE_METRICS and (paradigm != Paradigm.REGRESSION or (
             profile and profile.get("min", 0) < 0)):
