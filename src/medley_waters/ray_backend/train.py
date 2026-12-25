@@ -31,8 +31,8 @@ from ..devices import cluster_gpus, device_policy
 from ._compat import patch_tune_snapshot_race
 from .metrics import DEFAULT_METRIC, METRIC_MODES, evaluate, extra_metrics
 from .model import TrainedModel
-from .validation import (fold_predictions, groups_from, make_splits, oof_columns, resolve_cv,
-                         summarize_folds, take)
+from .validation import (fold_predictions, groups_from, latest_scores, make_splits, make_time_splits, oof_columns,
+                         resolve_cv, scores_from_oof, summarize_folds, take, time_holdout, times_from)
 
 OOF_FILE = "oof.npy"
 FOLDS_DIR = "folds"
@@ -66,27 +66,37 @@ def _trial(config: dict[str, Any], spec: AlgorithmSpec, build_opts: dict, data: 
         return _cv_trial(config, spec, build_opts, data)
     est = build_estimator(spec, config, build_opts)
     est.fit(data["X_train"], data["y_train"])
-    scores = evaluate(spec.paradigm, est, data["X_val"], data["y_val"], data.get("extra", ()))
+    scores, _ = _score_part(spec, est, data["X_val"], data["y_val"], data)
     with tempfile.TemporaryDirectory() as tmp:
         est.save(tmp)
         tune.report({**scores, "gpu": float(est.device_used_ == "gpu")},
                     checkpoint=tune.Checkpoint.from_directory(tmp))
 
 
+def _score_part(spec: AlgorithmSpec, est: Estimator, X, y, data: dict) -> tuple[dict, Optional[np.ndarray]]:
+    """Metrics of one held-out part, and its predictions in the global class order."""
+    encoder, extra = data.get("encoder"), data.get("extra", ())
+    P = fold_predictions(est, X, encoder) if encoder is not None else None
+    if data.get("ordered") and encoder.task_ != "regression" and len(est.classes_) < len(encoder.classes_):
+        # A class that first appears later (SPEC V-7): this model cannot name it, which counts as an error
+        return scores_from_oof(encoder, y, P, extra), P
+    return evaluate(spec.paradigm, est, X, y, extra), P
+
+
 def _cv_trial(config: dict[str, Any], spec: AlgorithmSpec, build_opts: dict, data: dict) -> None:
     """K-fold trial (SPEC V-1/V-2): fit on each fold, score its held-out part, and keep
     the out-of-fold predictions for ensembling (V-4)."""
     X, y, encoder = data["X"], data["y"], data["encoder"]
-    oof = np.zeros((_rows(X), oof_columns(spec.paradigm, encoder)))
+    # NaN = never predicted: the earliest block of a split by time (SPEC V-7)
+    oof = np.full((_rows(X), oof_columns(spec.paradigm, encoder)), np.nan)
     fold_scores, est, fold_models = [], None, []
     for tr, va in data["splits"]:
         est = build_estimator(spec, config, build_opts)
         est.fit(take(X, tr), take(y, tr))
         if data.get("keep_folds"):
             fold_models.append(est)
-        X_va, y_va = take(X, va), take(y, va)
-        fold_scores.append(evaluate(spec.paradigm, est, X_va, y_va, data.get("extra", ())))
-        oof[va] = fold_predictions(est, X_va, encoder)
+        scores, oof[va] = _score_part(spec, est, take(X, va), take(y, va), data)
+        fold_scores.append(scores)
     scores = summarize_folds(fold_scores)
     with tempfile.TemporaryDirectory() as tmp:
         est.save(tmp)  # last fold's model, used only when refit=False
@@ -205,6 +215,7 @@ def train(
     feature_engineering: Any = True,
     target_transform: Optional[str] = "auto",
     groups: Any = None,
+    times: Any = None,
     validation_size: float = 0.2,
     validation_data: Optional[tuple[Any, Any]] = None,
     refit: bool = True,
@@ -235,6 +246,8 @@ def train(
     id_columns    row-id columns to leave out of the features; None = detect (SPEC D-8)
     cv            "auto" (5 folds up to 50k rows, else holdout), N folds, or 0 = holdout
     groups        column name or array: rows of one group stay in the same fold
+    times         column name or array of dates or numbers: every model is tested on rows
+                  later than those it trained on (SPEC V-7)
     feature_engineering  engineered features (SPEC F): True, False, or a dict of groups,
                   e.g. {"sums": True, "ordinal_skip": ["Grade"]}
     target_transform  regression: "log" trains on log(1 + y) and predicts back in target
@@ -262,6 +275,7 @@ def train(
     params = dict(params or {})
     if tune_threshold and paradigm != Paradigm.CLASSIFICATION:
         raise ValueError("tune_threshold is for classification only (SPEC K-1)")
+    check_times(times, groups, validation_data)
 
     if not ray.is_initialized():
         ray.init(ignore_reinit_error=True, log_to_driver=verbose > 0)
@@ -279,6 +293,8 @@ def train(
 
         if tune_options is not None and tune_options.num_samples > 1:
             raise NotImplementedError("Hyperparameter search on the distributed tier is not built yet")
+        if times is not None:
+            raise NotImplementedError("Validation by time (times) is not built for the distributed tier yet")
         if target_transform == "log":
             raise NotImplementedError("target_transform='log' is not built for the distributed tier yet")
         model = train_distributed(
@@ -315,7 +331,7 @@ def train(
 
     from ..data import detect_id_columns
 
-    group_values = groups_from(X, groups)
+    group_values, time_values = groups_from(X, groups), times_from(X, times)
     ids = list(id_columns) if id_columns is not None else detect_id_columns(X)
     if not isinstance(X, pd.DataFrame):
         ids = []
@@ -334,14 +350,20 @@ def train(
     if n_folds:
         from ..core.targets import TargetEncoder
 
-        splits = make_splits(paradigm, y, n_folds, group_values, random_state)
+        splits = make_time_splits(paradigm, y, time_values, n_folds) if time_values is not None else \
+            make_splits(paradigm, y, n_folds, group_values, random_state)
         data = {"X": X, "y": y, "splits": splits,
                 "encoder": TargetEncoder().fit(y, paradigm.value)}
         validation = {"scheme": "cv", "folds": n_folds, "grouped": group_values is not None}
-        data["keep_folds"] = final == "bag"
+        # Ordered by time the first fold models saw little data, so their average is no final model
+        bag = final == "bag" and time_values is None
+        data["keep_folds"] = bag
     elif validation_data is not None:
         X_tr, y_tr = X, y
         X_val, y_val = validation_data
+    elif time_values is not None:
+        tr, va = time_holdout(paradigm, y, time_values, validation_size)
+        X_tr, X_val, y_tr, y_val = take(X, tr), take(X, va), take(y, tr), take(y, va)
     else:
         stratify = y if paradigm == Paradigm.CLASSIFICATION and _can_stratify(y) else None
         X_tr, X_val, y_tr, y_val = train_test_split(
@@ -352,6 +374,12 @@ def train(
         data = {"X_train": X_tr, "y_train": y_tr, "X_val": X_val, "y_val": y_val}
         validation = {"scheme": "validation_data" if validation_data is not None else "holdout",
                       "size": None if validation_data is not None else validation_size}
+        bag = False
+    if time_values is not None:
+        from ..core.targets import TargetEncoder
+
+        data.update(ordered=True, encoder=TargetEncoder().fit(y, paradigm.value))
+        validation["ordered_by"] = times if isinstance(times, str) else getattr(times, "name", None) or "times"
 
     data["extra"] = extra_metrics(paradigm, profile, metric)  # SPEC G-4
     opts = tune_options or TuneOptions(num_samples=1)
@@ -409,11 +437,16 @@ def train(
     if n_folds and best.checkpoint:
         with best.checkpoint.as_directory() as ckpt:
             oof = np.load(Path(ckpt) / OOF_FILE)
+        if time_values is not None:
+            latest = latest_scores(paradigm, y, time_values, n_folds, oof, data["extra"])
+            validation["latest"] = {k: v for k, v in latest.items() if k in metrics}
     if final == "bag":
-        validation["final"] = "bag" if n_folds else "refit"
-        if not n_folds:
-            validation["final_note"] = "bag needs cross-validation; refit on all rows instead"
-    if final == "bag" and n_folds:  # SPEC V-6: average the fold models, no refit
+        validation["final"] = "bag" if bag else "refit"
+        if not bag:
+            validation["final_note"] = (
+                "bag would average models that never saw the latest rows; refit on all rows instead" if n_folds else
+                "bag needs cross-validation; refit on all rows instead")
+    if bag:  # SPEC V-6: average the fold models, no refit
         from ..core.targets import TargetEncoder
         from .ensemble import FoldBagEstimator
 
@@ -613,6 +646,16 @@ def compare(
     if metric in df:
         df = df.sort_values(metric, ascending=METRIC_MODES[metric] == "min")
     return df.reset_index(drop=True)
+
+
+def check_times(times, groups, validation_data) -> None:
+    if times is None:
+        return
+    if groups is not None:
+        raise ValueError("Give either times or groups, not both: choose the one that matches how the model will "
+                         "be used (SPEC V-7)")
+    if validation_data is not None:
+        raise ValueError("times decides which rows validate, so it cannot go together with validation_data")
 
 
 def _can_stratify(y) -> bool:

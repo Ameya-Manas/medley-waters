@@ -1,6 +1,6 @@
 # Medley-Waters Specification
 
-Status: v0.20 draft · Scope: Regression, Classification, RAG (section Q), recommendation (section U), LLM fine-tuning (section FT) and an MCP server (section P). Clustering
+Status: v0.21 draft · Scope: Regression, Classification, RAG (section Q), recommendation (section U), LLM fine-tuning (section FT) and an MCP server (section P). Clustering
 must follow the same contracts when it arrives.
 
 Each rule is numbered so tests and pull requests can cite it ("implements D-3").
@@ -334,6 +334,55 @@ training, prediction, ensembles and serving share it. `feature_engineering=False
   In `auto_train` every candidate keeps its fold models and an ensemble combines them
   without refitting. It needs cross-validation: with a holdout the model is refit and
   `info()["validation"]` says why. `info()["validation"]["final"]` records which was used.
+- **V-7 Validation by time.** `times` (`--time-col COL`; a column name or an array of dates or
+  numbers) orders the rows. They are cut into N + 1 blocks of about equal size; test i trains
+  on blocks 1..i and scores block i + 1, so no model sees rows later than, or from the same
+  moment as, those it is tested on. With a holdout the latest `validation_size` rows
+  validate. A date that is missing or unreadable, too few different moments, or a part with
+  one class only is an error that says what to do. The first block is never tested: its
+  out-of-fold rows are NaN and count nowhere (metrics, ensembling, thresholds). `info()
+  ["validation"]` holds `ordered_by` and `latest`, the scores of the last test alone, which
+  the CLI prints. A class that first appears in a tested block counts as an error of that
+  model. The time column stays a feature unless dropped; `--drop` with the same column still
+  orders by it. `times` with `groups` or `validation_data`, or on the distributed tier, is
+  an error. `final="bag"` falls back to a refit, because the first fold models saw few rows.
+  Splits a model makes inside its own training rows (early stopping, F-12) stay random.
+
+## 7a-2. Data check (DC)
+
+A table can make a model look better than it will be in use. The check looks for the
+reasons that leave a measurable trace. Code: `medley_waters.data.checks`; guide:
+`docs/data-check-how-it-works.md`.
+
+- **DC-1 Interface.** `mw.check_data(df, target, task="auto", new_data=None, ...)` returns
+  `rows`, `columns`, `target`, `task`, `findings` and `options`. A finding has a `kind`, a
+  `level` (`warning` or `note`), `columns`, a `message`, a `question` for the user, the
+  `mw train` `option` that deals with it, and its `evidence`. `options` joins the options of
+  all warnings (the careful choice). The check never changes data, and needs neither Ray nor
+  a language model. Tables above 10,000 rows are sampled for the tests that train models.
+- **DC-2 Leaks.** Each column alone predicts the target out of fold (R2 on ranks, or the
+  Gini score 2 x AUC - 1). A warning: a strength of at least 0.98; or at least 0.70 with a
+  step down of 0.30 to the other columns; or values that are at least 99% pure and cover 40%
+  of a class while the other columns have none. A note: the strongest column reaches 0.50 and
+  leads by 0.35, or a quick model on all columns reaches 0.98. For free text, dates and
+  columns with very many values only whether the cell is filled in counts.
+- **DC-3 Formulas.** A numeric target that is an exact sum or product of other columns (95%
+  of the rows) is a warning. With several columns no option is given: the user decides.
+- **DC-4 Groups.** For columns that may name a person or thing, the same test rows are
+  predicted twice with equally many training rows: by a model that saw other rows of their
+  groups, and by one that did not. A warning needs a difference of at least 0.02 and 3
+  standard errors, counted by group. Option: `group_col`.
+- **DC-5 Time.** The same for date columns, with rows of the same period against earlier rows
+  only. Option: `time_col`, which wins over `group_col` in `options`.
+- **DC-6 Simple checks.** Columns that count the rows, constant columns, exact copies of rows
+  beyond what chance explains, classes with fewer rows than folds, rows without an answer.
+  With `new_data` (a sample of the rows to predict): columns that are absent or empty there
+  are warnings, and groups or dates that are not new there turn DC-4 and DC-5 into notes.
+- **DC-7 Command line.** `mw check DATA --target COL [--new-data FILE] [--json]` prints the
+  findings and the careful `mw train` command. `mw train` runs the check on in-memory tables
+  with one single-label target, prints the warnings, stores the result under `data_check` in
+  `report.json`, and changes nothing else; if the check fails, training goes on. `--no-check`
+  skips it. A way to validate that the user has chosen is not questioned.
 
 ## 7b. Ensembling (E)
 
@@ -953,7 +1002,7 @@ API: it adds no modelling of its own. Code: `medley_waters.mcp_server`; the `mcp
   `rag_index_info` and `rag_index` (with `colbert`, `visual` and their model options,
   Q-27, Q-30; `rag_search` and `rag_ask` take `source` and `colbert`, `rag_ask` also
   `vision_model`, mode `full`, `decompose` and `abstain` (Q-37..Q-40), and page results
-  carry the path of their image); the tabular tools `list_algorithms`, `train_model`,
+  carry the path of their image); the tabular tools `list_algorithms`, `check_data` (DC-1, read-only), `train_model`,
   `predict`, `explain`, `list_models`, `model_info`; the recommendation tools
   `recommend_train` (a job) and `recommend` (in process, user / users / items /
   similar_to; `model_info` accepts a recommender too); the fine-tuning tools of FT-31; and
@@ -989,7 +1038,8 @@ API: it adds no modelling of its own. Code: `medley_waters.mcp_server`; the `mcp
   ended when its server stopped is listed as `lost`. Running jobs are stopped when the
   server exits, unless `--keep-jobs`.
 - **P-6 Tabular results.** `train_model` returns the model folder, task, algorithm,
-  metrics, validation scheme and leaderboard (from `report.json`, L-6). `predict` writes
+  metrics, validation scheme and leaderboard (from `report.json`, L-6), and the warnings of
+  the data check when there are any. `predict` writes
   the file of L-8 and returns its path, row count, prediction columns, a summary
   (counts per class, or mean/quantiles) and a preview. `explain` without data returns
   the importance saved at training (X-5); with data it returns columns ranked by mean
@@ -1485,11 +1535,13 @@ original model. It learns from example answers (supervised fine-tuning, SFT), fr
 - **L-13 Fine-tuning.** `mw finetune check DATA`, `mw finetune train DATA` (or `--resume RUN`),
   `mw finetune predict MODEL DATA [-o FILE]`, `mw finetune eval MODEL DATA`,
   `mw finetune serve MODEL`, `mw finetune info MODEL` and `mw finetune options` (section FT). Only the data is required.
+- **L-14 Data check.** `mw check DATA --target COL` (section DC) and, in `mw train`,
+  `--no-check`, `--group-col COL` (V-2) and `--time-col COL` (V-7).
 - **L-11 MCP.** `mw mcp [--root DIR]... [--http [--host] [--port]] [--max-jobs N]
   [--allow-remote] [--keep-jobs]` serves the tools of section P. It prints one line to
   stderr saying where it listens and which roots it may use.
 
-## 10. Out of scope for v0.20
+## 10. Out of scope for v0.21
 
 A graphical UI (planned after the CLI), neural tabular models on the distributed tier, TabPFN
 (its current weights are non-commercial and need a sign-in token),

@@ -1,6 +1,7 @@
 """Command-line interface (SPEC L).
 
     mw train  DATA --target COL [--task regression|classification] [--tune-threshold]
+    mw check  DATA --target COL      leaks, repeated people or things, time order (SPEC DC)
     mw predict MODEL DATA [-o predictions.csv]
     mw serve  MODEL [--port 8000]
     mw info   MODEL
@@ -118,6 +119,12 @@ def cmd_train(args) -> int:
         missing = [t for t in targets if t not in data.columns]
         if missing:
             raise CLIError(f"Target column(s) {missing} not in the dataset. Columns: {list(data.columns)}")
+        # Read before --drop, so that a column can order or group the rows without being a feature
+        order_by = {}
+        for flag, col in (("--group-col", args.group_col), ("--time-col", args.time_col)):
+            if col and (col not in data.columns or col in targets):
+                raise CLIError(f"{flag} {col!r} is not a feature column of the dataset")
+            order_by[flag] = data[col] if col else None
         if args.drop:
             data = data.drop(columns=[c for c in _split_list(args.drop) if c in data.columns])
         if args.label_sep is not None:
@@ -150,6 +157,12 @@ def cmd_train(args) -> int:
             y = raw[targets[0]].reindex(y.index).rename(targets[0])
     if task == "regression" and len(targets) > 1:
         raise CLIError("Several target columns means multi-label classification; use --task classification")
+    if args.time_col and not in_memory:
+        raise CLIError("--time-col is not built for the distributed tier yet")
+    if args.time_col and (args.group_col or args.validation_data):
+        raise CLIError("--time-col cannot go together with "
+                       + ("--group-col: choose the one that matches how the model will be used" if args.group_col
+                          else "--validation-data: both decide which rows validate"))
 
     validation = None
     if args.validation_data:
@@ -158,8 +171,6 @@ def cmd_train(args) -> int:
 
     id_columns = None if not args.id_columns else (
         [] if args.id_columns == "none" else _split_list(args.id_columns))
-    if args.group_col and in_memory and args.group_col not in X.columns:
-        raise CLIError(f"--group-col {args.group_col!r} is not a column of the dataset")
     fe: Any = not args.no_feature_engineering
     if fe and (args.no_ordinal or args.ordinal_skip or args.no_skew_fix or args.features):
         fe = {}
@@ -176,12 +187,14 @@ def cmd_train(args) -> int:
     common = dict(
         cv="auto" if args.cv is None else args.cv,
         feature_engineering=fe, target_transform=args.target_transform,
-        groups=X[args.group_col].to_numpy() if args.group_col and in_memory else None,
+        groups=order_by["--group-col"].loc[X.index].to_numpy() if args.group_col and in_memory else None,
         device=args.device, column_types=_column_types(args) or None, id_columns=id_columns,
         validation_size=args.validation_size, validation_data=validation,
         distributed=distributed if in_memory else True, num_workers=args.workers,
         memory_limit_bytes=limit, random_state=args.seed, explain=args.explain,
     )
+    if args.time_col:  # SPEC V-7
+        common["times"] = order_by["--time-col"].loc[X.index]
     if args.final != "refit":  # SPEC V-6
         common["final"] = args.final
     if args.text_features != "auto" or args.embedding_model:  # SPEC N-1
@@ -229,6 +242,15 @@ def cmd_train(args) -> int:
                              "(e.g. a score on log prices), use --metric rmsle: models then train on "
                              "log(1 + target)")
 
+    data_check = None
+    if in_memory and len(targets) == 1 and args.label_sep is None and not args.no_check:  # SPEC DC-7
+        from medley_waters.check_cli import warn_before_training
+
+        data_check = warn_before_training(
+            X, y, targets[0], task, group_col=args.group_col, time_col=args.time_col,
+            own_validation=validation is not None, id_columns=id_columns, column_types=common["column_types"],
+            seed=args.seed, say=lambda text: _print(args, text))
+
     if args.algorithm == "auto":
         _print(args, f"Comparing algorithms for {task} ...")
         model, board = mw.auto_train(task, X, y, candidates=_split_list(args.candidates) or None,
@@ -252,6 +274,8 @@ def cmd_train(args) -> int:
     report = {"model_path": str(out.resolve()), "data": str(args.data), "target": targets,
               "seconds": round(time.time() - started, 1), "leaderboard": board.to_dict(orient="records"),
               **info}
+    if data_check is not None:
+        report["data_check"] = data_check
     if model.explanation is not None:
         report["importance"] = model.explanation
     (out / "report.json").write_text(json.dumps(report, indent=2, default=str))
@@ -266,6 +290,9 @@ def cmd_train(args) -> int:
     validation = info.get("validation") or {}
     scheme = (f"{validation['folds']}-fold cross-validation" + (", grouped" if validation.get("grouped") else "")
               if validation.get("scheme") == "cv" else "holdout split")
+    if validation.get("ordered_by"):
+        scheme = (f"{validation['folds']} tests in time order by {validation['ordered_by']}"
+                  if validation.get("scheme") == "cv" else f"tested on the latest rows by {validation['ordered_by']}")
     if len(board) > 1:
         records = board.to_dict(orient="records")
         for r in records:  # show the primary metric as "mean ± spread"
@@ -321,6 +348,9 @@ def cmd_train(args) -> int:
             continue
         std = model.metrics.get(f"{k}_std")
         _print(args, f"  {k:<18} {v:.4f}" + (f" ± {std:.4f}" if std is not None else ""))
+    if primary in (validation.get("latest") or {}):  # SPEC V-7
+        _print(args, f"  the latest test alone: {primary} {validation['latest'][primary]:.4f} (closest to real use: "
+                     "the newest rows, predicted by a model that saw nearly all earlier ones)")
     if model.decision:
         from medley_waters.ray_backend.threshold import describe
 
@@ -623,6 +653,12 @@ def build_parser() -> argparse.ArgumentParser:
     t.add_argument("--group-col", metavar="COL",
                    help="keep rows with the same value in COL in the same fold (e.g. a family "
                         "or customer column)")
+    t.add_argument("--time-col", metavar="COL",
+                   help="a date or number that orders the rows in time: every test is on later rows than the "
+                        "training rows. Use it when the model will predict the future")
+    t.add_argument("--no-check", action="store_true",
+                   help="skip the data check (mw check) that warns about leaks, repeated people or things, "
+                        "and time order")
     t.add_argument("--no-feature-engineering", action="store_true",
                    help="don't split combined columns (e.g. 'B/0/P') or derive id-group features")
     t.add_argument("--no-ordinal", action="store_true",
@@ -703,6 +739,10 @@ def build_parser() -> argparse.ArgumentParser:
     d = sub.add_parser("doctor", help="show GPUs and installed backends")
     d.add_argument("--json", action="store_true")
     d.set_defaults(func=cmd_doctor)
+
+    from .check_cli import add_check_parser
+
+    add_check_parser(sub)
 
     from .rag_cli import add_rag_parser
 

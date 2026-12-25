@@ -16,6 +16,7 @@ from typing import Any, Optional
 from . import algorithms as _builtin  # noqa: F401  (registers built-ins)
 from .core import (REGISTRY, AlgorithmSpec, Estimator, GpuSupport, Paradigm, SklearnStyleEstimator,
                    register)
+from .data.checks import check_data
 from .devices import hardware
 from .ray_backend import ModelDeployment, auto_train, TrainedModel, TuneOptions, compare, shutdown, train
 from .ray_backend import serve_model as serve
@@ -23,7 +24,7 @@ from . import rag  # noqa: E402  (retrieval-augmented generation, SPEC Q; models
 from . import recommend  # noqa: E402  (recommendation systems, SPEC U)
 from . import finetune  # noqa: E402  (LLM fine-tuning, SPEC FT)
 
-__version__ = "0.20.0"
+__version__ = "0.21.0"
 
 
 def list_algorithms(
@@ -41,6 +42,6 @@ load = TrainedModel.load
 
 __all__ = [
     "AlgorithmSpec", "Estimator", "GpuSupport", "hardware", "ModelDeployment", "Paradigm", "REGISTRY",
-    "SklearnStyleEstimator", "TrainedModel", "auto_train", "TuneOptions", "compare", "finetune", "get_algorithm",
+    "SklearnStyleEstimator", "TrainedModel", "auto_train", "TuneOptions", "check_data", "compare", "finetune", "get_algorithm",
     "list_algorithms", "load", "rag", "recommend", "register", "serve", "shutdown", "train",
 ]

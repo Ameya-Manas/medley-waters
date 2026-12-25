@@ -24,7 +24,7 @@ from ..core import REGISTRY, Estimator, Paradigm
 from ..core.targets import TargetEncoder
 from .metrics import METRIC_MODES
 from .model import TrainedModel
-from .validation import fold_predictions, scores_from_oof
+from .validation import fold_predictions, predicted_rows, scores_from_oof, take
 
 GREEDY_ROUNDS = 25
 
@@ -63,6 +63,9 @@ def choose_combiner(encoder: TargetEncoder, y, oofs: list[np.ndarray], metric: s
     """Score average / weighted / stack on OOF predictions; return the best."""
     task = encoder.task_
     k = len(oofs)
+    n, known = len(oofs[0]), predicted_rows(np.hstack(oofs))
+    if len(known) < n:  # split by time (SPEC V-7): the first block was never predicted
+        y, oofs = take(y, known), [o[known] for o in oofs]
     candidates: list[dict[str, Any]] = []
 
     w = np.full(k, 1 / k)
@@ -91,9 +94,9 @@ def choose_combiner(encoder: TargetEncoder, y, oofs: list[np.ndarray], metric: s
     candidates.append({"method": "weighted", "weights": w, "meta": None, "oof": mix,
                        "scores": scores_from_oof(encoder, y, mix, extra)})
 
-    if task != "multilabel":
+    Y = encoder.transform(y) if task != "multilabel" else None
+    if task == "regression" or (Y is not None and np.unique(Y).size == len(encoder.classes_)):
         Z = _stack_features(oofs, task)
-        Y = encoder.transform(y)
         meta = _meta_model(task)
         method = "predict" if task == "regression" else "predict_proba"
         inner = cross_val_predict(meta, Z, Y, cv=5, method=method)
@@ -106,6 +109,10 @@ def choose_combiner(encoder: TargetEncoder, y, oofs: list[np.ndarray], metric: s
     for c in candidates[1:]:
         if _better(c["scores"][metric], best["scores"][metric], metric):
             best = c
+    if len(known) < n:
+        full = np.full((n, best["oof"].shape[1]), np.nan)
+        full[known] = best["oof"]
+        best["oof"] = full
     best["all_scores"] = {c["method"]: c["scores"][metric] for c in candidates}
     return best
 
