@@ -16,8 +16,9 @@ REPLY_TOKENS = 1600
 
 SYSTEM = """You help to improve a prediction model on a table. You propose changes; a program measures each one \
 and keeps those that clearly help. The model is boosted trees, so rescaling or taking the log of a single column \
-does nothing. What helps is knowledge about what the columns MEAN: ratios (cost per person), differences between \
-related columns, totals of parts, durations between dates, conditions experts use.
+does nothing. What helps is knowledge about what the columns MEAN and about the world: ratios (cost per person), \
+differences between related columns, totals of parts, durations between dates, conditions experts use, distances to \
+places you know (with latitude and longitude, use the coordinates of the cities or areas that matter there).
 
 Reply with one JSON object and nothing else, compact, without extra spaces or line breaks:
 {"actions": [
