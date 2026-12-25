@@ -76,3 +76,64 @@ before the first idea, and no language model can overrule it.
 **It is compared with nothing.** "The agent reached 0.86" means little if `mw train` alone reaches 0.86 in the same
 time. So the plain run is always part of the study, and it is delivered if it wins.
 
+## 4. Which language model
+
+The checks, the test and the report are the same with every model. The model decides only how good the ideas are.
+
+| You have | `--llm` | Notes |
+|---|---|---|
+| A key for Claude or OpenAI | `anthropic`, `openai:MODEL` | the best ideas, and nothing to install. It sees column names, types and summary numbers, never rows (example values only with `--share-examples`) |
+| A server for bigger models (vLLM, LM Studio, llama.cpp) | `openai:MODEL --llm-url http://HOST:PORT/v1` | anything with an OpenAI-compatible address |
+| **A PC with 16 GB of memory** | `ollama:qwen3.5:9b` | `ollama pull qwen3.5:9b`, a download of 6.6 GB. See below |
+| A PC with 8 GB | `ollama:qwen3.5:4b`, or `none` | the conversation works; ideas rarely help |
+| Nothing | `none` | a fixed plan of ratios and differences |
+
+`auto`, the default, takes Ollama if it runs, then a key if one is set, then a local model if there is a GPU, else `none`.
+It never downloads a model by surprise.
+
+**On 16 GB.** We tried two models on a machine with 15 GB of memory, 4 CPU cores and no graphics card:
+
+| | Qwen3.5 9B | Gemma 4 26B, compressed to 11 GB |
+|---|---|---|
+| Memory while it runs | about 9 GB | about 14 GB; it was stopped once for lack of memory |
+| Speed | 3 tokens per second | 5 alone, 2.5 once the experiments need memory too |
+| A batch of eight ideas | 1 to 2 minutes | 1 to 2 minutes |
+| An answer in the conversation | 45 seconds | not tried |
+
+So take the 9B model. Gemma 4 26B is an 18 GB download in Ollama, too large here; on 32 GB it is worth a try. A PC with
+faster memory than our cloud machine will also be faster.
+
+Three things in mw make this fit. The model and the experiments take turns instead of running side by side. The model
+leaves memory before the two final trainings, which need the most. And with Ollama, mw asks for enough room for the
+prompt: by itself Ollama [reads only the first 4,096 tokens](https://docs.ollama.com/context-length) on a PC and
+drops the rest without a word.
+
+If memory is still short, close the browser before the final training, use `ollama:qwen3.5:4b`, or start with
+`--llm none`.
+
+## 5. Measured
+
+MEASURED_SECTION
+
+## 6. The alternatives
+
+| Alternative | What it is | Why it is not the default |
+|---|---|---|
+| **The agent writes Python** ([AIDE](https://arxiv.org/abs/2502.13138), [MLE-STAR](https://arxiv.org/abs/2506.15692), [MLZero](https://arxiv.org/abs/2505.13941)) | a tree or a team of agents writes, runs and repairs whole programs. The best reach a medal in over 60% of the Kaggle tasks of [MLE-bench](https://github.com/openai/mle-bench), with the strongest online models and 12 to 24 hours per task | It can do far more than a menu. It also needs a safe place to run unknown code (hard on Windows), a strong model and much time, and its result is a program to maintain. A menu works with small models and gives you one `mw train` command. The better choice when you have the budget and the task is unusual |
+| **[CAAFE](https://arxiv.org/abs/2305.03403)** | the model writes pandas code for new columns, kept if they help in validation | The closest relative of `mw agent`. It runs generated code and has no locked test and no rival |
+| **[OpenFE](https://arxiv.org/abs/2211.12507), or `mw train` itself** | tries thousands of combinations without a language model | On [27 tables](https://arxiv.org/abs/2410.17787) OpenFE improved 21, while GPT-4o-mini and Gemini 1.5 Flash made more tables worse than better, because their ideas were kept unmeasured-by-luck and were too simple. mw already tries pairs of columns by itself (SPEC F-11), so the agent has to add *meaning* on top |
+| **Evolution of ideas** ([LLM-FE](https://arxiv.org/abs/2503.14434)) | many rounds, with the best ideas as parents | More tries, more luck to guard against. Batches with the results so far are a small version of it |
+| **One idea at a time** | the model reacts to every result | Slow with a local model, and no better in our setting: most ideas do not depend on each other |
+| **Keep whatever scores better** | simple, finds more | Mostly finds luck; see section 3 |
+| **A larger list of agents (planner, coder, critic)** | roles talk to each other | Many more tokens. The critic here is plain code, which cannot be talked round |
+| **LangGraph, CrewAI and similar** | frameworks for agent loops | The loop is about 40 lines. A framework would be one more dependency to keep up with |
+
+## 7. What it cannot do yet
+
+- Only tables with one target, regression or classification, that fit in memory. RAG, recommendations and fine-tuning are
+  planned with the same conversation.
+- New columns come from one row at a time. "Average of this customer's last five orders" needs other rows and is
+  not on the menu.
+- A single locked test has luck of its own. On small tables its interval is wide, and the report shows it.
+- One locked test cannot be used twice. If you change your mind after reading the report and run again on the same table,
+  the new test is no longer unseen.
