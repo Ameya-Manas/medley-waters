@@ -108,6 +108,13 @@ def make_time_splits(paradigm: Paradigm, y, times: np.ndarray, n_folds: int):
     return splits
 
 
+def latest_scores(paradigm: Paradigm, y, times: np.ndarray, n_folds: int, oof: np.ndarray, extra=()) -> dict[str, float]:
+    """Scores on the last test only. Its model trained on nearly all rows and its test rows are
+    the newest, so it resembles real use more than the earlier tests do."""
+    _, rows = make_time_splits(paradigm, y, times, n_folds)[-1]
+    return scores_from_oof(TargetEncoder().fit(y, paradigm.value), take(y, rows), oof[rows], extra)
+
+
 def time_holdout(paradigm: Paradigm, y, times: np.ndarray, size: float):
     """(train_idx, valid_idx): the latest ``size`` share of the rows is the validation part."""
     order = np.argsort(times, kind="stable")

@@ -5,11 +5,12 @@ with the same three calls whatever the algorithm. Data can be any size and any
 mix of numbers, categories, dates and free text, and a GPU is used automatically
 when one is present. The rules are in [SPEC.md](SPEC.md).
 
-What is in it (v0.20.0):
+What is in it (v0.21.0):
 
 | Paradigm | Command | Section |
 |---|---|---|
 | Regression and classification (binary, multi-class, multi-label) on tables, text or both | `mw train`, `mw predict`, `mw serve` | [Command line](#command-line) |
+| Check whether a table is safe to train on: leaks, repeated people or things, time order | `mw check` | [Check the data](#check-the-data-first) |
 | Retrieval-augmented generation: ask your own documents | `mw rag` | [Ask your documents](#ask-your-documents-rag) |
 | Recommendation systems | `mw recommend` | [Recommend items](#recommend-items-recommendation-systems) |
 | Fine-tune a small language model on your own question-answer examples | `mw finetune` | [Fine-tune a model](#fine-tune-a-language-model) |
@@ -22,6 +23,7 @@ Installation is under [Install](#install).
 ## Command line
 
 ```bash
+mw check data.csv --target price                            # would a score on this table be too good to be true?
 mw train data.csv --target price --task regression          # picks the best algorithm, saves the model
 mw train s3://bucket/events/ --target churned --task classification   # large data: distributed on Ray
 mw train news.csv --target tags --label-sep "|"              # multi-label
@@ -42,7 +44,7 @@ mw mcp --root .                                    # let Claude / Cursor / VS Co
 Only the dataset and the target are required. By default `mw train` uses 5-fold
 cross-validation (holdout above 50k rows), shows each score as mean ± spread, and
 tries an ensemble of the top three models, keeping it only if it scores better
-out-of-fold. `--cv N`, `--group-col COL` and `--no-ensemble` change that.
+out-of-fold. `--cv N`, `--group-col COL`, `--time-col COL` and `--no-ensemble` change that.
 Combined columns such as `Cabin = "B/0/P"` are split into typed parts, and ids like
 `0013_01` give group-size and member features automatically
 (`--no-feature-engineering` to turn off). `mw train --help` lists the options:
@@ -50,6 +52,32 @@ Combined columns such as `Cabin = "B/0/P"` are split into typed parts, and ids l
 `--id-columns`, `--text-columns`, `--column-type COL=TYPE`, `--ensemble-size K`,
 `--validation-data`, `--distributed`, `--ray-address`, `-o` and more. `--task` is
 optional: it is inferred from the target. Every command also takes `--json`.
+
+### Check the data first
+
+A model can score 0.97 in cross-validation and fail in real use, because the table gives the
+answer away. `mw check` looks for that, and `mw train` prints its warnings before it trains:
+
+```
+$ mw check loans.csv --target defaulted
+  ! collection_fees_charged alone predicts defaulted far better than any other column.
+    Is collection_fees_charged already known at the moment you want to predict defaulted? If not:
+    --drop collection_fees_charged
+```
+
+It finds columns known only after the answer, targets that are an exact sum or product of
+other columns, several rows of one person or thing, and time order. It changes nothing: the
+questions are yours to answer. `--new-data FILE`, a sample of the rows you will predict,
+answers some of them. Two options of `mw train` deal with the last two:
+
+- `--group-col patient_id` never puts rows of one patient in training and validation at once.
+- `--time-col date` tests every model on later rows than those it trained on. Use it when the
+  model will predict the future.
+
+How it works, what it found in 53 public tables, what it misses, and the alternatives:
+[docs/data-check-how-it-works.md](docs/data-check-how-it-works.md).
+
+### Explanations, thresholds and text
 
 SHAP explanations are off by default (`pip install "medley-waters[explain]"`).
 `--explain` on `mw train` saves which columns drive the predictions to
@@ -383,6 +411,7 @@ your documents, all on your machine. Install the extra once: `pip install -e ".[
 | `rag_search` | best passages from your documents with their sources (the agent writes the answer) |
 | `rag_ask` | medley-waters' own cited answer, with `mode`, `corrective`, `verify`, `reranker`, `llm`, `local_only` |
 | `rag_index`, `rag_index_info` | build or update an index; describe it |
+| `check_data` | reasons why a score on a table would be too good, with questions for you |
 | `train_model` | `mw train` as a background job; returns a job id at once |
 | `job_status`, `list_jobs`, `cancel_job` | follow a job (last log lines, result), or stop it |
 | `predict`, `explain` | predictions file + summary; SHAP ranking and one row's contributions |
@@ -434,6 +463,7 @@ tool by hand. How it works, step by step: [docs/mcp-how-it-works.md](docs/mcp-ho
 import medley_waters as mw
 
 mw.list_algorithms("classification")                 # browse (JSON-friendly, UI-ready)
+mw.check_data(df, "label")["findings"]                # leaks, groups, time order
 board = mw.compare("classification", X, y)            # leaderboard across algorithms
 model = mw.train("classification", "lightgbm", df, target="label",
                  tune_options=mw.TuneOptions(num_samples=20))   # Ray Tune search

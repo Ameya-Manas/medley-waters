@@ -212,6 +212,7 @@ def test_v7_time_col_on_the_command_line(sales, tmp_path, capsys):
     assert main(base + ["--drop", "date", "--cv", "3", "-o", str(tmp_path / "m")]) == 0
     out = capsys.readouterr().out
     assert "3 tests in time order by date" in out and "Data check" not in out
+    assert "the latest test alone: rmse" in out
     model = mw.load(tmp_path / "m")
     assert model.validation["ordered_by"] == "date" and "date" not in model.estimator.feature_names_
     assert main(base + ["--group-col", "promo"]) == 1

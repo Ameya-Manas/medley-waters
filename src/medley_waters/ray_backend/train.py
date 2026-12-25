@@ -31,7 +31,7 @@ from ..devices import cluster_gpus, device_policy
 from ._compat import patch_tune_snapshot_race
 from .metrics import DEFAULT_METRIC, METRIC_MODES, evaluate, extra_metrics
 from .model import TrainedModel
-from .validation import (fold_predictions, groups_from, make_splits, make_time_splits, oof_columns,
+from .validation import (fold_predictions, groups_from, latest_scores, make_splits, make_time_splits, oof_columns,
                          resolve_cv, scores_from_oof, summarize_folds, take, time_holdout, times_from)
 
 OOF_FILE = "oof.npy"
@@ -437,6 +437,9 @@ def train(
     if n_folds and best.checkpoint:
         with best.checkpoint.as_directory() as ckpt:
             oof = np.load(Path(ckpt) / OOF_FILE)
+        if time_values is not None:
+            latest = latest_scores(paradigm, y, time_values, n_folds, oof, data["extra"])
+            validation["latest"] = {k: v for k, v in latest.items() if k in metrics}
     if final == "bag":
         validation["final"] = "bag" if bag else "refit"
         if not bag:

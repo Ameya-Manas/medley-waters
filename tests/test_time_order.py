@@ -104,6 +104,8 @@ def test_time_order_removes_the_false_promise(drifting):
     later = mw.train("regression", "ridge", df.assign(when=pd.to_datetime(df.when).dt.month.astype(str)),
                      **{**kw, "times": pd.to_datetime(df.when)})
     assert usual.metrics["r2"] > later.metrics["r2"] + 0.1
+    latest = later.validation.pop("latest")
+    assert set(latest) <= set(later.metrics) and latest["rmse"] > 0
     assert later.validation == {"scheme": "cv", "folds": 4, "grouped": False, "ordered_by": "when"}
     assert usual.oof is not None and not np.isnan(usual.oof).any()
     assert 0 < np.isnan(later.oof).mean() < 0.3
@@ -125,6 +127,7 @@ def test_auto_ensemble_and_threshold_with_time_order(drifting, tmp_path):
     model.save(tmp_path / "m")
     again = mw.TrainedModel.load(tmp_path / "m")
     assert again.validation["ordered_by"] == "when"
+    assert 0.5 < again.validation["latest"]["f1"] <= 1
     assert list(again.predict(df.head(5))) == list(model.predict(df.head(5)))
 
 

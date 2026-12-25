@@ -348,6 +348,9 @@ def cmd_train(args) -> int:
             continue
         std = model.metrics.get(f"{k}_std")
         _print(args, f"  {k:<18} {v:.4f}" + (f" ± {std:.4f}" if std is not None else ""))
+    if primary in (validation.get("latest") or {}):  # SPEC V-7
+        _print(args, f"  the latest test alone: {primary} {validation['latest'][primary]:.4f} (closest to real use: "
+                     "the newest rows, predicted by a model that saw nearly all earlier ones)")
     if model.decision:
         from medley_waters.ray_backend.threshold import describe
 

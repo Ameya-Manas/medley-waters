@@ -21,7 +21,7 @@ from .ensemble import build_ensemble
 from .train import (TuneOptions, _is_distributed_input, add_importance, build_estimator, check_times,
                     check_metric, refit_resources, resolve_target_transform, text_build_opts,
                     train)
-from .validation import scores_from_oof, times_from
+from .validation import latest_scores, scores_from_oof, times_from
 
 LINEAR_TUNE_SAMPLES = 20  # linear models have one or two hyperparameters
 
@@ -284,7 +284,8 @@ def auto_train(
     if target is not None:
         cols = [target] if isinstance(target, str) else list(target)
         X, y = X.drop(columns=cols), (X[cols[0]] if len(cols) == 1 else X[cols])
-    times_from(X, train_kwargs.get("times"))  # an unreadable date column fails here, not in every candidate
+    # An unreadable date column fails here, not in every candidate
+    time_values = times_from(X, train_kwargs.get("times"))
 
     # SPEC G: the target's shape decides the extra losses and the extra reported metric.
     profile = None
@@ -432,6 +433,9 @@ def auto_train(
                          **ens.metrics, "device": ens.estimator.device_used_})
             if _better(ens.metrics[metric], single_oof, metric):
                 final = ens
+                if "latest" in (ens.validation or {}):  # SPEC V-7: the ensemble's own, not its first member's
+                    ens.validation["latest"] = latest_scores(paradigm, y, time_values, ens.validation["folds"],
+                                                             ens.oof, extra)
 
     # 4. Refit the chosen single model on all data (a fold-model average needs none).
     if final is None and bagged:
