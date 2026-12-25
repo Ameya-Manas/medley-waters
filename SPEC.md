@@ -1477,7 +1477,8 @@ original model. It learns from example answers (supervised fine-tuning, SFT), fr
 
 ## 7n. Agent for tables (AG)
 
-A language model proposes, plain code decides. Measurements and alternatives:
+A language model proposes, plain code decides. The ideas are labelled experimental: on 10 public tables they
+improved a full `mw train` clearly on 2. Measurements and alternatives:
 [docs/agent-how-it-works.md](docs/agent-how-it-works.md).
 
 - **AG-1 Check first.** A study (`mw agent`, `medley_waters.agent.Study`) starts with the data

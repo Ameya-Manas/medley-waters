@@ -135,7 +135,8 @@ def add_agent_parser(sub) -> None:
     a = sub.add_parser(
         "agent", help="let a language model propose improvements; plain code checks, measures and decides",
         description="Point it at a table. It asks what you need, checks the data, locks a test away, tries the ideas "
-                    "of a language model, and says honestly whether they beat plain mw train. In a terminal it holds "
+                    "of a language model (experimental: they help on some tables, by about 1%), and says honestly "
+                    "whether they beat plain mw train. In a terminal it holds "
                     "a conversation first; with --yes, --json or no terminal it needs --target.")
     a.add_argument("data", nargs="?", help="file, folder or glob (csv, tsv, parquet, json, jsonl, xlsx)")
     a.add_argument("-t", "--target", help="column to predict")

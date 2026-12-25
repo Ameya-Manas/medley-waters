@@ -6,6 +6,8 @@ writes the report. This page explains why, how to choose a model (also for a PC 
 measured, and what else could have been done. The rules are SPEC AG-1 to AG-12; the code is in
 [`agent/`](../src/medley_waters/agent/).
 
+**The ideas part is experimental** ([section 5](#5-measured)). The checks, the locked test and the comparison are not.
+
 - [1. Using it](#1-using-it)
 - [2. What happens, step by step](#2-what-happens-step-by-step)
 - [3. Three ways in which an agent fools you](#3-three-ways-in-which-an-agent-fools-you)

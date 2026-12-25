@@ -87,10 +87,15 @@ mw agent loans.csv --llm ollama:qwen3.5:9b    # a model on your own machine
 mw agent loans.csv --llm anthropic            # or Claude, OpenAI, any OpenAI-compatible server, or none
 ```
 
-The language model proposes new columns, columns to leave out and algorithms. Plain code does the rest: it runs the data
-check first, locks a fifth of the rows away, keeps an idea only if its gain is clearly larger than luck, and
+The language model proposes new columns, columns to leave out and algorithms. Plain code does the rest: it runs the
+data check first, locks a fifth of the rows away, keeps an idea only if its gain is clearly larger than luck, and
 finally trains plain `mw train` with the same time. You get the model that is better on the locked rows, and a report
-that says whether the ideas helped. An online model sees column names and summary numbers, never your rows. Which model
+that says whether the ideas helped.
+
+**The ideas are experimental:** on ten public tables, good ones helped on two, by about 1%. The checks, the locked test
+and the comparison are useful with any model, or with none.
+
+An online model sees column names and summary numbers, never your rows. Which model
 to choose (also for a PC with 16 GB), what we measured and the alternatives:
 [docs/agent-how-it-works.md](docs/agent-how-it-works.md).
 
