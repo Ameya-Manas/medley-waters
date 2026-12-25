@@ -223,7 +223,8 @@ mw study finish mw-models/study-defaulted-20261226-101500
 your machine. It sees results for the working rows only. After `study_finish` has begun, no further idea is measured.
 And the questions of the data check go to *you*: Claude shows them as a form
 ([elicitation](https://claude.com/changelog/mcp-elicitation)). A program that has no forms gets them as text with the
-request to ask you, and the report then says "the user, through an assistant".
+request to ask you, and the report then says "the user, through an assistant". The form is tested with the MCP
+library's own client in both versions of the protocol, not yet inside Claude itself.
 
 **What it still can do.** An assistant that may read your files, such as Claude Code, can open the table and look at every row, the
 locked ones too. The study protects you from honest mistakes, not from an assistant that goes looking. It can also start
@@ -233,7 +234,24 @@ says that the test is no longer quite unseen.
 **What leaves your machine.** The assistant's model gets the column names, types, summary numbers and results. Example values only
 if it asks for them with `share_examples`, which its instructions tie to your consent.
 
-TRIAL_SECTION
+**A first trial.** Claude Opus 5.6 ran three studies through these tools, on public tables that were not used in
+section 5, each once (8,000 rows at most, CPU, without the neural models). It saw the results of each batch before the next.
+
+| Table | Ideas tried | Kept | Error on the locked rows, against plain `mw train` | You get |
+|---|---|---|---|---|
+| Taxi tips | 16 | the trip's duration, from four columns of hours and minutes | 2.7% lower, clear | the model with the idea |
+| Forest types, with columns named `X1` to `X10` | 16 | none | not applicable | plain `mw train` |
+| Age of abalones | 24 | weight without the meat | 14% higher, interval just includes 0 | plain `mw train` |
+
+- **Meaning is what helps.** Without the names of the columns there was nothing to know, and nothing was found.
+- **Feedback helps.** The idea kept on abalones came from a near miss in the batch before it.
+- **The assistant saw a leak that the data check missed**: the taxi's `total_amount` contains the tip. It began again
+  without that column.
+- **The locked test did its job.** On abalones the assistant had also added a neural network (`mlp`). It was best in
+  cross-validation. When we repeated its training, it predicted 51 rings for one animal with a wrongly noted height;
+  the highest number in the table is 29.
+
+This is three tables and one try each, so it says how the tools behave, not how much you will gain.
 
 | Alternative | Why it is not used |
 |---|---|

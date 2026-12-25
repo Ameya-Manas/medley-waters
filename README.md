@@ -773,7 +773,7 @@ mw train ...
 - **Early stopping of tuning trials** (ASHA) on top of the TPE search that `--tune` uses now.
 - **GPU-only tabular models** to measure on a real NVIDIA machine: TabDPT, RealMLP, and
   Qwen3-Reranker / Qwen3-Embedding for `mw rag`.
-- **Agent:** the same studies as MCP tools, then RAG, recommendations and fine-tuning.
+- **Agent:** RAG, recommendations and fine-tuning with the same conversation.
 - **Clustering** as a plugin pack on the same registry.
 - **Fine-tuning:** models split across GPUs. DPO when
   someone has preference data.
