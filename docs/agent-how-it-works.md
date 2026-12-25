@@ -115,7 +115,64 @@ If memory is still short, close the browser before the final training, use `olla
 
 ## 5. Measured
 
-MEASURED_SECTION
+**In short: the checks, the locked test and the comparison are worth having with any model. The ideas are
+experimental.** On ten public tables, good ideas helped a full `mw train` on two, by about 1%, and on none of the
+others. That is why `mw agent` always trains the plain version too. All runs: 8,000 rows at most, on a CPU, without
+the neural models.
+
+**Which ideas survive.** 16 ideas for every table, compared with the quick tree model; error on the locked rows.
+
+| Ideas from | Tables × splits | An idea was kept | Error on unseen rows when kept |
+|---|---|---|---|
+| Claude Opus 5.6 | 9 × 3 | 11 of 27 | lower in 10 of 11, by 0.7 to 7.9%; 1.0% higher once |
+| Qwen3.5 9B | 5 × 1 | 1 of 5 | 1.2% lower |
+| Gemma 4 26B (3-bit) | 5 × 1 | 1 of 5 | 0.7% lower |
+| Random formulas, as a control | 9 × 2 | 1 of 18 | 1.0% lower |
+| Claude Opus 5.6, table split by date (bike rentals) | 1 | yes | 4.9% higher |
+
+Claude wrote its ideas from the same descriptions of the tables that the local models get, but without seeing results
+in between, so they were the same for all three splits. The comparison between the models is a rough one: one split
+and other rules for the local models. The tables are public, so any model may have read about them. And the keep rule
+was made stricter after seeing results on these same tables, so expect somewhat less than the first row on your own
+data.
+
+What helped was simple: latitude + longitude (the coast and the lakes run diagonally, and a tree cuts only straight
+along one column), once the distance to the centre of Seattle, how round a diamond is (length / width), and the number
+of late payments. The local models mostly proposed ratios such as `rooms / bedrooms`, which gave the trees nothing
+new.
+
+**Against a full `mw train`** with the same time (tuned, several algorithms and an ensemble), wherever Claude's ideas
+were kept:
+
+| Table | Change of the error, per split | Clear (95% interval) |
+|---|---|---|
+| House prices, Seattle area | -1.7%, -1.1%, -0.6% | better, better, no |
+| Diamond prices | -0.8%, -1.1%, -0.8% | better, better, no |
+| House prices, California (above the median or not) | +0.0%, +1.3%, +1.2% | no, no, no |
+| Late payments on credit | +0.6%, +4.8% | no, worse |
+| Bike rentals, last 20% by date | +1.1% | no |
+
+Minus is good. For the two yes/no tables, error means 1 minus F1.
+
+On house and diamond prices the ideas helped in all six splits, clearly in four. On the other three tables they helped
+in none of the six, and were clearly worse once. The design asked for a gain that holds across tables. This does not,
+so the ideas are labelled experimental.
+
+Two lessons. On California houses the gain of the quick model was gone once stronger models and `mw train`'s own pairs
+of columns took part. And on bike rentals, ideas that looked good on all the earlier data did not help in the last
+period: the future is one draw, and only the locked test shows it. In all six cases without a gain the study delivers
+plain `mw train`.
+
+**What the stricter rule changed.** With standard errors over rows alone, a useless ratio was kept on Miami house
+prices and made the locked error 1.4% *higher*. On the bike table even `humidity × wind speed` moved the error by 2 to
+4% in either direction, because one more column makes another model. Since then an idea has to beat shuffled columns
+too. That idea was refused, and the good ones stayed.
+
+**The conversation** with Qwen3.5 9B, on a customer table: from "which customers are about to leave us" it chose the
+column `Churn`; for "we call the riskiest 200 every month" it suggested `roc_auc`, which is right; it left out the
+five columns that are filled in after a customer has left.
+
+Not measured: tables with hidden column names, larger open models, more than two batches with local models.
 
 ## 6. The alternatives
 
@@ -123,7 +180,7 @@ MEASURED_SECTION
 |---|---|---|
 | **The agent writes Python** ([AIDE](https://arxiv.org/abs/2502.13138), [MLE-STAR](https://arxiv.org/abs/2506.15692), [MLZero](https://arxiv.org/abs/2505.13941)) | a tree or a team of agents writes, runs and repairs whole programs. The best reach a medal in over 60% of the Kaggle tasks of [MLE-bench](https://github.com/openai/mle-bench), with the strongest online models and 12 to 24 hours per task | It can do far more than a menu. It also needs a safe place to run unknown code (hard on Windows), a strong model and much time, and its result is a program to maintain. A menu works with small models and gives you one `mw train` command. The better choice when you have the budget and the task is unusual |
 | **[CAAFE](https://arxiv.org/abs/2305.03403)** | the model writes pandas code for new columns, kept if they help in validation | The closest relative of `mw agent`. It runs generated code and has no locked test and no rival |
-| **[OpenFE](https://arxiv.org/abs/2211.12507), or `mw train` itself** | tries thousands of combinations without a language model | On [27 tables](https://arxiv.org/abs/2410.17787) OpenFE improved 21, while GPT-4o-mini and Gemini 1.5 Flash made more tables worse than better, because their ideas were kept unmeasured-by-luck and were too simple. mw already tries pairs of columns by itself (SPEC F-11), so the agent has to add *meaning* on top |
+| **[OpenFE](https://arxiv.org/abs/2211.12507), or `mw train` itself** | tries thousands of combinations without a language model | On [27 tables](https://arxiv.org/abs/2410.17787) OpenFE improved 21, while GPT-4o-mini and Gemini 1.5 Flash made more tables worse than better, because their ideas were too simple and were not checked for luck. mw already tries pairs of columns by itself (SPEC F-11), so the agent has to add *meaning* on top |
 | **Evolution of ideas** ([LLM-FE](https://arxiv.org/abs/2503.14434)) | many rounds, with the best ideas as parents | More tries, more luck to guard against. Batches with the results so far are a small version of it |
 | **One idea at a time** | the model reacts to every result | Slow with a local model, and no better in our setting: most ideas do not depend on each other |
 | **Keep whatever scores better** | simple, finds more | Mostly finds luck; see section 3 |
