@@ -1,4 +1,4 @@
-"""Validation schemes and out-of-fold predictions (SPEC V-1 .. V-4)."""
+"""Validation schemes and out-of-fold predictions (SPEC V-1 .. V-4, V-7)."""
 from __future__ import annotations
 
 from typing import Any, Optional
@@ -49,6 +49,80 @@ def make_splits(paradigm: Paradigm, y, n_folds: int, groups=None, random_state: 
     return list(KFold(n_splits=n_folds, shuffle=True, random_state=random_state).split(idx))
 
 
+def times_from(X, times: Optional[Any]) -> Optional[np.ndarray]:
+    """times may be a column name of X (it stays a feature) or an array, one per row. Returns
+    numbers that order the rows (SPEC V-7)."""
+    if times is None:
+        return None
+    from ..data.timeorder import as_time
+
+    name = "times"
+    if isinstance(times, str):
+        if not isinstance(X, pd.DataFrame) or times not in X.columns:
+            raise ValueError(f"Time column {times!r} is not in the data")
+        name, times = f"time column {times!r}", X[times]
+    elif len(times) != _len(X):
+        raise ValueError("times must have one value per row")
+    try:
+        t = as_time(times)
+    except ValueError as exc:
+        raise ValueError(f"{name}: {exc}") from None
+    bad = int(np.isnan(t).sum())
+    if bad:
+        raise ValueError(f"{name}: {bad:,} of {len(t):,} rows have no readable date. Fill or remove those rows first")
+    return t
+
+
+def _time_cuts(ordered: np.ndarray, at: list[float], advice: str) -> list[int]:
+    """Positions near the shares ``at`` where the sorted times change, so that rows of the
+    same moment stay together."""
+    changes = np.flatnonzero(np.diff(ordered) > 0) + 1
+    cuts = [int(changes[np.abs(changes - share * len(ordered)).argmin()]) for share in at] if len(changes) else []
+    if len(set(cuts)) < len(at):
+        raise ValueError(f"The time column has only {len(changes) + 1} different value(s), or too many rows share "
+                         f"one; {advice}")
+    return cuts
+
+
+def _check_classes(paradigm: Paradigm, y, splits, advice: str) -> None:
+    enc = TargetEncoder().fit(y, paradigm.value)
+    if enc.task_ not in ("binary", "multiclass"):
+        return
+    codes = enc.transform(y)
+    for i, (tr, va) in enumerate(splits, 1):
+        for part, rows in (("trains", tr), ("is tested", va)):
+            if np.unique(codes[rows]).size < 2:
+                raise ValueError(f"Ordered by time, part {i} {part} on rows of one class only; {advice}")
+
+
+def make_time_splits(paradigm: Paradigm, y, times: np.ndarray, n_folds: int):
+    """Expanding window (SPEC V-7): the rows are cut into n_folds + 1 blocks by time; fold i
+    trains on blocks 0..i and is tested on block i + 1. No model sees the future, and the
+    first block is never tested."""
+    order = np.argsort(times, kind="stable")
+    advice = f"use fewer than {n_folds} folds (cv)" if n_folds > 2 else "use a holdout (cv=0) or a random split"
+    cuts = _time_cuts(times[order], [(i + 1) / (n_folds + 1) for i in range(n_folds)], advice)
+    ends = cuts[1:] + [len(order)]
+    splits = [(np.sort(order[:a]), np.sort(order[a:b])) for a, b in zip(cuts, ends)]
+    _check_classes(paradigm, y, splits, advice)
+    return splits
+
+
+def time_holdout(paradigm: Paradigm, y, times: np.ndarray, size: float):
+    """(train_idx, valid_idx): the latest ``size`` share of the rows is the validation part."""
+    order = np.argsort(times, kind="stable")
+    advice = "use another validation_size or a random split"
+    cut = _time_cuts(times[order], [1 - size], advice)[0]
+    split = (np.sort(order[:cut]), np.sort(order[cut:]))
+    _check_classes(paradigm, y, [split], advice)
+    return split
+
+
+def predicted_rows(oof: np.ndarray) -> np.ndarray:
+    """Rows that have an out-of-fold prediction. Ordered by time the first block has none (V-7)."""
+    return np.flatnonzero(~np.isnan(oof).any(axis=1))
+
+
 def take(obj, rows: np.ndarray):
     if isinstance(obj, (pd.DataFrame, pd.Series)):
         return obj.iloc[rows]
@@ -95,7 +169,11 @@ def _len(X) -> int:
 
 
 def scores_from_oof(encoder: TargetEncoder, y, oof: np.ndarray, extra=()) -> dict[str, float]:
-    """The same metrics as ``evaluate`` (SPEC C-4), computed from stacked predictions."""
+    """The same metrics as ``evaluate`` (SPEC C-4), computed from stacked predictions. Rows
+    without a prediction (V-7) do not count."""
+    rows = predicted_rows(oof)
+    if len(rows) < len(oof):
+        y, oof = take(y, rows), oof[rows]
     Y = encoder.transform(y)
     task = encoder.task_
     if task == "regression":

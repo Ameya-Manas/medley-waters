@@ -23,7 +23,7 @@ from medley_waters.mcp_server.jobs import JobManager  # noqa: E402
 
 FAST_RAG = {"embedding.model": "hashing", "retrieval.reranker": None, "llm.provider": "extractive"}
 EXPECTED_TOOLS = {"workspace_info", "rag_search", "rag_ask", "rag_index_info", "rag_index",
-                  "list_algorithms", "train_model", "predict", "explain", "list_models",
+                  "list_algorithms", "check_data", "train_model", "predict", "explain", "list_models",
                   "model_info", "job_status", "list_jobs", "cancel_job", "recommend_train", "recommend",
                   "finetune_check", "finetune_train", "finetune_predict"}
 
@@ -241,6 +241,24 @@ def test_p5_unfinished_jobs_of_an_earlier_server_are_lost(tmp_path):
         "status": "running"}))
     jm = JobManager(tmp_path)
     assert jm.get("train-x").status == "lost" and "stopped" in jm.get("train-x").error
+
+
+def test_p8_check_data_before_training(server, root, tmp_path_factory):
+    import numpy as np
+    import pandas as pd
+
+    r = np.random.default_rng(0)
+    y = r.integers(0, 2, 600)
+    pd.DataFrame({"x": r.normal(size=600) + y, "z": r.normal(size=600), "refund": y * r.uniform(5, 9, 600),
+                  "w": r.normal(size=600), "left": y}).to_csv(root / "left.csv", index=False)
+    out = ok(call(server, "check_data", {"data": "left.csv", "target": "left"}))
+    res = out.get("result", out)
+    assert res["options"] == {"drop": ["refund"]}
+    assert res["findings"][0]["question"]
+    outside = tmp_path_factory.mktemp("elsewhere") / "x.csv"
+    outside.write_text("a,b\n1,2\n")
+    assert call(server, "check_data", {"data": str(outside), "target": "b"}).is_error
+    assert call(server, "check_data", {"data": "left.csv", "target": "left", "new_data": str(outside)}).is_error
 
 
 def test_p6_predict_writes_file_with_summary(server, trained):

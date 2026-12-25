@@ -185,6 +185,11 @@ def tune(encoder: TargetEncoder, y, oof: np.ndarray, metric: str, *,
 
     Returns the rule plus how it was chosen; ``applied`` says whether predictions use it.
     """
+    from .validation import predicted_rows, take
+
+    rows = predicted_rows(oof)
+    if len(rows) < len(oof):  # split by time (SPEC V-7): the first block was never predicted
+        y, oof = take(y, rows), oof[rows]
     task, Y = encoder.task_, encoder.transform(y)
     k = oof.shape[1]
     default = default_rule(task, k)
