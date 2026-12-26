@@ -9,22 +9,27 @@ items. The second stage looks only at those candidates:
   model's score and rank, item popularity (all-time and recent), the user's history
   length and the item and user file columns.
 
-Both are judged honestly: the users are split in two halves; weights (or the ranker) are
-learned on one half and scored on the other, and back. A second stage is kept only when
-that estimate beats the best single model by at least 1% (relative). Then its models are
-refitted on all interactions; the blend weights and the ranker learned here are reused.
+Both are judged on a period they know nothing about: weights (or the ranker) are learned on
+the period before the test, and scored on the test. (Learning on one half of the test period's
+users and scoring the other half looks fair, but both halves share what was in fashion in those
+weeks: measured on public data, a ranker that seemed 16% better was 8% worse on later weeks.)
+Without a split by time there is no period before, so there the two halves are used. A second
+stage is kept only when that estimate beats the best single model by at least 1% (relative).
+Then its models are refitted on all interactions, and the weights or the ranker are learned
+once more, on the test period.
 """
 from __future__ import annotations
 
 import itertools
 import logging
+from dataclasses import dataclass
 from typing import Any, Optional
 
 import numpy as np
 import pandas as pd
 import scipy.sparse as sp
 
-from .evaluate import Candidates, ranking_metrics, top_k
+from .evaluate import Candidates, per_user_metrics, ranking_metrics, top_k
 from .models import RecModel
 
 log = logging.getLogger("medley_waters")
@@ -138,6 +143,16 @@ def pool(cands: list[Candidates], n_items: int) -> tuple[np.ndarray, np.ndarray,
 
 
 def _top_from_rows(urow: np.ndarray, items: np.ndarray, scores: np.ndarray, n_users: int, k: int) -> np.ndarray:
+    """The k best items of each user, best first; -1 where a user has fewer. Rows come user by user."""
+    size = np.bincount(urow, minlength=n_users)
+    if len(urow) and size.max() > 4 * k and (np.diff(urow) >= 0).all():
+        # Sorting millions of rows for every weight is slow: first drop what is below each user's k-th best
+        first = np.cumsum(size) - size
+        table = np.full((n_users, size.max()), -np.inf, dtype=scores.dtype)
+        table[urow, np.arange(len(urow)) - first[urow]] = scores
+        least = np.partition(table, table.shape[1] - k, axis=1)[:, table.shape[1] - k]
+        near = scores >= least[urow]
+        urow, items, scores = urow[near], items[near], scores[near]
     order = np.lexsort((-scores, urow))
     u = urow[order]
     start = np.searchsorted(u, np.arange(n_users))
@@ -202,90 +217,117 @@ def ranker_installed() -> bool:
     return importlib.util.find_spec("lightgbm") is not None
 
 
-def select_stage2(results: list[dict], metric: str, k: int, truth_eval: sp.csr_matrix, n_items: int,
-                  n_allowed: int, cold_items: np.ndarray, features: Features, eval_users: np.ndarray,
-                  hist_len: np.ndarray, mode: str = "auto", seed: int = 0, threads: int = 1,
-                  verbose: bool = False) -> Optional[dict[str, Any]]:
-    """Try a blend and a ranker on the first-stage candidates (U-25, U-26). Returns the
-    chosen second stage (components, weights or ranker, cross-fitted metrics) and the
-    estimates of every option, or None when there is nothing to try."""
-    name = metric.split("@")[0]
-    if name == "coverage" or mode == "off":
-        return None
+@dataclass
+class Shortlist:
+    """The pooled candidates of one period's evaluation users, and which of them were liked."""
+    urow: np.ndarray       # row of the evaluation user, per candidate
+    items: np.ndarray
+    F: np.ndarray          # each model's score and rank
+    labels: np.ndarray
+    truth: sp.csr_matrix   # one row per evaluation user
+    users: np.ndarray      # their user codes
+    history: np.ndarray    # how much each of them had before the period
+    features: "Features"
+
+    @classmethod
+    def of(cls, cands: list[Candidates], truth: sp.csr_matrix, users: np.ndarray, history: np.ndarray,
+           features: "Features") -> "Shortlist":
+        urow, items, F = pool(cands, truth.shape[1])
+        return cls(urow, items, F, _labels(urow, items, truth), truth, users, history, features)
+
+    def table(self) -> pd.DataFrame:
+        return self.features.frame(self.users[self.urow], self.history[self.urow], self.items, self.F,
+                                   self.F.shape[1] // 2)
+
+
+def best_components(results: list[dict], metric: str, mode: str = "auto") -> list[dict]:
+    """The best setting of each of the best algorithms, best first; empty when there is nothing
+    to combine."""
+    if mode == "off" or metric.split("@")[0] == "coverage":
+        return []
     per_algo: dict[str, dict] = {}
     for r in results:
-        if "error" in r or r.get("cands") is None:
+        if "error" in r or r.get("cands") is None or r["algorithm"] == "popularity":
             continue
         a = r["algorithm"]
         if a not in per_algo or r["metrics"].get(metric, -1) > per_algo[a]["metrics"].get(metric, -1):
             per_algo[a] = r
-    comps = sorted(per_algo.values(), key=lambda r: -r["metrics"].get(metric, -1.0))
-    comps = [c for c in comps if c["algorithm"] not in ("popularity",)][:MAX_COMPONENTS]
-    if len(comps) < 2 and mode != "ranker":
-        return None
-    if not comps:
-        return None
-    cands = [c["cands"] for c in comps]
-    urow, items, F = pool(cands, n_items)
-    labels = _labels(urow, items, truth_eval)
-    n_users = cands[0].idx.shape[0]
-    best_single = comps[0]["metrics"].get(metric, 0.0)
-    rng = np.random.default_rng(seed)
-    fold = rng.integers(0, 2, n_users)
-    estimates: dict[str, Any] = {"best_single": {"algorithm": comps[0]["algorithm"], metric: best_single}}
-    choice: dict[str, Any] = {"kind": None, "components": [(c["algorithm"], c["params"]) for c in comps]}
+    comps = sorted(per_algo.values(), key=lambda r: -r["metrics"].get(metric, -1.0))[:MAX_COMPONENTS]
+    return comps if len(comps) >= 2 or mode == "ranker" else []
 
-    def crossfit(score_fn) -> dict[str, float]:
-        """Metrics over all users with each half scored by what was learned on the other."""
-        scores = np.zeros(len(urow), dtype=np.float32)
-        for f in (0, 1):
-            scores[fold[urow] == f] = score_fn(fold[urow] != f, fold[urow] == f)
-        return rows_metrics(urow, items, scores, np.ones(n_users, bool), truth_eval, k, n_allowed, cold_items)
+
+def select_stage2(comps: list[dict], metric: str, k: int, here: Shortlist, before: Optional[Shortlist],
+                  n_allowed: int, cold_items: np.ndarray, mode: str = "auto", seed: int = 0, threads: int = 1,
+                  verbose: bool = False) -> dict[str, Any]:
+    """Try a blend and a ranker on the candidates of ``comps`` (U-25, U-26). They are scored on
+    ``here``, the test period. They learn from ``before``, the same models one period earlier; without
+    it, from the other half of the users. Returns the chosen second stage (components, weights or
+    ranker learned on ``here``, metrics) and the estimates of every option."""
+    n_users = here.truth.shape[0]
+    best_single = comps[0]["metrics"].get(metric, 0.0)
+    fold = np.random.default_rng(seed).integers(0, 2, n_users)
+    how = "learned on the period before the test" if before is not None else "cross-fitted over two halves of the users"
+    estimates: dict[str, Any] = {"best_single": {"algorithm": comps[0]["algorithm"], metric: best_single}, "how": how}
+    choice: dict[str, Any] = {"kind": None, "components": [(c["algorithm"], c["params"]) for c in comps]}
+    everyone = np.ones(n_users, bool)
+
+    def judge(learn_and_score) -> dict[str, float]:
+        """Metrics over all users. ``learn_and_score(shortlist, rows to learn from, rows to score)``."""
+        if before is not None:
+            scores = learn_and_score(before, np.ones(len(before.urow), bool), np.ones(len(here.urow), bool))
+        else:
+            scores = np.zeros(len(here.urow), dtype=np.float32)
+            for f in (0, 1):
+                mine = fold[here.urow] == f
+                scores[mine] = learn_and_score(here, ~mine, mine)
+        return rows_metrics(here.urow, here.items, scores, everyone, here.truth, k, n_allowed, cold_items)
 
     # ---- blend ------------------------------------------------------------------------------
     blend_metrics, weights = None, None
     if len(comps) >= 2 and mode in ("auto", "blend"):
-        Z = F[:, 0::2]
         grid = _simplex(len(comps))
 
-        def best_w(rows_mask):
-            users_mask = np.zeros(n_users, bool)
-            users_mask[np.unique(urow[rows_mask])] = True
-            vals = [rows_metrics(urow, items, Z @ w, users_mask, truth_eval, k, n_allowed, cold_items).get(metric, 0)
+        def best_w(s: Shortlist, rows: np.ndarray) -> np.ndarray:
+            users = np.zeros(s.truth.shape[0], bool)
+            users[np.unique(s.urow[rows])] = True
+            Z = s.F[:, 0::2]
+            vals = [rows_metrics(s.urow, s.items, Z @ w, users, s.truth, k, n_allowed, None).get(metric, 0)
                     for w in grid]
             return grid[int(np.argmax(vals))]
 
-        blend_metrics = crossfit(lambda tr, te: Z[te] @ best_w(tr))
-        weights = best_w(np.ones(len(urow), bool))
+        blend_metrics = judge(lambda s, learn, score: here.F[score, 0::2] @ best_w(s, learn))
+        weights = best_w(here, np.ones(len(here.urow), bool))
         estimates["blend"] = {"weights": [round(float(w), 2) for w in weights],
                               **{m: round(v, 5) for m, v in blend_metrics.items()}}
         if verbose:
             print(f"Blend of {', '.join(c['algorithm'] for c in comps)}: {metric}="
-                  f"{blend_metrics.get(metric, 0):.4f} (cross-fitted; best single {best_single:.4f})", flush=True)
+                  f"{blend_metrics.get(metric, 0):.4f} ({how}; best single {best_single:.4f})", flush=True)
 
     # ---- ranker -----------------------------------------------------------------------------
     ranker_metrics, ranker = None, None
     if mode in ("auto", "ranker") and ranker_installed():
-        df = features.frame(eval_users[urow], hist_len[urow], items, F, len(comps))
+        df = here.table()
+        before_df = before.table() if before is not None else None
 
-        def fit_score(tr, te):
-            model = fit_ranker(df[tr].reset_index(drop=True), labels[tr], urow[tr], k, seed, threads)
-            return model.predict(df[te].reset_index(drop=True)).astype(np.float32)
+        def learn_and_score(s: Shortlist, learn: np.ndarray, score: np.ndarray) -> np.ndarray:
+            table = df if s is here else before_df
+            model = fit_ranker(table[learn].reset_index(drop=True), s.labels[learn], s.urow[learn], k, seed, threads)
+            return model.predict(df[score].reset_index(drop=True)).astype(np.float32)
 
-        ranker_metrics = crossfit(fit_score)
+        ranker_metrics = judge(learn_and_score)
         estimates["ranker"] = {m: round(v, 5) for m, v in ranker_metrics.items()}
         if verbose:
-            print(f"LightGBM ranker on {len(urow):,} candidates: {metric}="
-                  f"{ranker_metrics.get(metric, 0):.4f} (cross-fitted)", flush=True)
+            print(f"LightGBM ranker on {len(here.urow):,} candidates: {metric}="
+                  f"{ranker_metrics.get(metric, 0):.4f} ({how})", flush=True)
         options = [("ranker", ranker_metrics)] + ([("blend", blend_metrics)] if blend_metrics else [])
         best_kind, best_m = max(options, key=lambda o: o[1].get(metric, 0))
         if best_kind == "ranker" and (mode == "ranker" or best_m.get(metric, 0) > best_single * (1 + MIN_GAIN)):
-            ranker = fit_ranker(df, labels, urow, k, seed, threads)
+            ranker = fit_ranker(df, here.labels, here.urow, k, seed, threads)
     elif mode == "ranker":
         log.warning("The ranker needs LightGBM: pip install \"medley-waters[boosting]\"")
 
     if ranker is not None:
-        choice.update(kind="ranker", ranker=ranker, metrics=ranker_metrics, n_rows=int(len(urow)),
+        choice.update(kind="ranker", ranker=ranker, metrics=ranker_metrics, n_rows=int(len(here.urow)),
                       columns=list(df.columns))
         if weights is not None:
             choice["weights"] = weights
@@ -293,6 +335,43 @@ def select_stage2(results: list[dict], metric: str, k: int, truth_eval: sp.csr_m
         choice.update(kind="blend", weights=weights, metrics=blend_metrics)
     choice["estimates"] = estimates
     return choice
+
+
+def given_blend(results: list[dict], weights: list[float], metric: str, k: int, here: Shortlist,
+                n_allowed: int, cold_items: np.ndarray) -> dict[str, Any]:
+    """The blend of exactly these models with exactly these weights, scored on the test (U-36)."""
+    w = np.asarray(weights, dtype=np.float32) / float(sum(weights))
+    m = rows_metrics(here.urow, here.items, here.F[:, 0::2] @ w, np.ones(here.truth.shape[0], bool), here.truth, k,
+                     n_allowed, cold_items)
+    best = max(results, key=lambda r: r["metrics"].get(metric, -1.0))
+    return {"kind": "blend", "components": [(r["algorithm"], r["params"]) for r in results], "weights": w, "metrics": m,
+            "estimates": {"best_single": {"algorithm": best["algorithm"], metric: best["metrics"].get(metric, 0.0)},
+                          "how": "with the given weights",
+                          "blend": {"weights": [round(float(x), 3) for x in w], **{n: round(v, 5) for n, v in m.items()}}}}
+
+
+def mix(here: Shortlist, measure: str, k: int, steps: int = 8) -> np.ndarray:
+    """Weights for a blend that does well on ``here`` (U-33): start with the best model, then add
+    one unit of weight at a time to the model that helps most, and stop when nothing helps
+    (Caruana et al. 2004)."""
+    n = here.F.shape[1] // 2
+    one = np.eye(n, dtype=np.float32)
+
+    def value(w: np.ndarray) -> float:
+        top = _top_from_rows(here.urow, here.items, here.F[:, 0::2] @ w, here.truth.shape[0], k)
+        return float(per_user_metrics(top, here.truth, k)[measure].mean())
+
+    weights, best, best_value, idle = np.zeros(n, np.float32), one[0], -1.0, 0
+    for _ in range(steps):
+        values = [value(weights + one[j]) for j in range(n)]
+        weights = weights + one[int(np.argmax(values))]
+        if max(values) > best_value * 1.002:
+            best, best_value, idle = weights, max(values), 0
+        else:
+            idle += 1
+        if idle >= 3:
+            break
+    return best
 
 
 # ---- the model used after training ---------------------------------------------------------

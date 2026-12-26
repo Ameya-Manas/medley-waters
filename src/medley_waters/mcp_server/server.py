@@ -13,7 +13,7 @@ Two groups of tools:
 - Tabular ML (slow, each a job in its own process, see jobs.py):
   ``train_model``, ``predict``, ``explain``; plus ``list_algorithms``, ``list_models``,
   ``model_info`` and the job tools ``job_status``, ``list_jobs``, ``cancel_job``.
-- Recommendation (SPEC U): ``recommend_train`` (a job) and ``recommend`` (in this
+- Recommendation (SPEC U): ``recommend_train`` and ``recommend_study`` (jobs) and ``recommend`` (in this
   process, up to three loaded recommenders kept between calls).
 - Studies (SPEC AG-13): ``study_start``, ``study_try``, ``study_finish`` (jobs) and
   ``study_info``: the assistant brings ideas for a table, plain code measures and decides.
@@ -77,7 +77,8 @@ the user its verdict as it is, also when the ideas did not help, which is common
 
 Recommendations: recommend_train(interactions) trains a recommender from a table of
 user-item events (a job); recommend(model, user=... | items=[...] | similar_to=...) then
-answers instantly.
+answers instantly. When the events have times, recommend_study(interactions) is better: it
+tries more settings, and its score comes from later events that nothing was chosen on.
 
 Language models: finetune_check(data) says what fits this machine and how long it takes;
 finetune_train(data) adapts a small LLM to question-answer examples (a job, minutes to
@@ -104,6 +105,13 @@ class Idea(BaseModel):
                                                      "try_algorithm: one of the study's algorithms")] = None
     formula: Annotated[Optional[str], Field(description="add_column: e.g. 'loan / income'")] = None
     columns: Annotated[Optional[list[str]], Field(description="drop_columns: the columns to leave out")] = None
+
+
+class RecommendIdea(BaseModel):
+    """One setting of one recommendation algorithm."""
+
+    algorithm: Annotated[str, Field(description="as in recommend_train, e.g. ease, als, item_knn, repeat_knn")]
+    params: Annotated[dict[str, Any], Field(description="e.g. {'reg': 2000} or {'recent': 0.5}")] = {}
 
 
 class RagPool:
@@ -235,6 +243,10 @@ def build_server(workspace: Workspace, *, max_jobs: int = 1, python: Optional[st
     def model_dir(model: str, recommender: Optional[bool] = False) -> Path:
         """recommender: False = tabular model only, True = recommender only, None = any kind."""
         p = ws.model_folder(model)
+        if (p / "recommend-study.json").exists():
+            if not (p / "model" / "recommender.json").exists():
+                raise ToolError(f"{p} is a study that did not finish: run recommend_study again")
+            p = p / "model"
         is_rec = (p / "recommender.json").exists()
         if recommender is True or (recommender is None and is_rec):
             if not is_rec:
@@ -709,6 +721,12 @@ def build_server(workspace: Workspace, *, max_jobs: int = 1, python: Optional[st
                              "metrics": {t.get("metric"): t.get(r.get("delivered"))}, "verdict": r.get("verdict"),
                              "trained": time.strftime("%Y-%m-%d %H:%M", time.localtime(f.stat().st_mtime))})
                 continue
+            if r.get("kind") == "recommend-study":
+                rows.append({"model": r["model_path"], "name": f.parent.name, "algorithm": r.get("algorithm"),
+                             "task": "recommendation", "target": r["columns"]["item_col"], "data": r.get("data"),
+                             "metrics": {r["metric"]: r["test"].get(r["delivered"])}, "verdict": r.get("verdict"),
+                             "trained": time.strftime("%Y-%m-%d %H:%M", time.localtime(f.stat().st_mtime))})
+                continue
             rows.append({"model": str(f.parent), "name": f.parent.name, "algorithm": r.get("algorithm"),
                          "task": r.get("task"), "target": r.get("target"), "data": r.get("data"),
                          "metrics": {k: v for k, v in (r.get("metrics") or {}).items()
@@ -957,6 +975,58 @@ def build_server(workspace: Workspace, *, max_jobs: int = 1, python: Optional[st
 
         job = jobs.submit("recommend-train", argv, f"train recommender on {interactions}",
                           outputs={"model": str(target_dir)}, finish=finish)
+        return await wait(job, wait_seconds, ctx)
+
+    @server.tool(annotations=WRITES)
+    async def recommend_study(
+        interactions: str, items: Optional[str] = None, users: Optional[str] = None,
+        user_col: Optional[str] = None, item_col: Optional[str] = None, rating_col: Optional[str] = None,
+        time_col: Optional[str] = None, positive_threshold: Optional[float] = None,
+        repeats: Literal["auto", "on", "off"] = "auto", metric: Optional[str] = None, k: int = 10,
+        neural: Optional[Literal["auto", "on", "off"]] = None, ideas: Optional[list[RecommendIdea]] = None,
+        max_hours: float = 1.0, out: Optional[str] = None, wait_seconds: float = 30, ctx: Optional[Context] = None,
+    ) -> dict[str, Any]:
+        """Like recommend_train, but with a score that can be trusted, and with more settings
+        tried. The events are cut in three by time: the oldest for learning, the middle ones for
+        comparing, and the latest fifth is locked away and scored once, at the end. Settings are
+        kept only when they clearly gain on two periods in a row. The better of the result and
+        plain recommend_train is then trained on all events. Needs a time column and 100 users
+        with events in both the early and the latest part. Takes about three times as long as
+        recommend_train. ideas: settings of yours to try as well, such as
+        {"algorithm": "als", "params": {"factors": 128}} (params as in recommend_train, and
+        recent: learn only from the latest share of the events). Tell the user the verdict as it
+        is, also when nothing helped. Do not run it again and again on the same events until the
+        score looks good: the locked part is unseen only once. Runs as a job."""
+        try:
+            loc = ws.data_location(interactions)
+            items_loc = ws.data_location(items) if items else None
+            users_loc = ws.data_location(users) if users else None
+            stem = Path(str(interactions).rstrip("/\\")).stem.split("*")[0] or "interactions"
+            folder = ws.path(out, must_exist=False, what="out") if out else \
+                ws.models_dir / f"{_slug(stem)}-study-{time.strftime('%Y%m%d-%H%M%S')}-{secrets.token_hex(2)}"
+        except PathNotAllowed as exc:
+            raise _fail(exc) from exc
+        argv = ["recommend", "study", loc, f"--out={folder}", "--repeats", repeats, "-k", str(int(k)),
+                "--metric", metric or f"ndcg@{int(k)}", "--max-hours", str(float(max_hours)), "--json"]
+        for flag, val in (("--items", items_loc), ("--users", users_loc), ("--user-col", user_col),
+                          ("--item-col", item_col), ("--rating-col", rating_col), ("--time-col", time_col),
+                          ("--positive-threshold", positive_threshold), ("--neural", neural)):
+            if val is not None:
+                argv.append(f"{flag}={val}")
+        if ideas:
+            argv.append("--try=" + json.dumps([[i.algorithm, i.params] for i in ideas]))
+
+        def finish(job: Job) -> dict:
+            r = report(folder)
+            return {k: r.get(k) for k in ("verdict", "delivered", "algorithm", "test", "locked", "kept", "liked_from",
+                                          "repeats", "model_path", "seconds")} | {
+                "plain_reported": r["plain_reported"], "settings_tried": len(r["experiments"]),
+                "report": str(folder / "report.md"), "command": r["commands"]["delivered"],
+                **({"warning": f"Tested {r['tested_before']} time(s) before on the same events"} if r["tested_before"] else {}),
+                "next": "recommend(model=model_path, user=...)"}
+
+        job = jobs.submit("recommend-study", argv, f"study of {interactions}",
+                          outputs={"model": str(folder / "model"), "study": str(folder)}, finish=finish)
         return await wait(job, wait_seconds, ctx)
 
     @server.tool(annotations=READ_ONLY)

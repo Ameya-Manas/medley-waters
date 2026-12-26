@@ -83,6 +83,24 @@ class EvalContext:
                 "recommendable_items": int(self.allowed.sum())}
 
 
+def per_user_metrics(top: np.ndarray, truth: sp.csr_matrix, k: int) -> dict[str, np.ndarray]:
+    """One value per user of ``ndcg``, ``recall``, ``precision`` and ``hit_rate`` for ``top``
+    (users x K item codes, -1 = empty slot) against ``truth`` rows (same users)."""
+    n = top.shape[0]
+    top = top[:, :k]
+    # one number per (user, item): a hit is a number that is also in the truth
+    width = truth.shape[1] + 1
+    rel = np.repeat(np.arange(n), np.diff(truth.indptr)) * width + truth.indices.astype(np.int64)
+    hits = np.isin(np.arange(n)[:, None] * width + top, rel) & (top >= 0)
+    n_rel = np.diff(truth.indptr).astype(np.float64)
+    cap = np.minimum(n_rel, k)
+    disc = 1.0 / np.log2(np.arange(2, k + 2))
+    dcg = (hits * disc[: top.shape[1]]).sum(1)
+    idcg = np.array([disc[: int(c)].sum() for c in cap])
+    return {"ndcg": dcg / np.maximum(idcg, 1e-12), "recall": hits.sum(1) / np.maximum(cap, 1),
+            "precision": hits.sum(1) / k, "hit_rate": hits.any(1).astype(np.float64)}
+
+
 def ranking_metrics(top: np.ndarray, truth: sp.csr_matrix, k: int, n_allowed: int,
                     cold_items: Optional[np.ndarray] = None) -> dict[str, float]:
     """Metrics for ``top`` (users x K item codes, -1 = empty slot) against ``truth`` rows
@@ -91,23 +109,9 @@ def ranking_metrics(top: np.ndarray, truth: sp.csr_matrix, k: int, n_allowed: in
     if n == 0:
         return {}
     top = top[:, :k]
-    hits = np.zeros(top.shape, dtype=bool)
-    for r in range(n):
-        row = truth.indices[truth.indptr[r]:truth.indptr[r + 1]]
-        hits[r] = np.isin(top[r], row)
     top_valid = top[top >= 0]
-    n_rel = np.diff(truth.indptr).astype(np.float64)
-    cap = np.minimum(n_rel, k)
-    disc = 1.0 / np.log2(np.arange(2, k + 2))
-    dcg = (hits * disc[: top.shape[1]]).sum(1)
-    idcg = np.array([disc[: int(c)].sum() for c in cap])
-    out = {
-        f"ndcg@{k}": float(np.mean(dcg / np.maximum(idcg, 1e-12))),
-        f"recall@{k}": float(np.mean(hits.sum(1) / np.maximum(cap, 1))),
-        f"precision@{k}": float(np.mean(hits.sum(1) / k)),
-        f"hit_rate@{k}": float(np.mean(hits.any(1))),
-        f"coverage@{k}": float(len(np.unique(top_valid)) / max(1, n_allowed)),
-    }
+    out = {f"{m}@{k}": float(np.mean(v)) for m, v in per_user_metrics(top, truth, k).items()}
+    out[f"coverage@{k}"] = float(len(np.unique(top_valid)) / max(1, n_allowed))
     if cold_items is not None and cold_items.any():
         Tc = truth[:, np.where(cold_items)[0]]
         users_c = np.where(np.diff(Tc.indptr) > 0)[0]
