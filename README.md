@@ -356,7 +356,8 @@ part once to compare the result with plain `mw recommend train`:
 mw recommend study purchases.csv --max-hours 1
 ```
 
-READMESTUDY [How it works, what it measured and the
+On eight public datasets it was clearly better on four (1% to 55%, most in shops where people buy
+rarely) and worse on none. [How it works, what it measured and the
 alternatives](docs/recommend-study-how-it-works.md).
 
 `mw recommend algorithms` lists every algorithm and `mw recommend info MODEL` describes a

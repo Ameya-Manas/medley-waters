@@ -184,12 +184,17 @@ sparse with 100 neighbours 0.2495 (2.5 s), 200: 0.2523 (4.6 s), 400: 0.2548 (14.
 
 | | NDCG@10 | recall@10 | coverage@10 |
 |---|---|---|---|
-| ranker (item_knn + ease + bpr) | **0.292** (chosen) | 0.285 | 0.162 |
-| blend (0.1 item_knn, 0.9 bpr) | 0.272 | 0.262 | 0.122 |
-| item_knn (best single) | 0.253 | 0.242 | 0.059 |
+| blend (0.1 item_knn, 0.9 bpr) | **0.259** (chosen) | 0.248 | 0.064 |
+| ease (best single) | 0.254 | 0.245 | 0.165 |
+| item_knn | 0.253 | 0.242 | 0.060 |
+| bpr | 0.252 | 0.246 | 0.237 |
+| ranker (ease + item_knn + bpr) | 0.246 | 0.246 | 0.158 |
 | popularity | 0.227 | 0.219 | 0.033 |
 
-The ranker added 15% over the best single model; whole run 93 s.
+Measured again for version 0.25, with the second stage learned on the period before the test: the
+blend adds 2%, the ranker nothing. Earlier versions of this page said that the ranker added 15%. That
+came from learning on the same weeks ([more](recommend-study-how-it-works.md#4-what-we-found-in-mw-itself)).
+On Online Retail II the ranker still wins, by 1% (0.360 against 0.355).
 
 **Dials, MovieLens-1M** (1,000 users, on item_knn's candidates):
 

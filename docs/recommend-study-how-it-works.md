@@ -79,7 +79,24 @@ It was learned on half of the test users and scored on the other half, and the o
 does keep the users apart. But both halves lived in the same weeks. The ranker saw what one half was buying, and that is a
 very good hint of what the other half was buying. It had learned the fashion of those weeks.
 
-RANKER_TABLE
+How good the ranker is, compared with the best single model, on the same users (NDCG@10):
+
+| | Ranker learned on half of the test users (before) | Ranker learned on an earlier period |
+|---|---|---|
+| MovieLens-1M (films) | **0.295**, against 0.255: 16% better | **0.246**, against 0.254: 3% worse |
+| Online Retail II (gifts) | 0.374, against 0.355: 5% better | 0.360, against 0.355: 1% better |
+
+So for films the ranker was not only scored too well: it was chosen, and it was the wrong choice.
+
+To see what a score was worth, we also trained the whole old command on the first 80% of the events and scored that recommender on the
+latest 20%, the same events that its report used as a test:
+
+| | Reported before | Really, on later events | Too good by | Reported now |
+|---|---|---|---|---|
+| MovieLens-1M (films) | 0.295 | 0.261 | **13%** | 0.259 |
+| Online Retail II (gifts) | 0.374 | 0.359 | 4% | 0.360 |
+| Software, Amazon | 0.061 | 0.060 | 1% | |
+| FourSquare (check-ins) | 0.457 | 0.454 | 1% | |
 
 Now the second stage learns on the period *before* the test: the cheap models are fitted on older events, the ranker learns to order
 their lists by what came next, and only then it is scored on the test period. It is kept only if it is at least 1% better
@@ -88,7 +105,35 @@ use: learn on yesterday, predict tomorrow.
 
 ## 5. Measured
 
-MEASURED
+Eight public datasets, on a computer with 4 CPUs and 15 GB of memory, without neural models (`--neural off`). NDCG@10 on the locked
+events, which came after everything the recommenders knew:
+
+| Data | Events | Users scored | Just popular | Plain `mw recommend train` | The study | Difference (95%) | Time |
+|---|---|---|---|---|---|---|---|
+| Baby products, Amazon | 500,000 | 10,000 | 0.003 | 0.0055 | **0.0085** | **+55%** (+41 to +70) | 19 min |
+| Video games, Amazon | 500,000 | 10,000 | 0.010 | 0.0138 | **0.0171** | **+24%** (+17 to +31) | 13 min |
+| Software, Amazon | 500,000 | 10,000 | 0.017 | 0.0612 | **0.0639** | **+4%** (+1 to +8) | 22 min |
+| Check-ins in a city, FourSquare | 227,000 | 897 | 0.071 | 0.4585 | **0.4639** | **+1%** (0 to +2) | 17 min |
+| Films, MovieLens-1M | 1,000,000 | 1,120 | 0.227 | 0.2608 | 0.2628 | +1% (-1 to +2) | 5 min |
+| Gifts, Online Retail II | 803,000 | 2,285 | 0.113 | 0.3566 | 0.3570 | 0% (-1 to +1) | 7 min |
+| An online shop, RetailRocket | 500,000 | 4,870 | 0.004 | 0.1763 | 0.1765 | 0% (0 to 0) | 47 min |
+| Music, Last.fm | 893,000 | 232 | 0.357 | **0.7461** | the same | nothing better found | 24 min |
+
+How to read it:
+
+- **It helps most where hits are rare.** In the three Amazon shops most people have only a few purchases, and the usual settings do not
+  fit such thin data. Where people come back to the same things (gifts, music, check-ins), the plain command is
+  already good.
+- **It was worse nowhere.** Should that happen, you get the plain recommender: whichever does better on the locked events is
+  delivered.
+- **How clean is this test?** The mixing rule was chosen on films, gifts, check-ins and video games, though on other parts of the
+  events. RetailRocket and Last.fm were untouched until the final version. Software and baby products were untouched
+  until the first version, which compared settings on 3,000 users: +10% and -15% (it then delivered the plain recommender). With
+  such rare hits 3,000 users are too few to choose by, so the study now uses up to 10,000, as the plain command does. The table shows the runs
+  after that change, so the gain on baby products is a little less of a surprise than it looks.
+- **Learning only from recent events** (`recent`) was kept as a setting now and then, but it was never the key. How fast
+  "popular lately" forgets matters more: the best speeds were 0.003 to 0.3 of the time span.
+- The time grows with the number of different items, up to `--max-hours` for trying plus the final models.
 
 ## 6. Alternatives, and why they are not the default
 
