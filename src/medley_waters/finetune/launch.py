@@ -317,6 +317,9 @@ def _cause(exc: BaseException) -> str:
     failures = getattr(exc, "worker_failures", None)
     if failures:
         exc = next(iter(failures.values()))
+    if "out of memory issue" in str(exc) or "OutOfMemoryError" in type(exc).__name__:  # Ray stopped the process
+        return ("this computer ran out of memory (RAM). Close other programs, or use a smaller model (--model) or "
+                "shorter examples (--max-length 512)")
     lines = [ln for ln in str(exc).strip().splitlines() if ln.strip()]
     return (lines[-1].strip() if lines else type(exc).__name__).rstrip(".")
 

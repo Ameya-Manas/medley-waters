@@ -1019,7 +1019,7 @@ API: it adds no modelling of its own. Code: `medley_waters.mcp_server`; the `mcp
   Q-27, Q-30; `rag_search` and `rag_ask` take `source` and `colbert`, `rag_ask` also
   `vision_model`, mode `full`, `decompose` and `abstain` (Q-37..Q-40), and page results
   carry the path of their image); the tabular tools `list_algorithms`, `check_data` (DC-1, read-only), `train_model`,
-  `predict`, `explain`, `list_models`, `model_info`; the study tools of AG-13; the recommendation tools
+  `predict`, `explain`, `list_models`, `model_info`; `inspect_data` (AG-19); the study tools of AG-13; the recommendation tools
   `recommend_train` (a job) and `recommend` (in process, user / users / items /
   similar_to; `model_info` accepts a recommender too); the fine-tuning tools of FT-31; and
   the job tools `job_status`,
@@ -1341,7 +1341,9 @@ original model. It learns from example answers (supervised fine-tuning, SFT), fr
 - **FT-13 Fit test.** Before training, one real forward and backward pass on the longest
   examples, holding the optimizer's memory. Out of memory: half the batch, down to one
   example (the effective batch size stays the same through accumulation), then 4-bit
-  (`--quantize auto`), then an error that names a smaller model.
+  (`--quantize auto`), then an error that names a smaller model. Without a GPU a full memory
+  raises no error, it ends the process; so one example is measured and the batch is what fits into
+  60% of the free memory.
 - **FT-14 No silent CPU fallback** (an exception to H-4): a GPU failure stops the run, since
   the CPU could take days. The CPU is used when chosen or when there is no GPU, and the
   estimated time is printed first.
@@ -1486,10 +1488,10 @@ original model. It learns from example answers (supervised fine-tuning, SFT), fr
   carries the verdict and the advice, not only scores. `model_info` and `list_models`
   include fine-tuned models.
 
-## 7n. Agent for tables (AG)
+## 7n. Agent (AG)
 
-A language model proposes, plain code decides. The ideas are labelled experimental: on 10 public tables they
-improved a full `mw train` clearly on 2. Measurements and alternatives:
+One front door for every kind of data (AG-15 to AG-19). For tables: a language model proposes, plain
+code decides. The ideas are labelled experimental: on 10 public tables they improved a full `mw train` clearly on 2. Measurements and alternatives:
 [docs/agent-how-it-works.md](docs/agent-how-it-works.md).
 
 - **AG-1 Check first.** A study (`mw agent`, `medley_waters.agent.Study`) starts with the data
@@ -1558,6 +1560,26 @@ improved a full `mw train` clearly on 2. Measurements and alternatives:
     `share_examples`. While a step of a study runs, the server refuses another one.
 - **AG-14 A test is unseen once.** A study counts the finished studies of the same table (a fingerprint of all cells) that lie
   in the same parent folder, and its report says that the locked rows may no longer be quite unseen.
+- **AG-15 What the data is good for.** `agent.look(path)` reads at most 50,000 rows per table and trains nothing. It names the
+  kinds that fit, best first, each with a reason: `train`, `recommend`, `rag`, `finetune`. It is *sure* only of an ordinary table,
+  user and item columns with known names whose values come back, conversations, chosen/rejected answers, and documents;
+  anything else is a question to the user. Files whose names say test or validation are kept apart; a column that only they lack
+  is the suggested target. Files that describe the items or users are found by their ids. Tables are never joined: a shared id
+  column is reported and makes it unsure. Files that are unused or unreadable are named.
+- **AG-16 The front door asks.** `FrontDoor` asks what to build unless the look is sure, `--kind` says it, or the words of `--goal` name
+  one of the guesses; words that contradict the data lead to the question. All four kinds are always offered. Then it asks only what
+  the data cannot tell, and Enter takes the usual choice. An online model for answers needs a yes (Enter means no, and `--local-only`
+  is set). Whoever wants facts learnt by fine-tuning is taken to `rag`. A language model only picks one of the options, and code
+  checks that; without one, numbers and plain words do. No input or output happens in the class.
+- **AG-17 No start that must fail.** Data that cannot serve for the chosen kind (documents to predict from, fewer than 20 examples, no
+  answers, lists as answers, no two id columns, a file type that `mw rag` does not read) gives the reason and what would help, before
+  anything runs, and the question what to build comes again.
+- **AG-18 It ends in plain commands.** The plan shows the exact `mw` commands; they run after a yes, and can be run by hand with the same
+  result. Fine-tuning asks a second time after `mw finetune check`. With `--yes`, `--json` or no terminal nothing is asked: if the
+  look is not sure, `--kind` is required, and a question without a usual answer is an error. `--target` and `--resume` go straight to the
+  study. Options for tables only are named as unused elsewhere.
+- **AG-19 For an assistant.** The MCP tool `inspect_data` returns the same: the kinds, whether it is sure, the next tool, the known arguments,
+  and the questions for the user with the arguments that each answer stands for. It obeys P-4.
 
 ## 8. Serving (S)
 
@@ -1632,7 +1654,7 @@ improved a full `mw train` clearly on 2. Measurements and alternatives:
   [--allow-remote] [--keep-jobs]` serves the tools of section P. It prints one line to
   stderr saying where it listens and which roots it may use.
 
-## 10. Out of scope for v0.23
+## 10. Out of scope for v0.24
 
 A graphical UI (planned after the CLI), neural tabular models on the distributed tier, TabPFN
 (its current weights are non-commercial and need a sign-in token),
@@ -1643,5 +1665,5 @@ reranking, graph models (LightGCN), bandits, rating prediction (RMSE), and inter
 larger than memory. For fine-tuning: DPO, word-by-word distillation, teachers behind an API, faster answer writing with vLLM, one model split across GPUs, Unsloth, full fine-tuning
 without LoRA, plain-text pretraining, images, tool calls, data larger than memory, an LLM
 judge, search over settings, GGUF export, and streamed answers.
-For the agent: free code, paradigms other than tables, MCP tools for studies, data larger than memory, and
+For the agent: free code, ideas for paradigms other than tables, joining files, data larger than memory, and
 multi-label targets. Each will be added as a numbered rule before it is built.

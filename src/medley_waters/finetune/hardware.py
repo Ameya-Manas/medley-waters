@@ -122,6 +122,34 @@ def micro_batches(effective: int, start: int) -> list[int]:
     return [b for i, b in enumerate(sizes) if i == 0 or b <= sizes[0] // 2 ** i or b == 1]
 
 
+def cpu_batch(step: Callable[[int, bool], float], start: int, model_bytes: int) -> int:
+    """How many of the longest examples fit into free memory at once. A computer that runs out
+    of it does not raise an error like a GPU: the process is killed. So one example is measured,
+    and the rest is arithmetic, with room to spare. All memory but the model's own counts as the
+    example's, because a step also reuses what loading the model left behind."""
+    import threading
+
+    import psutil
+
+    me, stop = psutil.Process(), threading.Event()
+    peak = me.memory_info().rss
+    free = psutil.virtual_memory().available
+
+    def watch() -> None:
+        nonlocal peak
+        while not stop.wait(.02):
+            peak = max(peak, me.memory_info().rss)
+
+    watcher = threading.Thread(target=watch, daemon=True)
+    watcher.start()
+    try:
+        step(1, True)
+    finally:
+        stop.set()
+        watcher.join()
+    return max(1, min(start, int(.6 * free / max(peak - model_bytes, 1))))
+
+
 def find_fit(step: Callable[[int, bool], float], effective: int, start: int, device: str) -> Optional[Fit]:
     """FT-13: one real forward and backward pass on the longest examples, with smaller and
     smaller batches. `step(batch, longest)` returns its seconds. None = nothing fits."""

@@ -292,7 +292,7 @@ class Job:
         out of memory, or "overflow" when half precision cannot hold the model's numbers."""
         import torch
 
-        from .hardware import find_fit, free_memory, load_model
+        from .hardware import cpu_batch, find_fit, free_memory, load_model
 
         self.model = None
         free_memory()
@@ -301,6 +301,8 @@ class Job:
             if not self.is_finite() and self.precision.name == "fp16":
                 return "overflow"
             with self.trainer_loss():
+                if self.device == "cpu" and not self.saved_fit():
+                    start = cpu_batch(self.probe, start, sum(p.nbytes for p in self.model.parameters()))
                 return find_fit(self.probe, self.share, start, self.device)
         except torch.OutOfMemoryError:
             return None

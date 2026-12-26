@@ -1,0 +1,312 @@
+"""Acceptance tests for the front door of ``mw agent`` (SPEC AG-15 to AG-19)."""
+import json
+
+import numpy as np
+import pandas as pd
+import pytest
+
+from medley_waters import agent, cli
+from medley_waters.agent.door import MULTILINGUAL, in_words, is_english, kind_from_words, number_in
+from medley_waters.agent.kinds import look_at_table
+
+MAIN = cli.main                    # the tests replace it
+SENTENCE = "the parcel came late and nobody at the shop could say when it would be sent again"
+HINDI = "यह एक लंबा पाठ है जो बताता है कि पैसे वापस आने में कितने दिन लगते हैं और किससे पूछना चाहिए। " * 5
+
+
+class Said:
+    """A language model with a prepared reply."""
+
+    name = provider = "said"
+    model = "said"
+
+    def __init__(self, reply, provider="said"):
+        self.reply, self.provider, self.prompts = reply, provider, []
+
+    def generate(self, system, messages, **_):
+        self.prompts.append(messages[-1]["content"])
+        return type("Reply", (), {"text": json.dumps(self.reply)})()
+
+
+def purchases(n=2_000):
+    r = np.random.default_rng(0)
+    user = r.integers(0, 60, n)
+    return pd.DataFrame({"customer_id": user, "product_id": (user % 4) * 10 + r.integers(0, 10, n),
+                         "bought_at": (pd.Timestamp("2026-01-01") + pd.to_timedelta(r.integers(0, 200, n), "D")).astype(str)})
+
+
+def houses(n=300):
+    r = np.random.default_rng(0)
+    return pd.DataFrame({"size": r.normal(100, 30, n).round(), "rooms": r.integers(1, 7, n),
+                         "town": r.choice(list("ABC"), n), "price": r.normal(300, 90, n).round()})
+
+
+def pairs(n=60, question="question", answer="answer"):
+    return pd.DataFrame({question: [f"what does part number {i} of the big machine do" for i in range(n)],
+                         answer: [f"part {i} moves the belt, {SENTENCE}" for i in range(n)]})
+
+
+def documents(folder, text=SENTENCE, n=3):
+    folder.mkdir()
+    for i in range(n):
+        (folder / f"doc{i}.md").write_text(f"{text}. " * 6 + str(i), encoding="utf-8")
+    return folder
+
+
+# ---- AG-15 what the data is good for -------------------------------------------------------------
+@pytest.mark.parametrize("df, kind, sure", [
+    (houses(), "train", True),
+    (purchases(), "recommend", True),
+    (pairs(), "finetune", False),                                   # also a collection to look things up in
+    (pd.DataFrame({"messages": [[{"role": "user", "content": "hi"}, {"role": "assistant", "content": "ho"}]] * 30}),
+     "finetune", True),
+    (pd.DataFrame({"title": [f"t{i}" for i in range(30)], "body": [f"{i} {SENTENCE}" * 6 for i in range(30)]}), "rag", False),
+    (pd.DataFrame({"text": [f"{i} {SENTENCE}" for i in range(60)], "label": ["good", "bad"] * 30}), "train", True),
+    # names nobody has thought of: two columns of ids that come back are a reason to ask
+    (purchases().rename(columns={"customer_id": "shopper_key", "product_id": "sku_code"}).assign(shelf=1), "recommend", False),
+])
+def test_ag15_recognises_the_kind(df, kind, sure):
+    guesses, is_sure = look_at_table(df)
+    assert (guesses[0].kind, is_sure) == (kind, sure), guesses
+
+
+def test_ag15_folders(tmp_path):
+    assert agent.look(documents(tmp_path / "docs")).kind == "rag"
+    shop = tmp_path / "shop"
+    shop.mkdir()
+    purchases().to_csv(shop / "orders.csv", index=False)
+    pd.DataFrame({"product_id": range(40), "title": [f"thing {i}" for i in range(40)]}).to_csv(shop / "products.csv", index=False)
+    found = agent.look(shop)
+    s = found.guess("recommend").settings
+    assert found.sure and s["items"].endswith("products.csv") and found.data.endswith("orders.csv")
+    assert (s["user_col"], s["item_col"], s["time_col"]) == ("customer_id", "product_id", "bought_at")
+
+    contest = tmp_path / "contest"
+    contest.mkdir()
+    houses().to_csv(contest / "train.csv", index=False)
+    houses().drop(columns="price").to_csv(contest / "test.csv", index=False)
+    found = agent.look(contest)
+    assert found.kind == "train" and found.data.endswith("train.csv")
+    assert found.guess("train").settings == {"target": "price"}     # the column that the test file lacks
+
+
+def test_ag15_parts_of_a_database_are_not_joined_in_silence(tmp_path):
+    pd.DataFrame({"customer_id": range(200), "age": range(200)}).to_csv(tmp_path / "customers.csv", index=False)
+    pd.DataFrame({"customer_id": np.arange(100), "amount": np.random.default_rng(0).normal(size=100)}).to_csv(
+        tmp_path / "payments.csv", index=False)
+    found = agent.look(tmp_path)
+    assert not found.sure and any("join them" in n for n in found.notes)
+
+
+def test_ag15_unreadable_files_are_named(tmp_path):
+    houses().to_csv(tmp_path / "good.csv", index=False)
+    (tmp_path / "bad.csv").write_text("a,b\n1,2\n1,2,3,4\n")
+    assert any("bad.csv could not be read" in n for n in agent.look(tmp_path).notes)
+    with pytest.raises(ValueError, match="Nothing to work with"):
+        agent.look(documents(tmp_path / "none", n=0))
+
+
+# ---- AG-16 the conversation ------------------------------------------------------------------------
+def test_ag16_asks_what_to_build_and_offers_all_four(tmp_path):
+    pairs().to_csv(tmp_path / "qa.csv", index=False)
+    door = agent.FrontDoor(agent.look(tmp_path / "qa.csv"))
+    question = door.question()
+    assert "What shall I build?" in question and {v for v, _ in door.current.options} == set(agent.KINDS)
+    assert "number from 1 to 4" in door.answer("hmm")
+    door.answer("fine-tune a model")
+    assert door.kind == "finetune"
+    door.question()
+    assert "number from 1 to 2" in door.answer("what is a style?") and not door.answers
+    assert "looking them up" in door.answer("facts").lower() and door.kind == "rag"  # facts are looked up, not learnt
+
+
+def test_ag16_recommend_questions_become_flags(tmp_path):
+    df = purchases()
+    df.to_csv(tmp_path / "orders.csv", index=False)
+    door = agent.FrontDoor(agent.look(tmp_path / "orders.csv"))
+    for reply in ("yes", "2", "some", "five"):                      # repeats, moment, k (first not a number)
+        assert door.question()
+        said = door.answer(reply)
+        assert (said.startswith("Please give a number")) == (reply == "some")
+    assert door.question() is None
+    command = " ".join(door.commands()[0])
+    for part in ("--user-col customer_id", "--item-col product_id", "--time-col bought_at", "--repeats on",
+                 "--split last", "-k 5 --metric ndcg@5"):
+        assert part in command
+
+    rated = agent.look(tmp_path / "orders.csv").data
+    df.assign(rating=np.random.default_rng(0).integers(1, 6, len(df))).to_csv(rated, index=False)
+    door = agent.FrontDoor(agent.look(rated))
+    assert "From which rating on" in door.question()                # ratings: no question about repeats
+    door.answer("")
+    while door.question():
+        door.answer("")
+    assert "--positive-threshold 4" in " ".join(door.commands()[0]) and "--repeats" not in door.commands()[0]
+
+
+def test_ag16_language_and_privacy(tmp_path):
+    found = agent.look(documents(tmp_path / "hindi", HINDI))
+    online = Said({}, provider="anthropic")
+    door = agent.FrontDoor(found, online)
+    assert "do not look English" in door.question()
+    door.answer("yes")
+    assert set(MULTILINGUAL) <= set(door.commands()[0])
+    assert "online service" in door.question()
+    door.answer("")                                                 # Enter: nothing is sent
+    assert "--local-only" in door.ask_command("q")
+    door.answers["online"] = True
+    assert "--local-only" not in door.ask_command("q")
+    assert agent.FrontDoor(agent.look(documents(tmp_path / "english"))).question() is None
+    assert is_english(SENTENCE * 5) and not is_english(HINDI)
+    assert not is_english("el dinero vuelve a la tarjeta en catorce días y nadie sabe cuándo se envía otra vez " * 5)
+
+
+def test_ag16_a_model_only_picks_an_option(tmp_path):
+    pairs().to_csv(tmp_path / "qa.csv", index=False)
+    llm = Said({"say": "Then I would look them up.", "option": 2})
+    door = agent.FrontDoor(agent.look(tmp_path / "qa.csv"), llm)
+    door.question()
+    door.answer("I want my staff to get help from it")
+    assert door.kind == door.look.options()[1].kind and "THE PERSON'S REPLY" in llm.prompts[0]
+    for bad in (7, "2", True, None):                                # only a number that is on the list
+        door = agent.FrontDoor(door.look, Said({"option": bad, "say": ""}))
+        door.question()
+        assert "number from 1 to 4" in door.answer("whatever suits") and door.kind is None
+    broken = Said({})
+    broken.generate = lambda *_, **__: 1 / 0
+    door = agent.FrontDoor(door.look, broken)
+    door.question()
+    assert "did not reply" in door.answer("whatever suits") and door.answer("1").startswith("Good")
+    door = agent.FrontDoor(door.look, Said({"option": 1, "say": "It depends."}))
+    door.question()
+    assert door.answer("which one is best?") == "It depends." and door.kind is None  # a question is no choice
+
+
+def test_ag16_numbers_are_read_by_code(tmp_path):
+    for text, number in (("3.5", 3.5), ("about 5 of them", 5), ("three and a half", 3.5), ("a handful, say six", 6),
+                         ("3 or 4", None), ("many", None)):
+        assert number_in(text) == number
+    df = purchases()
+    df.assign(rating=np.random.default_rng(0).integers(1, 6, len(df))).to_csv(tmp_path / "r.csv", index=False)
+    llm = Said({"say": "It is where liking begins.", "option": 4})   # in a trial a model made numbers up
+    door = agent.FrontDoor(agent.look(tmp_path / "r.csv"), llm)
+    door.question()
+    assert "give a number" in door.answer("above average") and not llm.prompts
+    assert door.answer("what does that mean?") == "It is where liking begins." and not door.answers
+    door.answer("you decide")
+    assert door.answers == {"threshold": 4.0}
+
+
+def test_ag16_goal_words(tmp_path):
+    assert kind_from_words("recommend films to my users") == "recommend"
+    assert kind_from_words("predict which customers leave") == "train"
+    assert kind_from_words("train") == "train"
+    assert kind_from_words("predict what to recommend") is None and kind_from_words("") is None
+    houses().to_csv(tmp_path / "h.csv", index=False)
+    found = agent.look(tmp_path / "h.csv")
+    assert agent.FrontDoor(found, goal="estimate the price before the visit").kind == "train"
+    assert agent.FrontDoor(found, goal="recommend films").kind is None   # words and data disagree: ask
+    assert agent.FrontDoor(found, kind="rag", goal="predict it").kind == "rag"
+
+
+# ---- AG-17 what cannot work is said before anything starts -------------------------------------------
+@pytest.mark.parametrize("df, kind, says", [
+    (pairs(8), "finetune", "only 8 examples"),
+    (pairs(40).drop(columns="answer"), "finetune", "no answers to learn from"),
+    (pd.DataFrame({"question": pairs()["question"], "answers": [["a", "b"]] * 60}), "finetune", "are lists"),
+    (houses()[["town"]], "recommend", "no two columns"),
+])
+def test_ag17_problems(tmp_path, df, kind, says):
+    df.to_json(tmp_path / "d.jsonl", orient="records", lines=True)
+    door = agent.FrontDoor(agent.look(tmp_path / "d.jsonl"), kind=kind)
+    assert says in door.problem()
+    assert door.question() is None
+    door.reconsider()
+    assert "What shall I build?" in door.question()
+
+
+def test_ag17_wrong_files(tmp_path):
+    pairs().to_parquet(tmp_path / "t.parquet")
+    assert "Save the table as CSV" in agent.FrontDoor(agent.look(tmp_path / "t.parquet"), kind="rag").problem()
+    documents(tmp_path / "both")
+    pairs().to_parquet(tmp_path / "both" / "t.parquet")             # there are documents beside it
+    assert agent.FrontDoor(agent.look(tmp_path / "both"), kind="rag").problem() is None
+    assert "These are documents" in agent.FrontDoor(agent.look(documents(tmp_path / "d")), kind="train").problem()
+
+
+# ---- AG-18 it ends in ordinary commands ----------------------------------------------------------------
+def run(monkeypatch, *argv, replies=None):
+    """``mw agent`` with every other command recorded instead of run."""
+    ran = []
+    monkeypatch.setattr(cli, "main", lambda a: ran.append(a) or cli.build_parser().parse_args(a) and (
+        print("{}") if "--json" in a else None) or 0)
+    if replies is not None:
+        said = iter(replies)
+        monkeypatch.setattr("medley_waters.agent_cli._interactive", lambda args: True)
+        monkeypatch.setattr("builtins.input", lambda prompt="": next(said))
+    return MAIN(["agent", *map(str, argv), "--llm", "none"]), ran
+
+
+def test_ag18_yes_runs_the_plain_command(tmp_path, monkeypatch, capsys):
+    purchases().to_csv(tmp_path / "orders.csv", index=False)
+    code, ran = run(monkeypatch, tmp_path / "orders.csv", "--json", "--seed", "3", "-o", tmp_path / "out")
+    out = json.loads(capsys.readouterr().out)
+    assert code == 0 and ran[0][:2] == ["recommend", "train"] and "--json" in ran[0]
+    assert out["kind"] == "recommend" and out["steps"][0]["command"].startswith("mw recommend train")
+    assert ran[0][ran[0].index("--seed") + 1] == "3"
+
+
+def test_ag18_unsure_and_nobody_to_ask(tmp_path, monkeypatch, capsys):
+    pairs().to_csv(tmp_path / "qa.csv", index=False)
+    code, ran = run(monkeypatch, tmp_path / "qa.csv", "--yes")
+    assert code == 1 and not ran and "--kind" in capsys.readouterr().err
+    code, ran = run(monkeypatch, tmp_path / "qa.csv", "--yes", "--kind", "finetune")
+    assert code == 0 and [c[1] for c in ran] == ["check", "train"]
+
+
+def test_ag18_a_conversation_to_the_end(tmp_path, monkeypatch, capsys):
+    docs = documents(tmp_path / "docs")
+    monkeypatch.chdir(tmp_path)
+    code, ran = run(monkeypatch, docs, "--metric", "mae", replies=["maybe", "yes", "where is my parcel?", ""])
+    out = capsys.readouterr().out
+    assert code == 0 and ran[0][:2] == ["rag", "index"]
+    assert ran[1][:3] == ["rag", "ask", "where is my parcel?"] and ran[1][-2:] == ["--llm", "extractive"]
+    assert in_words(ran[0]) in out                                 # anyone can run it by hand
+    assert "Please answer yes, no" in out and "Not used here" in out and "--metric" in out
+
+
+def test_ag18_training_a_language_model_asks_twice(tmp_path, monkeypatch, capsys):
+    pairs(question="customer_wrote", answer="we_replied").to_csv(tmp_path / "mail.csv", index=False)
+    code, ran = run(monkeypatch, tmp_path / "mail.csv", "--kind", "finetune", replies=["a style", "1", "yes", "no"])
+    assert code == 0 and [c[1] for c in ran] == ["check"]
+    assert ran[0][3:] == ["--prompt-col", "customer_wrote", "--answer-col", "we_replied"]
+
+
+def test_ag18_a_table_goes_on_to_its_own_conversation(tmp_path, monkeypatch, capsys):
+    contest = tmp_path / "contest"
+    contest.mkdir()
+    houses().to_csv(contest / "train.csv", index=False)
+    houses().drop(columns="price").to_csv(contest / "test.csv", index=False)
+    code, _ = run(monkeypatch, contest, replies=["", "", "", *["no"] * 4])
+    out = capsys.readouterr().out
+    assert code == 0 and "Press Enter for price" in out and "Predict price (regression)" in out
+    assert "Nothing was started" in out
+    code, _ = run(monkeypatch, contest, "--target", "price", "--kind", "rag")
+    assert code == 1 and "--target is for predicting" in capsys.readouterr().err
+
+
+def test_ag18_commands_can_be_pasted():
+    assert in_words(["rag", "ask", "where is it?", "--index", "my docs"]) == 'mw rag ask "where is it?" --index "my docs"'
+    assert in_words(["rag", "ask", "$HOME"]) == "mw rag ask '$HOME'"
+
+
+# ---- AG-19 for an assistant ------------------------------------------------------------------------------
+def test_ag19_the_same_for_tools(tmp_path):
+    df = purchases()
+    df.assign(rating=np.random.default_rng(0).integers(1, 6, len(df))).to_csv(tmp_path / "r.csv", index=False)
+    out = agent.FrontDoor(agent.look(tmp_path / "r.csv")).for_tools()
+    assert out["tool"] == "recommend_train" and out["arguments"]["user_col"] == "customer_id"
+    assert out["questions"][0]["usual"] == {"extra_args": ["--positive-threshold", "4"]}
+    out = agent.FrontDoor(agent.look(documents(tmp_path / "d", HINDI))).for_tools()
+    assert out["questions"][0]["options"][0]["arguments"] == dict(zip(("embedder", "reranker"), MULTILINGUAL))
+    json.dumps(out)

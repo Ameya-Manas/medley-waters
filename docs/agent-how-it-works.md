@@ -1,9 +1,11 @@
 # How the agent works (`mw agent`)
 
-Point it at a table. It asks what you need, checks the data, tries the ideas of a language model, and tells you
+Point it at a file or a folder. It says what can be built from it and asks what only you can know
+([section 9](#9-one-front-door)). A list of purchases, documents, and questions with answers go to the plain command for
+them. The rest of this page is about tables: it checks the data, tries the ideas of a language model, and tells you
 whether they beat plain `mw train`. The language model only *proposes*. Plain code measures, decides and
 writes the report. This page explains why, how to choose a model (also for a PC with 16 GB of memory), what we
-measured, and what else could have been done. The rules are SPEC AG-1 to AG-14; the code is in
+measured, and what else could have been done. The rules are SPEC AG-1 to AG-19; the code is in
 [`agent/`](../src/medley_waters/agent/).
 
 **The ideas part is experimental** ([section 5](#5-measured)). The checks, the locked test and the comparison are not.
@@ -16,6 +18,7 @@ measured, and what else could have been done. The rules are SPEC AG-1 to AG-14; 
 - [6. The alternatives](#6-the-alternatives)
 - [7. What it cannot do yet](#7-what-it-cannot-do-yet)
 - [8. Bring your own assistant](#8-bring-your-own-assistant), or your own ideas
+- [9. One front door](#9-one-front-door): purchases, documents, questions with answers
 
 ---
 
@@ -28,6 +31,8 @@ mw agent loans.csv --llm anthropic                   # Claude (needs ANTHROPIC_A
 mw agent loans.csv --llm none                        # no language model: a fixed plan of simple ideas
 mw agent loans.csv -t defaulted --yes --goal "decide on the day they apply"    # no questions asked
 mw agent --resume mw-models/agent-defaulted-20261225-101500                    # after an interruption
+mw agent my-folder                                   # not sure what it is good for? It looks, and asks
+mw agent orders.csv --kind recommend                 # you know: train, recommend, rag or finetune
 ```
 
 The conversation asks four things: what to predict, what for and *when*, which mistakes cost the most, and whatever
@@ -190,8 +195,8 @@ Not measured: tables with hidden column names, larger open models, more than two
 
 ## 7. What it cannot do yet
 
-- Only tables with one target, regression or classification, that fit in memory. RAG, recommendations and fine-tuning are
-  planned with the same conversation.
+- Ideas are tried only for tables with one target, regression or classification, that fit in memory. For recommendations,
+  documents and fine-tuning it finds the settings and runs the plain command, without trying to beat it.
 - New columns come from one row at a time. "Average of this customer's last five orders" needs other rows and is
   not on the menu.
 - A single locked test has luck of its own. On small tables its interval is wide, and the report shows it.
@@ -260,3 +265,101 @@ This is three tables and one try each, so it says how the tools behave, not how 
 | The server asks the assistant's model for ideas ("sampling" in MCP) | one loop would do, but few programs ever supported it, and MCP has [marked it for removal](https://modelcontextprotocol.io/seps/2577-deprecate-roots-sampling-and-logging) |
 | One long-lived process per study | saves about 8 seconds per step; but it holds memory for as long as you think, and is lost when the program closes |
 | The assistant writes Python in its own sandbox | more freedom, and nobody checks the rules; see [section 6](#6-the-alternatives) |
+
+## 9. One front door
+
+mw can do four different things with data, and each has its own command. `mw agent PATH` looks at what you have and says
+which one fits:
+
+| You have | You can | It runs |
+|---|---|---|
+| a table with one row per case (houses, customers, tests) | predict a column | the study of this page |
+| a list of who bought, watched or rated what | recommend items to people | `mw recommend train` |
+| a folder of documents, or a table of texts | ask questions, and get answers with their sources | `mw rag index`, then `mw rag ask` |
+| questions with answers, conversations | teach a small language model to answer like that | `mw finetune check`, then `mw finetune train` |
+
+```
+$ mw agent orders.csv
+orders.csv: a table with 6,000 rows and 4 columns: customer_id, product_id, rating, bought_at.
+This looks like data to recommend items to people: each row says who (customer_id) had what (product_id), with rating.
+
+From which rating on did somebody like it? It goes from 1 to 5.
+(Enter for 4)
+> 3.5
+...
+This is the plan to recommend items to people:
+  - Learn from who (customer_id) had what (product_id), and compare several methods with simply recommending what is popular
+  - Liked means rating of 3.5 or more
+  - Test on the latest events, with lists of 5
+  - Run: mw recommend train orders.csv --user-col customer_id --item-col product_id ...
+
+Shall I start? (yes, no, or what to build instead: train, rag, finetune)
+```
+
+It ends in an ordinary command that you can read, change and run again without the agent. No language model is needed. If there is
+one, you may answer in your own words and ask back: the model says which of the options you mean, and code checks that it is one of
+them. We tried this with Qwen3.5 9B, which runs on a PC with 16 GB. It understood "I would like it to talk to customers the way we do" and "the
+thing people sent us" (a column). With numbers it was unreliable and once made one up, so numbers are read by code only.
+
+**What it asks.** Only what the data cannot tell, one question at a time, and Enter always takes the usual choice:
+
+- *Recommendations:* may something be recommended again (yes for groceries, no for films)? From which rating on did
+  somebody like it? Is it for the coming weeks or for the very next step? How many will be seen at once?
+- *Documents:* may the passages go to an online model (only if you have chosen one; Enter means no)? Shall search models for many
+  languages be used (only if the texts are not English)? Shall pictures of the pages be searched (only if PDF files
+  hold no text)? After indexing it asks for a question whose answer you know. That is the quickest test there is.
+- *Fine-tuning:* shall the model learn *how* to answer, or *facts*? This is the most common mistake with fine-tuning. A small
+  model learns a tone or a format well, but it mixes up facts. For facts it takes you to document search instead. Before
+  training it checks whether the model fits into memory and how long it would take, and asks again.
+
+**How it recognises data.** Plain code reads the first 50,000 rows and looks at the names of the columns, at ids that come
+back, and at the length of the texts. In a folder it puts aside a test file, finds the file that describes the
+products, and names what it does not use. It does not join files: a wrong join doubles rows without a word, so it asks you to
+do that.
+
+**How often is it right?** We took the most downloaded datasets of Hugging Face for each type of task, plus searches for ratings,
+shops and the like. Claude noted from the columns what each is good for, before looking at the guesses. Each set was new
+to the version that was tested on it; what went wrong was then repaired, and the next set was a fresh one:
+
+| Test | Datasets | Best guess right | Asked, with another guess first | Wrong without asking |
+|---|---|---|---|---|
+| First version | 63 | 52 | 3 | 8 |
+| Second version (and 1 could not be read) | 55 | 36 | 9 | 9 |
+| Third version | 53 | 42 | 9 | 2 |
+| Ordinary tables ([these](data-check-how-it-works.md)) | 53 | 53, without a question | 0 | 0 |
+
+The first two versions trusted the names of columns, and names are endless: `uid`, `track_idx`, `jokeId`. The third turns it
+around. It is sure only of what is plain to see, and *anything else is a question to you* with all four choices. So
+it asked about half of the third set, which costs you one key. The two that went wrong
+(a table of web pages, and texts with several labels each) are repaired as well, but no further fresh set was tested. The labels are the
+judgement of one reader, and popular datasets are tidier than most people's files.
+
+**Texts that are not English.** The usual search models of `mw rag` are made for English. We asked 250 questions per language about the
+240 passages of [XQuAD](https://huggingface.co/datasets/google/xquad) and counted how often the right passage came first:
+
+| Search by meaning with | English | Spanish | German | Russian | Hindi | Arabic |
+|---|---|---|---|---|---|---|
+| `BAAI/bge-small-en-v1.5` (the usual one) | 88% | 70% | 64% | 24% | 6% | 5% |
+| **`intfloat/multilingual-e5-small`** (suggested) | 94% | 93% | 92% | 91% | 88% | 86% |
+| `hotchpotch/bekko-embedding-v1-a25m` | 92% | 90% | 90% | 92% | 86% | 83% |
+| words only (BM25, always used as well) | 94% | 90% | 86% | 81% | 67% | 83% |
+
+The usual reranker is a second trap. On 40 Arabic questions it brought the share of right first passages *down* from 85% to 63%. So the
+suggestion is a pair, with `cross-encoder/mmarco-mMiniLMv2-L12-H384-v1` as the reranker (90% on 60 other Arabic questions, 92% in Hindi).
+Both are at least as fast as the usual ones on a CPU. A larger one such as `BAAI/bge-m3` may do better, but takes far longer without a GPU; we did
+not measure it. By hand:
+`mw rag index docs --embedder intfloat/multilingual-e5-small --reranker cross-encoder/mmarco-mMiniLMv2-L12-H384-v1`.
+
+**With your own assistant.** The tool `inspect_data` of `mw mcp` gives Claude, Cursor or VS Code the same: what was found, which tool comes
+next, and the questions for you, with what each answer means.
+
+**In Python**, or for a UI: `door = agent.FrontDoor(agent.look("my-folder"))`, then `question()` and `answer()` in turn, `plan()`
+and `commands()`. It never prints or waits, so any screen can hold the conversation.
+
+| Alternative | What it is | Why it is not used |
+|---|---|---|
+| **A language model decides what the data is** ([MLZero](https://arxiv.org/abs/2505.13941) has a team of agents that reads the folder first) | shows file names and first rows to the model | It copes with names that no rule knows. In a [comparison on 625 datasets](https://arxiv.org/abs/2609.35335) language models told classification from regression better than the rules of AutoML tools (0.97 to 0.98 against 0.93), but there the target was given. It needs a model, and sends rows to it if that is online. Here a wrong guess costs one key, since you are asked. The best next step if you often see odd data |
+| **A classifier trained on many datasets** | learns the four kinds from examples | Needs hundreds of labelled datasets, and cannot say why |
+| **One command that never asks** | picks a kind and starts | Wrong without a word is the worst outcome: see the first two versions above |
+| **A menu only** | you say what it is | That is `--kind`. People who know the four words do not need the agent |
+| **Joining the files of a database by itself** ([Featuretools](https://github.com/alteryx/featuretools)) | finds keys and sums up child tables | Worth having, but it needs to know what was known *when*, or the answer leaks into the columns |

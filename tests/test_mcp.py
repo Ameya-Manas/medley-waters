@@ -23,7 +23,7 @@ from medley_waters.mcp_server.jobs import JobManager  # noqa: E402
 
 FAST_RAG = {"embedding.model": "hashing", "retrieval.reranker": None, "llm.provider": "extractive"}
 EXPECTED_TOOLS = {"workspace_info", "rag_search", "rag_ask", "rag_index_info", "rag_index",
-                  "list_algorithms", "check_data", "train_model", "predict", "explain", "list_models",
+                  "list_algorithms", "inspect_data", "check_data", "train_model", "predict", "explain", "list_models",
                   "model_info", "job_status", "list_jobs", "cancel_job", "recommend_train", "recommend",
                   "finetune_check", "finetune_train", "finetune_predict",
                   "study_start", "study_try", "study_finish", "study_info"}
@@ -242,6 +242,15 @@ def test_p5_unfinished_jobs_of_an_earlier_server_are_lost(tmp_path):
         "status": "running"}))
     jm = JobManager(tmp_path)
     assert jm.get("train-x").status == "lost" and "stopped" in jm.get("train-x").error
+
+
+def test_ag19_inspect_data(server, tmp_path_factory):
+    out = ok(call(server, "inspect_data", {"data": "diabetes.csv"}))
+    assert out["sure"] and out["options"][0]["kind"] == "train" and out["next"]["tool"] == "check_data"
+    out = ok(call(server, "inspect_data", {"data": "docs"}))
+    assert out["next"]["tool"] == "rag_index" and out["next"]["questions"] == []
+    assert "documents" in ok(call(server, "inspect_data", {"data": "docs", "kind": "train"}))["next"]["problem"]
+    assert call(server, "inspect_data", {"data": str(tmp_path_factory.mktemp("elsewhere"))}).is_error
 
 
 def test_p8_check_data_before_training(server, root, tmp_path_factory):

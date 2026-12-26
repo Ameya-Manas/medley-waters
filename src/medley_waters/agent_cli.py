@@ -79,6 +79,110 @@ def labels_as_written(df, data, target: Optional[str], given: dict[str, Any]) ->
         df[target] = raw[target].where(df[target].notna()).to_numpy()
 
 
+TABLE_ONLY = {"target": None, "task": "auto", "metric": None, "max_hours": 1.0, "max_batches": 5, "drop": None,
+              "keep": None, "group_col": None, "time_col": None, "id_columns": None, "text_columns": None,
+              "categorical_columns": None, "column_type": None, "test_size": .2, "neural": None}
+
+
+def enter(door) -> bool:
+    """Hold the conversation at the front door. False: the person does not want to start."""
+    from .agent.kinds import KINDS
+    from .agent.door import kind_from_words
+    from .agent.talk import NO, YES
+
+    print(door.found())
+    while True:
+        while (question := door.question()) is not None:
+            print(f"\n{question}")
+            if said := door.answer(_hear()):
+                print(said)
+        if (why := door.problem()) is not None:
+            print(f"\n{why}.")
+            door.reconsider()
+            continue
+        if door.kind == "train":
+            return True
+        print(f"\nThis is the plan to {KINDS[door.kind]}:\n{door.plan()}")
+        print(f"\nShall I start? (yes, no, or what to build instead: {', '.join(k for k in KINDS if k != door.kind)})")
+        while (low := _hear().strip().lower().rstrip(".!")) not in YES | NO:
+            if kind := kind_from_words(low):
+                door.choose(kind)
+                break
+            print("Please answer yes, no, or " + " or ".join(k for k in KINDS if k != door.kind) + ".")
+        else:
+            return low in YES
+
+
+def carry_out(door, talk: bool, as_json: bool) -> int:
+    """Run the plain commands that the front door ended in."""
+    import contextlib
+    import io
+
+    from .agent.door import in_words
+    from .agent.talk import YES
+    from .cli import main
+
+    done = []
+    for i, command in enumerate(door.commands()):
+        if door.kind == "finetune" and i and talk:
+            print("\nShall I train it now? (yes, no)")
+            if _hear().strip().lower().rstrip(".!") not in YES:
+                print(f"Nothing was trained. Later: {in_words(command)}")
+                return 0
+        if as_json:
+            text = io.StringIO()
+            with contextlib.redirect_stdout(text):
+                code = main([*command, "--json"])
+            done.append({"command": in_words(command), "result": json.loads(text.getvalue()) if code == 0 else None})
+        else:
+            print(f"\n> {in_words(command)}\n", flush=True)
+            code = main(command)
+        if code:
+            return code
+    if as_json:
+        print(json.dumps({"kind": door.kind, **door.look.describe(), "steps": done}, default=str))
+    elif door.kind == "rag" and talk:
+        print("\nTry it with a question whose answer you know. Press Enter to stop.")
+        while question := _hear().strip():
+            print()
+            main(door.ask_command(question))
+            print()
+        print(f"More questions: {in_words(door.ask_command('your question'))}")
+    return 0
+
+
+def front_door(args, talk: bool, llm: Any):
+    """Look at the data and settle what to build. None: the person does not want to start."""
+    from . import agent
+    from .cli import CLIError
+
+    door = agent.FrontDoor(agent.look(args.data), llm, kind=args.kind if args.kind != "auto" else None,
+                           goal=args.goal or "", llm_name=args.llm, llm_url=args.llm_url, local_only=args.local_only,
+                           out=args.out, device=args.device, seed=args.seed)
+    if talk:
+        if not enter(door):
+            return None
+    else:
+        if not args.json:
+            print(door.found(), flush=True)
+        if door.kind is None:
+            options = "; ".join(f"{g.kind}: {agent.KINDS[g.kind]}" + (f" ({g.why})" if g.why else "")
+                                for g in door.look.options())
+            raise CLIError(f"It is not plain what to build from this. Choose with --kind. {options}")
+        if (why := door.problem()) is not None:
+            raise CLIError(why)
+        while door.kind != "train" and door.question() is not None:
+            if door.current.default is None:
+                raise CLIError(f"{door.current.text} Nobody can answer here: run it in a terminal, or use "
+                               f"mw {door.kind} directly")
+            door.answer("")
+    if door.kind != "train":
+        unused = [k for k, usual in TABLE_ONLY.items() if getattr(args, k) != usual]
+        if unused and not args.json:
+            print("Not used here, they are for predicting a column: " + ", ".join(f"--{k.replace('_', '-')}" for k in unused))
+    return door
+
+
 def cmd_agent(args) -> int:
     from . import agent
     from .cli import CLIError
@@ -96,12 +200,32 @@ def cmd_agent(args) -> int:
         given = json.loads(state.read_text(encoding="utf-8"))["settings"]
         target, data = given.pop("target"), data or given["data"]
     elif not data:
-        raise CLIError("Which table? mw agent DATA")
+        if not talk:
+            raise CLIError("Which data? mw agent DATA")
+        print("Where is your data? Give a file or a folder: a table, a list of who bought what, documents, or "
+              "questions with answers.")
+        data = args.data = _hear().strip().strip("'\"")
+    if target and args.kind not in ("auto", "train"):
+        raise CLIError(f"--target is for predicting a column, not for --kind {args.kind}")
+
+    llm = agent.choose_llm(args.llm, url=args.llm_url, local_only=args.local_only, device=args.device)
+    suggested = None
+    if not args.resume and not target:
+        door = front_door(args, talk, llm)
+        if door is None:
+            print("Nothing was started.")
+            return 0
+        if door.kind != "train":
+            return carry_out(door, talk, args.json)
+        data, suggested = door.look.data, door.look.guess("train").settings.get("target")
+        say(f"(For something else: mw agent {args.data} --kind recommend, rag or finetune)\n" if door.look.sure else "")
+        target = None if talk else suggested
+        if target:
+            say(f"To predict: {target}, the column that the test file lacks")
     given["data"] = str(data)
 
     df = load_dataset(data, memory_limit_bytes=0, distributed=False)
     say(f"{data}: {len(df):,} rows, {df.shape[1]} columns")
-    llm = agent.choose_llm(args.llm, url=args.llm_url, local_only=args.local_only, device=args.device)
     if llm is None and args.llm == "auto":
         say(f"No language model found, so a fixed plan of simple ideas is tried. {agent.models.HINT}.")
     ask = None
@@ -112,7 +236,7 @@ def cmd_agent(args) -> int:
         if args.max_hours != 1.0:
             chosen["max_hours"] = args.max_hours
         share = args.share_examples or (llm is not None and not agent.is_online(llm))
-        c = agent.Conversation(df, llm, target=target, share_examples=share, **chosen)
+        c = agent.Conversation(df, llm, target=target, share_examples=share, suggested=suggested, **chosen)
         planned = converse(c, given)
         if planned is None:
             print("Nothing was started.")
@@ -176,15 +300,23 @@ def add_table_options(a) -> None:
 
 
 def add_agent_parser(sub) -> None:
+    from .agent.kinds import KINDS
     from .agent.models import PROVIDERS
 
     a = sub.add_parser(
-        "agent", help="let a language model propose improvements; plain code checks, measures and decides",
-        description="Point it at a table. It asks what you need, checks the data, locks a test away, tries the ideas "
+        "agent", help="point it at any data: it says what can be built, asks what you need, and builds it",
+        description="Point it at a file or a folder. It recognises a table to predict from, a list of who had what, "
+                    "documents, or questions with answers, asks if that is not plain, and runs the command that fits: "
+                    "for the last three an ordinary mw recommend, mw rag or mw finetune, after your OK. "
+                    "For a table it asks what you need, checks the data, locks a test away, tries the ideas "
                     "of a language model (experimental: they help on some tables, by about 1%), and says honestly "
                     "whether they beat plain mw train. In a terminal it holds "
-                    "a conversation first; with --yes, --json or no terminal it needs --target.")
+                    "a conversation first; with --yes, --json or no terminal a table needs --target.")
     add_table_options(a)
+    a.add_argument("--kind", choices=("auto", *KINDS), default="auto",
+                   help="what to build: train = predict a column, recommend = items for people, rag = answers from "
+                        "documents, finetune = teach a language model. auto (default): look at the data, and ask if "
+                        "it is not plain")
     a.add_argument("--llm", default="auto", metavar="PROVIDER[:MODEL]",
                    help=f"who has the ideas: {', '.join(PROVIDERS)}; e.g. ollama:qwen3.5:9b, hf:Qwen/Qwen3.5-4B, "
                         "anthropic, openai:MODEL. auto (default): Ollama if running, else Claude or OpenAI if their "

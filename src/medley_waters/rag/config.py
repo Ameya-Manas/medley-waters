@@ -37,7 +37,7 @@ class DocumentsConfig:
     paths: list[str] = field(default_factory=list)  # files, folders or globs
     extensions: list[str] = field(default_factory=lambda: list(DOC_EXTENSIONS))
     exclude: list[str] = field(default_factory=lambda: [".git", "__pycache__", "node_modules",
-                                                        ".venv", "mw-rag-index"])
+                                                        ".venv", "mw-rag-index*"])
     recursive: bool = True
     csv_rows_per_doc: int = 1  # CSV/TSV: one "document" per N rows, rendered as "col: value"
 

@@ -27,7 +27,7 @@ ITEM_NAMES = ("itemid", "item", "items", "movieid", "movie", "productid", "produ
               "article", "asin", "parentasin", "isbn", "bookid", "book", "songid", "song", "trackid",
               "track", "artistid", "artist", "sku", "contentid", "videoid", "video", "iid", "postid",
               "courseid", "gameid", "restaurantid", "businessid", "recipeid", "animeid", "jobid",
-              "newsid", "docid", "pageid", "offerid")
+              "newsid", "docid", "pageid", "offerid", "stockcode", "productcode", "itemcode", "articlecode")
 RATING_NAMES = ("rating", "ratings", "rate", "score", "stars", "star", "starrating", "overall",
                 "grade", "userrating", "review_score".replace("_", ""))
 IMPLICIT_NAMES = ("click", "clicked", "clicks", "count", "counts", "plays", "playcount", "listencount",
