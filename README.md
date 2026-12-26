@@ -335,8 +335,8 @@ events repeat a user-item pair): then already-had items may be recommended and a
 repeat-purchase model joins (Instacart next basket: NDCG@10 0.410 vs 0.193 for ALS).
 Catalogues above 20,000 items use a sparse EASE. After the first stage, a blend of the
 best three models and a LightGBM ranker over their top 100 are tried and kept only when
-they measure at least 1% better (MovieLens-1M: 0.292 vs 0.253). Two dials trade a little
-accuracy for variety or genre balance:
+they learned on earlier events and measure at least 1% better on later ones. Two dials trade a
+little accuracy for variety or genre balance:
 
 ```bash
 mw recommend train purchases.csv --items products.csv     # --repeats auto|on|off, --stage2 auto|off|blend|ranker
@@ -347,6 +347,17 @@ mw recommend train ratings.csv --items movies.csv --item-text-model qwen3
 
 [Repeats, sparse EASE, second stage, dials, eSASRec and HSTU: how they work and what
 they measured](docs/recommend-advanced-how-it-works.md).
+
+**A score you can trust, and more settings.** `mw recommend study` locks the latest 20% of the
+events away, tries about thirty more settings on the earlier ones, mixes the best, and opens the locked
+part once to compare the result with plain `mw recommend train`:
+
+```bash
+mw recommend study purchases.csv --max-hours 1
+```
+
+READMESTUDY [How it works, what it measured and the
+alternatives](docs/recommend-study-how-it-works.md).
 
 `mw recommend algorithms` lists every algorithm and `mw recommend info MODEL` describes a
 trained one. From Python:
@@ -455,6 +466,7 @@ your documents, all on your machine. Install the extra once: `pip install -e ".[
 | `job_status`, `list_jobs`, `cancel_job` | follow a job (last log lines, result), or stop it |
 | `predict`, `explain` | predictions file + summary; SHAP ranking and one row's contributions |
 | `recommend_train`, `recommend` | train a recommender (job); top items for a user, a list of items, or items similar to one, with optional diversity / genre-balance dials |
+| `recommend_study` | a score on locked, later events, and more settings, with the assistant's own ideas (job) |
 | `finetune_check`, `finetune_train`, `finetune_predict` | what fits and how long it takes; fine-tune a language model and compare it with the original; answer questions with it (jobs) |
 | `list_models`, `model_info`, `list_algorithms`, `workspace_info` | what is there |
 
@@ -658,6 +670,9 @@ src/medley_waters/
     rerank.py         diversity and genre-balance dials
     evaluate.py       ranking and ranking metrics (NDCG@10, recall, ...)
     recommender.py    train, select, save and use a recommender
+    periods.py        cutting events by time: learn, then test on what came next
+    later.py          score a trained recommender on later events
+    study.py          mw recommend study: locked latest events, more settings, a mix
     serving.py        Ray Serve deployment
   finetune/           LLM fine-tuning (SPEC FT)
     settings.py       every option once: flags, saved settings, JSON description
@@ -785,7 +800,7 @@ mw train ...
 - **Early stopping of tuning trials** (ASHA) on top of the TPE search that `--tune` uses now.
 - **GPU-only tabular models** to measure on a real NVIDIA machine: TabDPT, RealMLP, and
   Qwen3-Reranker / Qwen3-Embedding for `mw rag`.
-- **Agent:** RAG, recommendations and fine-tuning with the same conversation.
+- **Agent:** a study for RAG, advice for fine-tuning, and a UI.
 - **Clustering** as a plugin pack on the same registry.
 - **Fine-tuning:** models split across GPUs. DPO when
   someone has preference data.

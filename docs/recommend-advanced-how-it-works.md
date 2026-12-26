@@ -82,11 +82,18 @@ and the 3 best algorithms (popularity excluded) are pooled.
   the user's history length, and the item and user file columns (numbers, and text
   columns with up to 200 values as categories).
 
-**Kept only if it earns it.** The evaluation users are split in two halves; the weights
-(or the ranker) are learned on one half and scored on the other, then the other way
-round. Auto mode keeps a second stage only when that estimate beats the best single
-model by at least 1%; then its models are refitted on all data. The report's `stage2`
-section has every estimate and the choice; the leaderboard gets `blend` and `ranker` rows.
+**Kept only if it earns it.** With a time split, the weights (or the ranker) are learned on
+the period before the test: the three models are fitted on older events, the second stage
+learns to order their lists by what came next, and is then scored on the test period. Auto
+mode keeps it only when it beats the best single model there by at least 1%; then its models
+are refitted on all data. Without times, or with `--split last`, the evaluation users are cut
+in two halves: learned on one, scored on the other, and the other way round. The report's
+`stage2` section has every estimate and the choice; the leaderboard gets `blend` and `ranker`
+rows.
+
+Until version 0.24 the two halves of users were used for time splits as well. Both halves lived in
+the same weeks, so the ranker learned what was in fashion in the very weeks it was scored on.
+[How we found that, and by how much the score was too good](recommend-study-how-it-works.md#4-what-we-found-in-mw-itself).
 
 ## 5. Variety and genre balance
 

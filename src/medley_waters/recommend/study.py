@@ -2,7 +2,7 @@
 
     from medley_waters.recommend import run_study
 
-    report = run_study("purchases.csv", folder="mw-studies/shop")
+    report = run_study("purchases.csv", folder="mw-models/shop-study")
     report["verdict"]            # in words
     report["test"]["plain"]      # what plain mw recommend is really worth on later events
 
