@@ -1020,7 +1020,7 @@ API: it adds no modelling of its own. Code: `medley_waters.mcp_server`; the `mcp
   `vision_model`, mode `full`, `decompose` and `abstain` (Q-37..Q-40), and page results
   carry the path of their image); the tabular tools `list_algorithms`, `check_data` (DC-1, read-only), `train_model`,
   `predict`, `explain`, `list_models`, `model_info`; `inspect_data` (AG-19); the study tools of AG-13; the recommendation tools
-  `recommend_train` (a job) and `recommend` (in process, user / users / items /
+  `recommend_train` and `recommend_study` (jobs, U-35) and `recommend` (in process, user / users / items /
   similar_to; `model_info` accepts a recommender too); the fine-tuning tools of FT-31; and
   the job tools `job_status`,
   `list_jobs`, `cancel_job`. Each has a description written for a model, a JSON schema
@@ -1225,18 +1225,22 @@ no extra beyond the core (PyTorch, SciPy); cold start uses sentence embeddings w
   recommendable items. The best setting of the 3 best algorithms (popularity excluded) are
   pooled; each model's score is put on one scale (z = (score - mean) / sd; an item not in
   its top 100 gets its lowest z minus 0.5, rank 101). The blend is a weighted sum of z with
-  weights on a 0.1 grid (summing to 1), searched on one half of the users and scored on
-  the other, and back (cross-fitted). Kept in auto mode only when its estimate beats the
-  best single model by 1% (relative); its models are then refitted on all interactions.
+  weights on a 0.1 grid (summing to 1). With a split by time the weights are learned on the
+  period before the test (the same three models, trained on the events before that period),
+  and scored on the test, so nothing of the test period teaches them. Without one, they are
+  learned on one half of the users and scored on the other, and back (cross-fitted). Kept in
+  auto mode only when that score beats the best single model by 1% (relative); with a split
+  by time and fewer than 100 users in the period before, auto mode has no second stage. Its
+  models are then refitted on all interactions and the weights learned on the test period.
 - **U-26 Second stage: ranker.** With LightGBM installed (`boosting` extra), a LambdaMART
   ranker (300 trees, learning rate 0.05) re-orders the pooled candidates from: each
   model's z and rank, the item's popularity (log share of events, all time and in the
   latest 10% of time), the user's history length, and the item and user file columns
-  (numbers as they are, text columns with at most 200 values as categories). Cross-fitted
-  as in U-25 and kept only when it beats the best single model by 1% and is the better of
+  (numbers as they are, text columns with at most 200 values as categories). Learned and
+  scored as in U-25 and kept only when it beats the best single model by 1% and is the better of
   blend and ranker. In use, each user's pooled candidates are ordered by the ranker, ahead
   of the other items in blend order. The report's `stage2` gives every estimate and the
-  choice; the leaderboard has `blend` / `ranker` rows (cross-fitted estimates).
+  choice, and how they were learned; the leaderboard has `blend` / `ranker` rows.
 - **U-27 Diversity and calibration.** Two dials (0..1, default 0) in `predict`, `serve`,
   the MCP `recommend` tool and the Python API re-rank each user's best 100 items greedily:
   `diversity` = MMR, `(1 - d) relevance - d x max similarity to the items already picked`
@@ -1260,6 +1264,38 @@ no extra beyond the core (PyTorch, SciPy); cold start uses sentence embeddings w
 - **U-30 Item-text embedder.** `--item-text-model NAME` embeds item texts (U-12, U-17)
   with any sentence-transformers model; `qwen3` = Qwen/Qwen3-Embedding-0.6B (`qwen3-4b`,
   `qwen3-8b` larger). Default: the bge model of N-1.
+
+- **U-31 Scoring on later events.** `score_later(recommender, events)` scores a trained
+  recommender on events that came after its training, by the rules of the split inside
+  training (U-6, U-8, U-22): users with a history and a new liked item, no hit for what they
+  already had unless repeats are on, items it has never seen count as missed, at most 10,000
+  users. It gives the metrics and one value per user. Trained on the training part and scored
+  on the test part of a time split, it gives the metrics of the report.
+- **U-32 Learning from recent events.** Every algorithm takes `recent` (0 to 1, default 1):
+  it learns only from that share of the liked pairs, the latest ones. A user's whole history
+  is still scored. Needs a time column. `--configs JSON` (`configs=` in Python) compares
+  exactly the given settings, such as `[["ease", {"reg": 2000}], ["als", {"recent": 0.5}]]`.
+- **U-33 Study.** `mw recommend study` (`run_study`) cuts the events by time. The latest 20%
+  are locked. On the earlier ones it runs plain `mw recommend train`, and tries other
+  settings: `recent` 0.5 and 0.25 and up to 5 random settings (U-9) for each of the 3 best
+  algorithms (baselines and neural models excluded), four half-lives of recent popularity,
+  and ideas given with `--try JSON`. Each is compared with the usual setting of its algorithm,
+  user by user (at most 3,000), on the latest 20% of the earlier events. It is kept if the gain
+  is above 2 standard errors there and above 0 on the period before that, one setting per
+  algorithm (the largest sum of both gains). `--max-hours` (1) limits the trying; the user's ideas come first,
+  then quick algorithms before slow ones. If anything was kept, training runs once more with
+  the kept settings in place of the usual ones. Then the locked events are opened once: both
+  recommenders and plain popularity are scored on the same users, with 95% intervals from 1,000
+  resamples of the users. The better one is trained on all events and saved with the
+  result in its report. The folder gets `report.md`, `report.json`, `log.jsonl` and `model/`.
+  What counts as liked and whether repeats are on is decided without the locked events.
+- **U-34 No study.** Without a time column, with fewer than 100 users who have events both
+  before and in the locked part, with a metric that has no value per user (coverage), or
+  with a folder that is not empty, the study says why and starts nothing. Finished studies
+  of the same events in neighbouring folders are counted and named in the report.
+- **U-35 In the agent and the MCP server.** `mw agent` offers the study when the data allows
+  it and the recommendations are for the coming days or weeks (recommended answer: yes). The
+  MCP tool `recommend_study` runs it as a job, with `ideas` of the assistant.
 
 ## 7l. Gradient-boosted trees (B)
 
@@ -1654,7 +1690,7 @@ code decides. The ideas are labelled experimental: on 10 public tables they impr
   [--allow-remote] [--keep-jobs]` serves the tools of section P. It prints one line to
   stderr saying where it listens and which roots it may use.
 
-## 10. Out of scope for v0.24
+## 10. Out of scope for v0.25
 
 A graphical UI (planned after the CLI), neural tabular models on the distributed tier, TabPFN
 (its current weights are non-commercial and need a sign-in token),

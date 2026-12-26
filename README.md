@@ -5,7 +5,7 @@ with the same three calls whatever the algorithm. Data can be any size and any
 mix of numbers, categories, dates and free text, and a GPU is used automatically
 when one is present. The rules are in [SPEC.md](SPEC.md).
 
-What is in it (v0.24.0):
+What is in it (v0.25.0):
 
 | Paradigm | Command | Section |
 |---|---|---|

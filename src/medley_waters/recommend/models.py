@@ -103,16 +103,35 @@ def _block_rows(n_cols: int, budget: int = 2**24) -> int:
     return max(1, budget // max(1, n_cols))
 
 
+def latest_pairs(X: sp.csr_matrix, times: Optional[sp.csr_matrix], share: float
+                 ) -> tuple[sp.csr_matrix, sp.csr_matrix]:
+    """The latest ``share`` of the pairs of ``X`` and their times (U-32)."""
+    if times is None:
+        raise ValueError("Learning from recent events only (recent) needs a time column")
+    X, times = X.tocsr(copy=True), times.tocsr(copy=True)
+    X.sort_indices()
+    times.sort_indices()
+    if not (X.nnz == times.nnz and np.array_equal(X.indices, times.indices)):
+        raise ValueError("times must hold one value for each pair")
+    keep = times.data >= (np.quantile(times.data, 1 - share) if times.nnz else 0)
+    ptr = np.r_[0, np.cumsum(keep)][X.indptr]
+    return (sp.csr_matrix((X.data[keep], X.indices[keep], ptr), shape=X.shape),
+            sp.csr_matrix((times.data[keep], times.indices[keep], ptr), shape=X.shape))
+
+
 class RecModel:
     name = "base"
     defaults: dict[str, Any] = {}
 
     def __init__(self, **params: Any) -> None:
+        self.recent = float(params.pop("recent", 1.0))  # share of the pairs to learn from, latest first (U-32)
+        if not 0 < self.recent <= 1:
+            raise ValueError(f"recent must be above 0 and at most 1, got {self.recent}")
         unknown = set(params) - set(self.defaults)
         if unknown:
             raise ValueError(f"Unknown parameters for {self.name}: {sorted(unknown)}; "
-                             f"valid: {sorted(self.defaults)}")
-        self.params = {**self.defaults, **params}
+                             f"valid: {sorted(self.defaults)} and recent")
+        self.params = {**self.defaults, **params, **({"recent": self.recent} if self.recent < 1 else {})}
         self.device_used = "cpu"
         self.fit_seconds = 0.0
 
@@ -123,12 +142,15 @@ class RecModel:
     uses_side = False
     uses_order = False
     handles_cold_items = False
+    recent = 1.0  # models saved before 0.25 do not have it
     times_kind = "first"  # which event time of a pair ``times`` holds: "first" or "last" (U-23)
 
     def fit(self, X: sp.csr_matrix, times: Optional[sp.csr_matrix] = None, device: Optional[str] = None,
             seed: int = 0, side: Any = None) -> "RecModel":
         t0 = time.perf_counter()
         self._side = side if self.uses_side else None
+        if self.recent < 1:
+            X, times = latest_pairs(X, times, self.recent)
         self._fit(X.astype(np.float32), times, device, seed)
         self._side = None  # the model keeps what it needs; the rest is not saved
         self.fit_seconds = time.perf_counter() - t0
@@ -190,19 +212,18 @@ class ItemKNN(RecModel):
         step = _block_rows(n, 2**23)
         for s in range(0, n, step):
             e = min(n, s + step)
-            co = (XT[s:e] @ Xc).toarray()  # (block x n) co-occurrence weights
+            co = (XT[s:e] @ Xc).tocsr()  # (block x n) co-occurrence weights, only pairs that occur
+            r, c = np.repeat(np.arange(s, e), np.diff(co.indptr)), co.indices
             # asymmetric cosine: alpha=0.5 is the usual cosine
-            denom = np.power(norms[s:e, None] + 1e-9, 2 * a) * np.power(norms[None, :] + 1e-9, 2 * (1 - a))
-            sim = co / (denom + shrink)
-            sim[np.arange(e - s), np.arange(s, e)] = 0.0
-            if k < n:
-                top = np.argpartition(-sim, k - 1, axis=1)[:, :k]
-            else:
-                top = np.tile(np.arange(n), (e - s, 1))
-            v = np.take_along_axis(sim, top, axis=1)
-            r = np.repeat(np.arange(s, e), top.shape[1])
-            ok = v.ravel() > 0
-            rows.append(r[ok]); cols.append(top.ravel()[ok]); vals.append(v.ravel()[ok])
+            denom = np.power(norms[r] + 1e-9, 2 * a) * np.power(norms[c] + 1e-9, 2 * (1 - a))
+            v = co.data / (denom + shrink)
+            ok = (v > 0) & (r != c)
+            r, c, v = r[ok], c[ok], v[ok]
+            order = np.lexsort((c, -v, r))  # each item's neighbours, the most similar first
+            r, c, v = r[order], c[order], v[order]
+            first = np.searchsorted(r, np.arange(s, e))
+            ok = np.arange(len(r)) - first[r - s] < k
+            rows.append(r[ok]); cols.append(c[ok]); vals.append(v[ok])
         # S[i, j] = similarity of item i to its neighbour j; score = H @ S
         self.S = sp.csr_matrix((np.concatenate(vals).astype(np.float32),
                                 (np.concatenate(rows), np.concatenate(cols))), shape=(n, n))
@@ -421,7 +442,8 @@ class ALS(RecModel):
     def user_factors(self, H, users) -> np.ndarray:
         users = np.full(H.shape[0], -1) if users is None else np.asarray(users)
         out = np.empty((H.shape[0], self.V.shape[1]), dtype=np.float32)
-        known = users >= 0
+        # learned from recent events only: the factors come from the whole history instead
+        known = (users >= 0) & (self.recent >= 1)
         out[known] = self.U[users[known]]
         if (~known).any():
             out[~known] = self.fold_in(H[np.where(~known)[0]])

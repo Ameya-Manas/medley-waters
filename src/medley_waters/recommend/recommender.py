@@ -26,16 +26,17 @@ import scipy.sparse as sp
 
 from .cold import (ITEM_TEXT, ColdItems, ItemContent, UserFeatures, build_item_content,
                    feature_id_column, neighbour_popularity)
-from .data import (Interactions, load_interactions, read_table, repeats_mode, split_events,
-                   split_interactions)
+from .data import Interactions, load_interactions, read_table, repeats_mode
 from .evaluate import EvalContext, evaluate, parse_metric, score_histories, top_k
 from .models import ALGORITHMS, MODELS, RecModel, make_model, sample_params
+from .periods import Period, take_period, times_matrix
 
 log = logging.getLogger("medley_waters")
 
 MARKER = "recommender.json"
 MAX_EVAL_USERS = 10_000
 MAX_COLD_EVAL_USERS = 2_000
+MIN_STAGE2_USERS = 100   # fewer users in the period before the test cannot teach a second stage
 
 
 def list_recommenders() -> list[dict[str, Any]]:
@@ -51,14 +52,20 @@ def _batch_rows(n_items: int) -> int:
     return int(max(1, min(1024, 2**24 // max(1, n_items))))
 
 
-def _times_matrix(inter: Interactions, mask: np.ndarray, kind: str = "first") -> Optional[sp.csr_matrix]:
-    if inter.times is None:
+def _context(period: Period, content: Optional[ItemContent], cold_weight: float, k: int, repeats: bool,
+             max_users: int, rng: np.random.Generator) -> Optional[EvalContext]:
+    """What a model is scored on in this period; None when no user can be scored."""
+    users, warm = period.users(), period.warm
+    if not len(users):
         return None
-    t = (inter.last_times if kind == "last" and inter.last_times is not None else inter.times)[mask]
-    # keep exact seconds: csr would sum duplicates, but pairs are unique after aggregation
-    M = sp.csr_matrix((t, (inter.users[mask], inter.items[mask])), shape=(inter.n_users, inter.n_items))
-    M.sort_indices()
-    return M
+    if len(users) > max_users:
+        users = np.sort(rng.choice(users, max_users, replace=False))
+    cold = ColdItems(content, warm, weight=cold_weight) if content is not None else None
+    allowed = warm.copy()
+    if cold is not None:
+        allowed[cold.items] = True
+    return EvalContext(H=period.X, users=users, truth=period.truth, allowed=allowed, cold_items=~warm, k=k,
+                       cold=cold, batch=_batch_rows(len(warm)), seen=period.seen, exclude_seen=not repeats)
 
 
 def _fit_eval_task(name: str, params: dict, X, times, ctx: Optional[EvalContext], device: Optional[str],
@@ -124,7 +131,7 @@ def train_recommender(
     time_col: Optional[str] = None, item_id_col: Optional[str] = None, user_id_col: Optional[str] = None,
     feedback: str = "auto", positive_threshold: Optional[float] = None,
     algorithm: str = "auto", candidates: Optional[Iterable[str]] = None,
-    params: Optional[dict[str, Any]] = None, k: int = 10, metric: str = "ndcg@10",
+    params: Optional[dict[str, Any]] = None, configs: Optional[list[tuple[str, dict[str, Any]]]] = None, k: int = 10, metric: str = "ndcg@10",
     split: str = "auto", test_size: float = 0.2, tune: int = 0, item_text: str = "auto",
     neural: Optional[str] = None, repeats: str = "auto", stage2: str = "auto", genre_col: Optional[str] = None,
     item_text_model: Optional[str] = None,
@@ -132,10 +139,12 @@ def train_recommender(
     seed: int = 0, verbose: bool = False, data_name: Optional[str] = None,
 ) -> "Recommender":
     """Train a recommender from an interactions table (path or DataFrame). Every option
-    has a default (A-3): only ``interactions`` is required."""
+    has a default (A-3): only ``interactions`` is required. ``configs`` compares exactly these
+    (algorithm, params) pairs instead of ``algorithm``, ``candidates`` and ``tune``."""
     import ray
 
-    from .stage2 import POOL, STAGE2, Features, Stage2Model, encode_columns, select_stage2
+    from .stage2 import (POOL, STAGE2, Features, Shortlist, Stage2Model, best_components, encode_columns,
+                         select_stage2)
 
     if stage2 not in STAGE2:
         raise ValueError(f"stage2 must be one of {STAGE2}, got {stage2!r}")
@@ -193,7 +202,12 @@ def train_recommender(
 
     # ---- candidates -----------------------------------------------------------------------
     n_items = inter.n_items
-    if algorithm != "auto":
+    if configs is not None:
+        configs = [(n, dict(p or {})) for n, p in configs]
+        if not configs or algorithm != "auto" or candidates or params or tune:
+            raise ValueError("configs names every setting to compare: leave algorithm, candidates, params and tune out")
+        names = list(dict.fromkeys(n for n, _ in configs))
+    elif algorithm != "auto":
         names = [algorithm]
     elif candidates:
         names = list(candidates)
@@ -211,53 +225,23 @@ def train_recommender(
             raise ValueError(f"Unknown recommendation algorithm {n!r}; options: {sorted(MODELS)}")
         if ALGORITHMS[n].get("needs_time") and inter.times is None:
             raise ValueError(f"{n} needs a time column")
-    configs: list[tuple[str, dict]] = []
-    for n in names:
+    if configs is None:
         base = dict((params or {}) if algorithm != "auto" else {})
-        for p in sample_params(n, tune, seed):
-            configs.append((n, {**base, **p}))
+        configs = [(n, {**base, **p}) for n in names for p in sample_params(n, tune, seed)]
 
     # ---- split and evaluate ----------------------------------------------------------------
-    # Models learn from the liked pairs (U-2: every implicit pair; ratings at or above the
-    # threshold). Every training pair, liked or not, counts as seen and is never recommended,
-    # unless repeats are on (U-22): then events are split, and a test event on an item the
-    # user already had counts as a hit.
-    if rep_on:
-        es = split_events(inter, split=split, test_size=test_size, seed=seed)
-        inter_tr, tr = es.train, es.train.relevant
-        test_u, test_i = es.test_users, es.test_items
-        scheme, split_detail = es.scheme, es.detail
-    else:
-        spl = split_interactions(inter, split=split, test_size=test_size, seed=seed)
-        inter_tr, tr = inter, spl.train & inter.relevant
-        rel = spl.test & inter.relevant
-        test_u, test_i = inter.users[rel], inter.items[rel]
-        scheme, split_detail = spl.scheme, spl.detail
-    X_tr = inter_tr.matrix(tr)
-    seen_tr = inter_tr.matrix(None if rep_on else spl.train)
-    T_tr = {kind: _times_matrix(inter_tr, tr, kind) for kind in ("first", "last")}
-    warm_tr = np.asarray((X_tr > 0).sum(axis=0)).ravel() > 0
-    cold_tr = ColdItems(content, warm_tr, weight=cold_weight) if content is not None else None
-    allowed_tr = warm_tr.copy()
-    if cold_tr is not None:
-        allowed_tr[cold_tr.items] = True
-    truth = sp.csr_matrix((np.ones(len(test_u), np.float32), (test_u, test_i)),
-                          shape=(inter.n_users, inter.n_items))
-    has_hist = np.diff(X_tr.indptr) > 0
-    has_rel = np.diff(truth.indptr) > 0
-    eval_users = np.where(has_hist & has_rel)[0]
-    cold_users = np.where(~has_hist & has_rel)[0]
+    period = take_period(inter, repeats=rep_on, split=split, test_size=test_size, seed=seed)
+    X_tr, warm_tr = period.X, period.warm
     rng = np.random.default_rng(seed)
-    if len(eval_users) > max_eval_users:
-        eval_users = np.sort(rng.choice(eval_users, max_eval_users, replace=False))
-    ctx = EvalContext(H=X_tr, users=eval_users, truth=truth, allowed=allowed_tr, cold_items=~warm_tr,
-                      k=k_eval, cold=cold_tr, batch=_batch_rows(n_items), seen=seen_tr,
-                      exclude_seen=not rep_on) if len(eval_users) else None
+    ctx = _context(period, content, cold_weight, k_eval, rep_on, max_eval_users, rng)
+    eval_users, cold_users = period.users(), period.users(with_history=False)
+    if ctx is not None:
+        eval_users = ctx.users
     if ctx is None and len(configs) > 1:
         raise ValueError("Not enough data to compare algorithms: no user has both a training history "
                          "and a relevant test interaction. Pick one with --algorithm, or give more data")
     if ctx is not None:
-        _say(verbose, f"Split: {scheme}; evaluating {len(configs)} configuration(s) on "
+        _say(verbose, f"Split: {period.scheme}; evaluating {len(configs)} configuration(s) on "
                       f"{len(eval_users):,} users ({metric})")
 
     _ensure_ray()
@@ -269,7 +253,7 @@ def train_recommender(
 
         side = build_side(content, ufeats, inter.user_ids, inter.n_users, inter.n_items, seed=seed)
     X_ref, ctx_ref, side_ref = ray.put(X_tr), ray.put(ctx), ray.put(side)
-    T_ref = {kind: ray.put(T) for kind, T in T_tr.items()}
+    T_ref = {kind: ray.put(T) for kind, T in period.times.items()}
 
     def task_threads(n: str) -> int:
         return _resources(n, cpus, threads)["num_cpus"] if ALGORITHMS[n].get("neural") else threads
@@ -292,13 +276,31 @@ def train_recommender(
     # second stage: a blend of the best models or a learned ranker, when it measures better
     choice = None
     item_enc = user_enc = None
-    if keep:
+    comps = best_components(ok, metric, stage2) if keep else []
+    if comps:
         item_enc = encode_columns(items_df, item_id_col, code_of_item, inter.n_items, "item_")
         user_enc = encode_columns(users_df, user_id_col, code_of_user, inter.n_users, "user_")
-        feats = Features(X_tr, T_tr["last"], item_enc, user_enc)
-        choice = select_stage2(ok, metric, k_eval, truth[eval_users], n_items, int(allowed_tr.sum()),
-                               ~warm_tr, feats, eval_users, np.diff(X_tr.indptr)[eval_users], mode=stage2,
-                               seed=seed, threads=cpus, verbose=verbose)
+
+        def shortlist(p: Period, c: EvalContext, cands: list) -> Shortlist:
+            return Shortlist.of(cands, p.truth[c.users], c.users, np.diff(p.X.indptr)[c.users],
+                                Features(p.X, p.times["last"], item_enc, user_enc))
+
+        before = None
+        if period.scheme.startswith("time"):  # learn it on the period before the test (U-25)
+            earlier = take_period(period.learn, repeats=rep_on, split="time", test_size=test_size, seed=seed)
+            ctx_b = _context(earlier, content, cold_weight, k_eval, rep_on, max_eval_users, np.random.default_rng(seed))
+            if ctx_b is not None and len(ctx_b.users) >= MIN_STAGE2_USERS:
+                _say(verbose, f"Second stage: {', '.join(c['algorithm'] for c in comps)} on the period before the test")
+                Xb, cb, tb = ray.put(earlier.X), ray.put(ctx_b), {q: ray.put(T) for q, T in earlier.times.items()}
+                done = ray.get([task.options(**_resources(n, cpus, threads)).remote(
+                    n, p, Xb, tb[MODELS[n].times_kind], cb, device, seed, task_threads(n), side_ref, POOL)
+                    for n, p in ((c["algorithm"], c["params"]) for c in comps)])
+                if not any("error" in r for r in done):
+                    before = shortlist(earlier, ctx_b, [r["cands"] for r in done])
+        if before is not None or stage2 != "auto" or not period.scheme.startswith("time"):
+            choice = select_stage2(comps, metric, k_eval, shortlist(period, ctx, [c["cands"] for c in comps]), before,
+                                   int(ctx.allowed.sum()), ctx.cold_items, mode=stage2, seed=seed, threads=cpus,
+                                   verbose=verbose)
     # diversity / calibration dials: what they cost and buy, on the best model's candidates
     from .rerank import Reranker, find_genre_column, genre_matrix, tradeoff
 
@@ -308,7 +310,8 @@ def train_recommender(
     best_c = best.get("cands")
     if best_c is not None:
         rr_tr = Reranker(content.vectors if content is not None else None, X_tr, genres[0], genres[1], genre_col)
-        rerank_report = tradeoff(rr_tr, best_c, truth[eval_users], X_tr[eval_users], k_eval, int(allowed_tr.sum()),
+        rerank_report = tradeoff(rr_tr, best_c, period.truth[eval_users], X_tr[eval_users], k_eval,
+                                 int(ctx.allowed.sum()),
                                  metric, seed=seed)
     for r in results:
         r.pop("cands", None)
@@ -322,7 +325,7 @@ def train_recommender(
         S[:, ~warm_tr] = -np.inf
         from .evaluate import ranking_metrics
 
-        cold_user_metrics["popularity"] = ranking_metrics(top_k(S, k_eval)[0], truth[cu], k_eval,
+        cold_user_metrics["popularity"] = ranking_metrics(top_k(S, k_eval)[0], period.truth[cu], k_eval,
                                                           int(warm_tr.sum()))
         if ufeats is not None:
             S2 = np.empty_like(S)
@@ -330,7 +333,7 @@ def train_recommender(
                 v = neighbour_popularity(ufeats, str(inter.user_ids[u]), X_tr, code_of_user)
                 S2[j] = v if v is not None else pop
             S2[:, ~warm_tr] = -np.inf
-            cold_user_metrics["similar_users"] = ranking_metrics(top_k(S2, k_eval)[0], truth[cu], k_eval,
+            cold_user_metrics["similar_users"] = ranking_metrics(top_k(S2, k_eval)[0], period.truth[cu], k_eval,
                                                                  int(warm_tr.sum()))
         cold_user_metrics["users"] = int(len(cu))
 
@@ -338,7 +341,7 @@ def train_recommender(
     _say(verbose, f"Best: {best['algorithm']} {best['params'] or ''} {metric}="
                   f"{best['metrics'].get(metric, float('nan')):.4f}; refitting on all interactions")
     X_all = inter.matrix(inter.relevant)
-    T_all = _times_matrix(inter, inter.relevant, MODELS[best["algorithm"]].times_kind)
+    T_all = times_matrix(inter, inter.relevant, MODELS[best["algorithm"]].times_kind)
     res = _resources(best["algorithm"])
     if not res["num_gpus"]:
         res["num_cpus"] = max(1, cpus)  # nothing else runs now: all threads to the refit
@@ -354,7 +357,7 @@ def train_recommender(
             if not r_["num_gpus"]:
                 r_["num_cpus"] = share
             futs.append(ray.remote(_fit_task).options(**r_).remote(
-                a, p, X_all, _times_matrix(inter, inter.relevant, MODELS[a].times_kind), device, seed, share,
+                a, p, X_all, times_matrix(inter, inter.relevant, MODELS[a].times_kind), device, seed, share,
                 side_ref))
         components = ray.get(futs)
         model = components[0]
@@ -379,7 +382,7 @@ def train_recommender(
                          "components": [{"algorithm": a, "params": p} for a, p in choice["components"]],
                          "estimates": choice["estimates"]}
     if choice is not None and choice.get("kind"):
-        feats_all = Features(X_all, _times_matrix(inter, inter.relevant, "last"), item_enc, user_enc)
+        feats_all = Features(X_all, times_matrix(inter, inter.relevant, "last"), item_enc, user_enc)
         rec.model = model = Stage2Model(components, choice["kind"], weights=choice.get("weights"),
                                         ranker=choice.get("ranker"), features=feats_all, allowed=rec.allowed,
                                         cold=rec.cold)
@@ -390,7 +393,7 @@ def train_recommender(
                 leaderboard.append({"algorithm": a, "params": {"components": [c for c, _ in choice["components"]],
                                                               **({"weights": est["weights"]} if "weights" in est else {})},
                                     **{m: v for m, v in est.items() if m != "weights"},
-                                    "note": "cross-fitted estimate on the evaluation users"})
+                                    "note": choice["estimates"]["how"]})
         leaderboard.sort(key=lambda r: -(r.get(metric) if r.get(metric) is not None else -1.0))
     # U-13: a user file is used for new users only when it measured better than popularity
     if ufeats is not None and cold_user_metrics.get("similar_users"):
@@ -405,7 +408,7 @@ def train_recommender(
         "metrics": best.get("metrics", {}),
         "baseline": next((r["metrics"] for r in ok if r["algorithm"] == "popularity" and not r["params"]), None),
         "repeats": {"on": rep_on, "reason": rep_reason},
-        "validation": {"scheme": scheme, **split_detail, **(ctx.describe() if ctx else {}),
+        "validation": {"scheme": period.scheme, **period.detail, **(ctx.describe() if ctx else {}),
                        "cold_users_in_test": int(len(cold_users))},
         "cold_users": cold_user_metrics or None,
         "data": {**inter.summary(), "source": data_name or (str(interactions) if not isinstance(interactions, pd.DataFrame) else "DataFrame")},
