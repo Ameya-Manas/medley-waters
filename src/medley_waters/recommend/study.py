@@ -9,7 +9,7 @@
 The events are cut in three by time:
 
 1. the oldest are for learning;
-2. the middle ones are for comparing methods and settings, on two periods in a row;
+2. the middle ones are for comparing methods and settings, and for mixing the best;
 3. the latest fifth is locked away. It is scored once, at the end: the recommender with the
    settings that were kept against plain ``mw recommend train``, on the same users.
 
@@ -32,7 +32,7 @@ from .models import ALGORITHMS, MODELS, make_model, sample_params
 
 LOCKED = 0.2             # share of the events, the latest ones
 KEEP_Z = 2.0             # gain in standard errors over users, on the last comparison period
-RECENT = (0.5, 0.25)     # learn only from the latest half or quarter of the events
+RECENT = 0.25            # learn only from the latest quarter of the events
 HALF_LIVES = (0.003, 0.01, 0.03, 0.3)
 SETTINGS = 6             # random settings of each of the best algorithms
 COMPARE_USERS = 3_000
@@ -167,16 +167,18 @@ class _Study:
         t0 = time.time()
         tried = self._try(plain.report)
         kept = [{"algorithm": e["algorithm"], "params": e["params"]} for e in tried if e["verdict"] == "kept"]
+        recipe = self._mix(kept) if self.measured else []
         seconds["ideas"] = time.time() - t0
-        models = {"plain": plain}
-        if kept:
+        usual = _recipe(plain.report)
+        models, recipes = {"plain": plain}, {"plain": usual}
+        changed = bool(recipe) and (len(recipe) > 1 or usual["stage2"] is not None or
+                                    _key(*recipe[0][:2]) != _key(*usual["configs"][0][:2]))
+        if changed:
             t0 = time.time()
-            self.say(f"The same with {len(kept)} setting(s) that clearly helped ...")
-            usual = [(r["algorithm"], r["params"]) for r in plain.report["leaderboard"]
-                     if r["algorithm"] in MODELS and "error" not in r]
-            better = {e["algorithm"] for e in kept}
-            configs = [c for c in usual if c[0] not in better] + [(e["algorithm"], e["params"]) for e in kept]
-            models["study"] = train_recommender(self.work, configs=configs, **self._options())
+            self.say("The result: " + " + ".join(
+                (f"{c[2]:.0%} " if len(c) == 3 else "") + label({"algorithm": c[0], "params": c[1]}) for c in recipe))
+            recipes["study"] = {"configs": recipe, "stage2": None}
+            models["study"] = self._train(self.work, recipes["study"])
             seconds["study"] = time.time() - t0
 
         self.say("Opening the locked part, once ...")
@@ -185,10 +187,7 @@ class _Study:
         r = models[best].report
         self.say("Training the better one on all events ...")
         t0 = time.time()
-        st = r.get("stage2") or {}
-        kind = st["chosen"] if st.get("chosen") in ("blend", "ranker") else None
-        configs = [(c["algorithm"], c["params"]) for c in st["components"]] if kind else [(r["algorithm"], r["params"])]
-        final = train_recommender(self.all, configs=configs, stage2=kind or "off", **self._options())
+        final = self._train(self.all, recipes[best])
         seconds["final"] = time.time() - t0
         report = {
             "kind": "recommend-study", "data": s.data, "metric": s.metric, "rows": len(self.all),
@@ -197,10 +196,10 @@ class _Study:
             "locked": {"from": _day(self.cut), "until": _day(self.span[1]), "events": len(self.locked),
                        "earlier_events": len(self.work), "earlier_from": _day(self.span[0])},
             "tested_before": self.tested_before, "experiments": tried, "kept": kept, "test": test,
-            "plain_reported": plain.report["metrics"].get(s.metric), "verdict": _verdict(test, bool(kept)),
-            "delivered": best, "algorithm": r["algorithm"], "configs": [list(c) for c in configs],
+            "plain_reported": plain.report["metrics"].get(s.metric), "verdict": _verdict(test, changed),
+            "delivered": best, "algorithm": r["algorithm"], "recipe": recipes[best],
             "model_path": str((self.folder / "model").resolve()),
-            "commands": {"plain": self.command(), "delivered": self.command(configs, kind)},
+            "commands": {"plain": self.command(), "delivered": self.command(recipes[best])},
             "seconds": {k: round(v, 1) for k, v in {**seconds, "total": time.time() - self.started}.items()},
         }
         final.report["study"] = {k: report[k] for k in ("verdict", "delivered", "test", "locked", "tested_before")}
@@ -213,17 +212,21 @@ class _Study:
         self.log("finished", verdict=report["verdict"], delivered=best)
         return report
 
+    def _train(self, events: pd.DataFrame, recipe: dict[str, Any]):
+        from .recommender import train_recommender
+
+        return train_recommender(events, configs=recipe["configs"], stage2=recipe["stage2"] or "off", **self._options())
+
     # ---- trying settings -------------------------------------------------------------------------------
     def plan(self, report: dict[str, Any]) -> list[tuple[str, dict[str, Any]]]:
-        """What is tried: for the best algorithms, learning from recent events only and other settings;
-        and how fast "popular lately" forgets. Then the ideas that came with the study."""
+        """What is tried: the ideas that came with the study; how fast "popular lately" forgets; for every
+        algorithm but the neural ones, other settings and learning from recent events only."""
         usual = [r for r in report["leaderboard"] if r["algorithm"] in MODELS and "error" not in r]
         best = [r["algorithm"] for r in usual if ALGORITHMS[r["algorithm"]]["family"] != "baseline"
-                and not ALGORITHMS[r["algorithm"]].get("neural")][:3]
+                and not ALGORITHMS[r["algorithm"]].get("neural")]
         out: list[tuple[str, dict[str, Any]]] = [(i["algorithm"], dict(i.get("params") or {})) for i in self.s.ideas]
         out += [("recent_popularity", {"half_life": h}) for h in HALF_LIVES]
-        for share in RECENT:
-            out += [(a, {"recent": share}) for a in best]
+        out += [(a, {"recent": RECENT}) for a in best]
         settings = [sample_params(a, SETTINGS, self.s.seed)[1:] for a in best]
         for row in range(SETTINGS):
             out += [(a, p[row]) for a, p in zip(best, settings) if row < len(p)]
@@ -240,7 +243,6 @@ class _Study:
         better on the one and also better on the other."""
         import ray
 
-        from .cold import build_item_content, feature_id_column
         from .periods import take_period
         from .recommender import _context
 
@@ -251,6 +253,7 @@ class _Study:
             c = _context(p, None, 1.0, self.k, self.repeats, COMPARE_USERS, np.random.default_rng(self.s.seed))
             if c is None or len(c.users) < 2:
                 self.log("ideas", note="too few users to compare settings")
+                self.measured = {}
                 return []
             ctx[name] = c
         plan = self.plan(report)
@@ -262,10 +265,16 @@ class _Study:
         def measure(period: str, configs: list) -> list[Any]:  # time is kept for the second look
             return self._measure(put[period], ctx[period], configs, started + budget * (0.6 if period == "middle" else 1))
 
-        algorithms = list(dict.fromkeys(a for a, _ in plan))
-        usual = {r["algorithm"]: r["params"] for r in reversed(report["leaderboard"]) if r["algorithm"] in algorithms}
-        base = {a: usual.get(a, {}) for a in algorithms}
+        board = [r for r in report["leaderboard"] if r["algorithm"] in MODELS and "error" not in r]
+        base = {r["algorithm"]: r["params"] for i, r in enumerate(board)     # neural models only if they do well
+                if r["algorithm"] != "popularity" and (i < 3 or not ALGORITHMS[r["algorithm"]].get("neural"))}
+        base.update({a: {} for a, _ in plan if a not in base})
+        algorithms = list(base)
         first = measure("middle", [(a, base[a]) for a in algorithms] + plan)
+        self.middle, self.ctx = middle, ctx["middle"]
+        self.measured = {_key(a, p): (a, p, got) for (a, p), got in zip([(a, base[a]) for a in algorithms] + plan, first)}
+        self.usual = [_key(a, base[a]) for a in algorithms]
+        first = [self._values(got, ctx["middle"]) for got in first]
         ref = dict(zip(algorithms, first))
         tried = []
         for (a, p), new in zip(plan, first[len(algorithms):]):
@@ -279,7 +288,8 @@ class _Study:
         look = [e for e in tried if e["verdict"] == "looks better"]
         if look:
             again = list(dict.fromkeys(e["algorithm"] for e in look))
-            second = measure("before", [(a, base[a]) for a in again] + [(e["algorithm"], e["params"]) for e in look])
+            second = [self._values(got, ctx["before"]) for got in measure(
+                "before", [(a, base[a]) for a in again] + [(e["algorithm"], e["params"]) for e in look])]
             ref2 = dict(zip(again, second))
             for e, new in zip(look, second[len(again):]):
                 if isinstance(new, str) or isinstance(ref2[e["algorithm"]], str):
@@ -299,13 +309,13 @@ class _Study:
         return tried
 
     def _measure(self, put, ctx, configs: list, deadline: float) -> list[Any]:
-        """For each setting one value per user, or in words why there is none."""
+        """For each setting the best items for each user, or in words why there are none."""
         import os
 
         import ray
 
-        from .evaluate import per_user_metrics
         from .recommender import _fit_eval_task, _resources
+        from .stage2 import POOL
 
         X, times, ctx_ref = put
         cpus = int(ray.cluster_resources().get("CPU", os.cpu_count() or 1))
@@ -314,20 +324,42 @@ class _Study:
         for a, p in configs:
             need = _resources(a, cpus, 1)
             refs.append(task.options(**need).remote(a, p, X, times[MODELS[a].times_kind], ctx_ref, self.s.device,
-                                                    self.s.seed, int(need["num_cpus"]), None, self.k))
+                                                    self.s.seed, int(need["num_cpus"]), None, max(POOL, self.k)))
         done, left = ray.wait(refs, num_returns=len(refs), timeout=max(1.0, deadline - time.time()))
         for r in left:
             ray.cancel(r, force=True)
         finished, out = set(done), []
-        truth = ctx.truth[ctx.users]
         for r in refs:
             if r not in finished:
                 out.append("not measured: the time was up")
                 continue
             got = ray.get(r)
-            out.append(f"failed: {got['error']}" if "error" in got
-                       else per_user_metrics(got["cands"].idx, truth, self.k)[self.measure])
+            out.append(f"failed: {got['error']}" if "error" in got else got["cands"])
         return out
+
+    def _values(self, got: Any, ctx) -> Any:
+        """One value per user from the best items; words stay words."""
+        from .evaluate import per_user_metrics
+
+        return got if isinstance(got, str) else per_user_metrics(got.idx, ctx.truth[ctx.users], self.k)[self.measure]
+
+    def _mix(self, kept: list[dict[str, Any]]) -> list[tuple]:
+        """The usual and the kept settings, mixed so that they do best on the middle part:
+        (algorithm, params, weight), or one (algorithm, params) that no other one improves."""
+        from .stage2 import Features, Shortlist, mix
+
+        keys = list(dict.fromkeys(self.usual + [_key(e["algorithm"], e["params"]) for e in kept]))
+        parts = [self.measured[k] for k in keys if not isinstance(self.measured[k][2], str)]
+        if not parts:
+            return []
+        self.say(f"Mixing the {len(parts)} usual and kept settings ...")
+        p, c = self.middle, self.ctx
+        here = Shortlist.of([got for _, _, got in parts], p.truth[c.users], c.users, np.diff(p.X.indptr)[c.users],
+                            Features(p.X, p.times["last"], None, None))
+        w = mix(here, self.measure, self.k)
+        chosen = [(a, params, round(float(x / w.sum()), 4)) for (a, params, _), x in zip(parts, w) if x > 0]
+        self.log("mixed", recipe=chosen)
+        return chosen if len(chosen) > 1 else [chosen[0][:2]]
 
     # ---- the locked part ---------------------------------------------------------------------------------
     def _open(self, models: dict[str, Any]) -> dict[str, Any]:
@@ -370,7 +402,7 @@ class _Study:
             self.measure].to_numpy()
 
     # ---- commands and records ------------------------------------------------------------------------------
-    def command(self, configs: Optional[list] = None, stage2: Optional[str] = None) -> str:
+    def command(self, recipe: Optional[dict[str, Any]] = None) -> str:
         s = self.s
         argv = ["mw", "recommend", "train", s.data]
         for flag, v in (("--items", s.items), ("--users", s.users), ("--user-col", self.columns["user_col"]),
@@ -386,8 +418,8 @@ class _Study:
             argv += ["-k", str(self.k), "--metric", s.metric]
         if s.seed:
             argv += ["--seed", str(s.seed)]
-        if configs:
-            argv += ["--configs", json.dumps(configs), "--stage2", stage2 or "off"]
+        if recipe:
+            argv += ["--configs", json.dumps(recipe["configs"]), "--stage2", recipe["stage2"] or "off"]
         return " ".join(shlex.quote(a) for a in argv)
 
     def log(self, event: str, **data: Any) -> None:
@@ -452,6 +484,18 @@ def _key(algorithm: str, params: Optional[dict[str, Any]]) -> str:
     return json.dumps([algorithm, make_model(algorithm, dict(params or {})).params], sort_keys=True, default=str)
 
 
+def _recipe(report: dict[str, Any]) -> dict[str, Any]:
+    """What a trained recommender is made of, to train the same again on more events."""
+    st = report.get("stage2") or {}
+    if st.get("chosen") not in ("blend", "ranker"):
+        return {"configs": [(report["algorithm"], report["params"])], "stage2": None}
+    parts = [(c["algorithm"], c["params"]) for c in st["components"]]
+    if st["chosen"] == "ranker":                           # it learns again from the latest events
+        return {"configs": parts, "stage2": "ranker"}
+    mixed = [(a, p, w) for (a, p), w in zip(parts, st["estimates"]["blend"]["weights"]) if w > 0]
+    return {"configs": mixed if len(mixed) > 1 else [mixed[0][:2]], "stage2": None}
+
+
 def label(e: dict[str, Any]) -> str:
     return e["algorithm"] + "".join(f" {k}={v}" for k, v in e["params"].items())
 
@@ -478,17 +522,17 @@ def _fingerprint(df: pd.DataFrame) -> str:
 
 def _verdict(test: dict[str, Any], changed: bool) -> str:
     if not changed:
-        return "No other setting clearly helped, so you get plain mw recommend, now with a score that you can trust."
+        return "Nothing beat the usual choice, so you get plain mw recommend, now with a score that you can trust."
     low, high = test["difference_interval"]
     if low > 0:
-        return "The kept settings helped: better than plain mw recommend on the locked events."
+        return "The study helped: its recommender is better than plain mw recommend on the locked events."
     if high < 0:
-        return "The kept settings did harm on the locked events, so you get plain mw recommend."
+        return "The study's recommender is worse on the locked events, so you get plain mw recommend."
     got = "the study's recommender" if test["difference"] > 0 else "plain mw recommend"
     return f"No clear difference from plain mw recommend on the locked events. You get {got}: it scored slightly better."
 
 
-NAMES = {"study": "With the kept settings", "plain": "Plain `mw recommend`", "popular": "Just what is popular"}
+NAMES = {"study": "The study's recommender", "plain": "Plain `mw recommend`", "popular": "Just what is popular"}
 
 
 def summary(r: dict[str, Any]) -> list[str]:
@@ -538,7 +582,8 @@ def markdown(r: dict[str, Any]) -> str:
     out += ["", f"The saved recommender (`{r['model_path']}`, {r['algorithm']}) was then trained on all events.", "",
             "## Every setting that was tried", "",
             "Compared with the usual setting of the same algorithm on the middle part. A setting is kept only if its "
-            "gain there is clearly larger than luck, and if it also gains on the period before.", "",
+            "gain there is clearly larger than luck, and if it also gains on the period before. The study's recommender "
+            "is the best mix of the usual and the kept settings on the middle part.", "",
             "| Setting | Gain | On the period before | Result |", "|---|---|---|---|"]
     for e in r["experiments"]:
         gain = f"{e['gain_pct']:+.1f}%" if "gain_pct" in e else ""

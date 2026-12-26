@@ -430,7 +430,7 @@ class ALS(RecModel):
     def fold_in(self, H: sp.csr_matrix) -> np.ndarray:
         import torch
 
-        V = torch.as_tensor(self.V)
+        V = torch.tensor(self.V)
         coo = H.tocoo()
         x = torch.zeros(H.shape[0], V.shape[1])
         conf = torch.as_tensor(coo.data * float(self.params["alpha"]), dtype=torch.float32)

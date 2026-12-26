@@ -31,15 +31,16 @@ def _print_frame(df, max_width: int = 60) -> None:
         print(df.to_string(index=False))
 
 
-def _configs(text: Optional[str]) -> Optional[list[tuple[str, dict[str, Any]]]]:
-    """``[["ease", {"reg": 2000}], ["als", {}]]`` as pairs."""
+def _configs(text: Optional[str], weights: bool = False) -> Optional[list[tuple]]:
+    """``[["ease", {"reg": 2000}], ["als", {}]]`` as pairs, or with a weight as a third part."""
     if not text:
         return None
     value = json.loads(text)
-    if not isinstance(value, list) or not all(isinstance(c, list) and len(c) == 2 and isinstance(c[0], str)
-                                              and isinstance(c[1], dict) for c in value):
-        raise ValueError('--configs is a JSON list of algorithms with settings, such as [["ease", {"reg": 2000}], ["als", {}]]')
-    return [(a, p) for a, p in value]
+    if not isinstance(value, list) or not all(isinstance(c, list) and len(c) in ((2, 3) if weights else (2,))
+                                              and isinstance(c[0], str) and isinstance(c[1], dict)
+                                              and all(isinstance(w, (int, float)) for w in c[2:]) for c in value):
+        raise ValueError('Give a JSON list of algorithms with settings, such as [["ease", {"reg": 2000}], ["als", {}]]')
+    return [tuple(c) for c in value]
 
 
 def cmd_study(args) -> int:
@@ -83,7 +84,7 @@ def cmd_train(args) -> int:
         item_col=args.item_col, rating_col=args.rating_col, time_col=args.time_col,
         item_id_col=args.item_id_col, user_id_col=args.user_id_col, feedback=args.feedback,
         positive_threshold=args.positive_threshold, algorithm=args.algorithm,
-        candidates=_list(args.candidates) or None, params=params, configs=_configs(args.configs),
+        candidates=_list(args.candidates) or None, params=params, configs=_configs(args.configs, weights=True),
         k=args.k, metric=args.metric,
         split=args.split, test_size=args.test_size, tune=args.tune, item_text=args.item_text,
         neural=args.neural, repeats=args.repeats, stage2=args.stage2, genre_col=args.genre_col,
@@ -149,6 +150,9 @@ def cmd_train(args) -> int:
     print(f"  mw recommend predict {out} --user {some_user}")
     print(f"  mw recommend predict {out} --all-users -o recommendations.csv")
     print(f"  mw recommend similar {out} {rec.item_ids[0]}")
+    if v.get("scheme", "").startswith("time") and len(r["leaderboard"]) > 1:
+        print(f"The method was chosen on the same events that gave its score, so that may be a little too good. "
+              f"For a score from events that nothing was chosen on, and more settings: mw recommend study {args.interactions}")
     print(f"  mw recommend serve {out}")
     return 0
 
@@ -317,7 +321,8 @@ def add_recommend_parser(sub) -> None:
     t.add_argument("--candidates", help="comma-separated algorithms for auto mode")
     t.add_argument("--params", help='JSON hyperparameters for --algorithm, e.g. \'{"factors": 128}\'')
     t.add_argument("--configs", help='compare exactly these settings, as JSON: \'[["ease", {"reg": 2000}], '
-                                     '["als", {"recent": 0.5}]]\' (recent: learn from the latest share of events)')
+                                     '["als", {"recent": 0.5}]]\' (recent: learn from the latest share of events). With a '
+                                     'weight in each, such as ["als", {}, 0.3], the result is that blend')
     t.add_argument("-k", type=int, default=10, help="list length to evaluate (default 10)")
     t.add_argument("--metric", default="ndcg@10",
                    help="selection metric: ndcg, recall, precision, hit_rate, coverage @K (default ndcg@10)")

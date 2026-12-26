@@ -97,7 +97,7 @@ def test_u25_second_stage_learns_before_the_period_that_judges_it():
 
 
 def test_u33_study_keeps_what_helps_and_locks_the_latest_events(tmp_path, monkeypatch):
-    df = events(turn=0.35, n_users=400)
+    df = events(turn=0.38, n_users=400, per_user=30, n_items=120)
     seen = []
     real = recommender_module.train_recommender
 
@@ -122,7 +122,11 @@ def test_u33_study_keeps_what_helps_and_locks_the_latest_events(tmp_path, monkey
     text = (tmp_path / "s" / "report.md").read_text(encoding="utf-8")
     assert r["verdict"] in text and "Just what is popular" in text and "--configs" in text
     log = [json.loads(line)["event"] for line in (tmp_path / "s" / "log.jsonl").read_text().splitlines()]
-    assert log[0] == "started" and log.index("test") > log.index("tried") and log[-1] == "finished"
+    assert log[0] == "started" and log.index("test") > log.index("mixed") > log.index("tried") and log[-1] == "finished"
+    # the saved recommender is made of the settings that were scored, with the same weights
+    parts = r["recipe"]["configs"]
+    assert rec.report["algorithm"].startswith("blend(") and len(parts) == len(rec.model.components)
+    assert np.allclose(rec.model.weights, [w for *_, w in parts], atol=1e-3)
     # the same events again: the report says that the locked part is no longer unseen
     from medley_waters.recommend.study import StudySettings, _Study
 
@@ -157,6 +161,35 @@ def test_u33_a_gain_is_measured_per_user():
     c = _compare(old + 0.1, old)
     assert c["gain_pct"] == 40.0 and _compare(old, old)["z"] == 0
     assert abs(_compare(old + np.array([0.3, -0.3, 0.3, -0.3]), old)["z"]) < 2
+
+
+def test_u36_a_blend_with_given_weights():
+    df = events()
+    rec = train_recommender(df, configs=[("item_knn", {}, 3), ("ease", {"reg": 50}, 1)], repeats="off")
+    assert rec.report["algorithm"] == "blend(item_knn+ease)" and list(rec.model.weights) == [0.75, 0.25]
+    assert rec.report["metrics"]["ndcg@10"] > 0 and len(rec.recommend(user="u1")) == 10
+    with pytest.raises(ValueError, match="two or more"):
+        train_recommender(df, configs=[("ease", {}, 1)])
+    with pytest.raises(ValueError, match="for all of them"):
+        train_recommender(df, configs=[("ease", {}, 1), ("als", {})])
+
+
+def test_u33_mix_adds_a_model_only_when_it_helps():
+    from medley_waters.recommend.stage2 import Shortlist, mix
+    import scipy.sparse as sp
+
+    n = 60
+    truth = sp.csr_matrix((np.ones(n), (np.arange(n), np.arange(n) % 5)), shape=(n, 20))
+    urow, items = np.repeat(np.arange(n), 20), np.tile(np.arange(20), n)
+    hit = (items == urow % 5).astype(float)
+    noise = np.random.default_rng(0).normal(size=(2, len(items)))
+    good, half, bad = hit * 9, hit * 9 * (urow % 2), noise[0]
+    def shortlist(*z):
+        F = np.stack([c for s in z for c in (s, s)], axis=1).astype(np.float32)
+        return Shortlist(urow, items, F, hit, truth, np.arange(n), np.ones(n), None)
+    assert mix(shortlist(bad, good, half), "ndcg", 10).tolist() == [0, 1, 0]
+    a, b = hit * 9 * (urow % 2) + noise[0], hit * 9 * (urow % 2 == 0) + noise[1]
+    assert (mix(shortlist(a, b, bad), "ndcg", 10)[:2] > 0).all()
 
 
 def test_u35_command_and_configs(tmp_path, capsys):

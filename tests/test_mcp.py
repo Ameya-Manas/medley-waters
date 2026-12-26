@@ -327,6 +327,20 @@ def test_ag13_a_study_through_the_tools(server, root, tmp_path_factory):
         assert r.is_error and "outside" in r.content[0].text
 
 
+def test_u35_a_recommendation_study_through_the_tool(server, root):
+    from test_recommend_study import events
+
+    events().to_csv(root / "events.csv", index=False)
+    args = {"interactions": "events.csv", "neural": "off", "max_hours": 0.02, "out": "mw-models/events-study"}
+    r = call(server, "recommend_study", {**args, "interactions": "../events.csv"})
+    assert r.is_error and "outside" in r.content[0].text
+    end = done(server, ok(call(server, "recommend_study", {**args, "ideas": [{"algorithm": "ease", "params": {"reg": 50}}]})))
+    assert end["settings_tried"] and end["test"]["users"] >= 100 and end["verdict"] and end["command"].startswith("mw recommend")
+    assert ok(call(server, "recommend", {"model": "events-study", "user": "u1", "k": 3}))
+    assert any(m["name"] == "events-study" and m["verdict"] == end["verdict"] for m in ok(call(server, "list_models")))
+    assert call(server, "predict", {"model": "events-study", "data": "events.csv"}).is_error
+
+
 @pytest.mark.parametrize("mode", ["auto", "legacy"])  # protocols since 2026-07-28, and before
 def test_ag13_the_user_answers_in_a_form(server, root, mode):
     """A client with forms: the question goes to the user, not to the assistant."""

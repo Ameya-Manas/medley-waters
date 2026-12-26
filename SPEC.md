@@ -1277,14 +1277,17 @@ no extra beyond the core (PyTorch, SciPy); cold start uses sentence embeddings w
   exactly the given settings, such as `[["ease", {"reg": 2000}], ["als", {"recent": 0.5}]]`.
 - **U-33 Study.** `mw recommend study` (`run_study`) cuts the events by time. The latest 20%
   are locked. On the earlier ones it runs plain `mw recommend train`, and tries other
-  settings: `recent` 0.5 and 0.25 and up to 5 random settings (U-9) for each of the 3 best
-  algorithms (baselines and neural models excluded), four half-lives of recent popularity,
-  and ideas given with `--try JSON`. Each is compared with the usual setting of its algorithm,
+  settings: `recent` 0.25 and up to 6 random settings (U-9) for each algorithm (baselines and
+  neural models excluded), four half-lives of recent popularity, and ideas given with
+  `--try JSON`. Each is compared with the usual setting of its algorithm,
   user by user (at most 3,000), on the latest 20% of the earlier events. It is kept if the gain
   is above 2 standard errors there and above 0 on the period before that, one setting per
   algorithm (the largest sum of both gains). `--max-hours` (1) limits the trying; the user's ideas come first,
-  then quick algorithms before slow ones. If anything was kept, training runs once more with
-  the kept settings in place of the usual ones. Then the locked events are opened once: both
+  then quick algorithms before slow ones. The usual and the kept settings (neural ones only if
+  among the 3 best) are then mixed on that same period: start with the best, add one unit of
+  weight at a time to the one that helps ndcg (or the chosen metric) most, up to 8 units, and
+  keep the best mix (a step must gain 0.2%). Unless that is what the plain command chose,
+  the mix is trained on the earlier events (U-36). Then the locked events are opened once: both
   recommenders and plain popularity are scored on the same users, with 95% intervals from 1,000
   resamples of the users. The better one is trained on all events and saved with the
   result in its report. The folder gets `report.md`, `report.json`, `log.jsonl` and `model/`.
@@ -1293,6 +1296,8 @@ no extra beyond the core (PyTorch, SciPy); cold start uses sentence embeddings w
   before and in the locked part, with a metric that has no value per user (coverage), or
   with a folder that is not empty, the study says why and starts nothing. Finished studies
   of the same events in neighbouring folders are counted and named in the report.
+- **U-36 A given blend.** With a weight as the third part of every entry of `--configs`,
+  the result is the blend (U-25) of exactly these models with exactly these weights.
 - **U-35 In the agent and the MCP server.** `mw agent` offers the study when the data allows
   it and the recommendations are for the coming days or weeks (recommended answer: yes). The
   MCP tool `recommend_study` runs it as a job, with `ideas` of the assistant.

@@ -131,7 +131,7 @@ def train_recommender(
     time_col: Optional[str] = None, item_id_col: Optional[str] = None, user_id_col: Optional[str] = None,
     feedback: str = "auto", positive_threshold: Optional[float] = None,
     algorithm: str = "auto", candidates: Optional[Iterable[str]] = None,
-    params: Optional[dict[str, Any]] = None, configs: Optional[list[tuple[str, dict[str, Any]]]] = None, k: int = 10, metric: str = "ndcg@10",
+    params: Optional[dict[str, Any]] = None, configs: Optional[list[tuple]] = None, k: int = 10, metric: str = "ndcg@10",
     split: str = "auto", test_size: float = 0.2, tune: int = 0, item_text: str = "auto",
     neural: Optional[str] = None, repeats: str = "auto", stage2: str = "auto", genre_col: Optional[str] = None,
     item_text_model: Optional[str] = None,
@@ -140,11 +140,12 @@ def train_recommender(
 ) -> "Recommender":
     """Train a recommender from an interactions table (path or DataFrame). Every option
     has a default (A-3): only ``interactions`` is required. ``configs`` compares exactly these
-    (algorithm, params) pairs instead of ``algorithm``, ``candidates`` and ``tune``."""
+    (algorithm, params) pairs instead of ``algorithm``, ``candidates`` and ``tune``; with a weight as
+    a third part of each, the result is the blend with these weights (U-36)."""
     import ray
 
     from .stage2 import (POOL, STAGE2, Features, Shortlist, Stage2Model, best_components, encode_columns,
-                         select_stage2)
+                         given_blend, select_stage2)
 
     if stage2 not in STAGE2:
         raise ValueError(f"stage2 must be one of {STAGE2}, got {stage2!r}")
@@ -201,9 +202,16 @@ def train_recommender(
         ufeats = UserFeatures(users_df, user_id_col)
 
     # ---- candidates -----------------------------------------------------------------------
+    blend_weights: Optional[list[float]] = None
     n_items = inter.n_items
     if configs is not None:
-        configs = [(n, dict(p or {})) for n, p in configs]
+        parts = [tuple(c) for c in configs]
+        if len({len(c) for c in parts}) > 1 or any(len(c) not in (2, 3) for c in parts):
+            raise ValueError("configs holds (algorithm, params) pairs, or (algorithm, params, weight) for all of them")
+        blend_weights = [float(c[2]) for c in parts] if parts and len(parts[0]) == 3 else None
+        if blend_weights and (min(blend_weights) <= 0 or len(blend_weights) < 2):
+            raise ValueError("A blend needs two or more settings, each with a weight above 0")
+        configs = [(c[0], dict(c[1] or {})) for c in parts]
         if not configs or algorithm != "auto" or candidates or params or tune:
             raise ValueError("configs names every setting to compare: leave algorithm, candidates, params and tune out")
         names = list(dict.fromkeys(n for n, _ in configs))
@@ -259,7 +267,9 @@ def train_recommender(
         return _resources(n, cpus, threads)["num_cpus"] if ALGORITHMS[n].get("neural") else threads
 
     keep = POOL if (stage2 != "off" and ctx is not None and len({n for n, _ in configs}) >= 2) \
-        or (stage2 == "ranker" and ctx is not None) else 0
+        or (stage2 == "ranker" and ctx is not None) or blend_weights else 0
+    if blend_weights and ctx is None:
+        raise ValueError("Not enough data: no user has both a training history and a relevant test interaction")
     task = ray.remote(_fit_eval_task)
     futures = [task.options(**_resources(n, cpus, threads)).remote(
         n, p, X_ref, T_ref[MODELS[n].times_kind], ctx_ref, device, seed, task_threads(n), side_ref, keep)
@@ -276,7 +286,10 @@ def train_recommender(
     # second stage: a blend of the best models or a learned ranker, when it measures better
     choice = None
     item_enc = user_enc = None
-    comps = best_components(ok, metric, stage2) if keep else []
+    comps = ok if blend_weights else best_components(ok, metric, stage2) if keep else []
+    if blend_weights and len(ok) < len(configs):
+        raise RuntimeError("Part of the blend failed: " + "; ".join(
+            f"{r['algorithm']}: {r['error']}" for r in results if "error" in r))
     if comps:
         item_enc = encode_columns(items_df, item_id_col, code_of_item, inter.n_items, "item_")
         user_enc = encode_columns(users_df, user_id_col, code_of_user, inter.n_users, "user_")
@@ -286,7 +299,10 @@ def train_recommender(
                                 Features(p.X, p.times["last"], item_enc, user_enc))
 
         before = None
-        if period.scheme.startswith("time"):  # learn it on the period before the test (U-25)
+        if blend_weights:
+            choice = given_blend(ok, blend_weights, metric, k_eval, shortlist(period, ctx, [c["cands"] for c in ok]),
+                                 int(ctx.allowed.sum()), ctx.cold_items)
+        elif period.scheme.startswith("time"):  # learn it on the period before the test (U-25)
             earlier = take_period(period.learn, repeats=rep_on, split="time", test_size=test_size, seed=seed)
             ctx_b = _context(earlier, content, cold_weight, k_eval, rep_on, max_eval_users, np.random.default_rng(seed))
             if ctx_b is not None and len(ctx_b.users) >= MIN_STAGE2_USERS:
@@ -297,7 +313,7 @@ def train_recommender(
                     for n, p in ((c["algorithm"], c["params"]) for c in comps)])
                 if not any("error" in r for r in done):
                     before = shortlist(earlier, ctx_b, [r["cands"] for r in done])
-        if before is not None or stage2 != "auto" or not period.scheme.startswith("time"):
+        if not blend_weights and (before is not None or stage2 != "auto" or not period.scheme.startswith("time")):
             choice = select_stage2(comps, metric, k_eval, shortlist(period, ctx, [c["cands"] for c in comps]), before,
                                    int(ctx.allowed.sum()), ctx.cold_items, mode=stage2, seed=seed, threads=cpus,
                                    verbose=verbose)
@@ -693,6 +709,8 @@ class Recommender:
         import cloudpickle
 
         path = Path(path)
+        if (path / "recommend-study.json").exists():  # the folder of a study holds it in model/
+            path = path / "model"
         f = path / "recommender.pkl"
         if not f.exists():
             raise FileNotFoundError(f"{path} is not a recommender folder (no recommender.pkl); "

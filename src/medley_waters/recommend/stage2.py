@@ -29,7 +29,7 @@ import numpy as np
 import pandas as pd
 import scipy.sparse as sp
 
-from .evaluate import Candidates, ranking_metrics, top_k
+from .evaluate import Candidates, per_user_metrics, ranking_metrics, top_k
 from .models import RecModel
 
 log = logging.getLogger("medley_waters")
@@ -325,6 +325,43 @@ def select_stage2(comps: list[dict], metric: str, k: int, here: Shortlist, befor
         choice.update(kind="blend", weights=weights, metrics=blend_metrics)
     choice["estimates"] = estimates
     return choice
+
+
+def given_blend(results: list[dict], weights: list[float], metric: str, k: int, here: Shortlist,
+                n_allowed: int, cold_items: np.ndarray) -> dict[str, Any]:
+    """The blend of exactly these models with exactly these weights, scored on the test (U-36)."""
+    w = np.asarray(weights, dtype=np.float32) / float(sum(weights))
+    m = rows_metrics(here.urow, here.items, here.F[:, 0::2] @ w, np.ones(here.truth.shape[0], bool), here.truth, k,
+                     n_allowed, cold_items)
+    best = max(results, key=lambda r: r["metrics"].get(metric, -1.0))
+    return {"kind": "blend", "components": [(r["algorithm"], r["params"]) for r in results], "weights": w, "metrics": m,
+            "estimates": {"best_single": {"algorithm": best["algorithm"], metric: best["metrics"].get(metric, 0.0)},
+                          "how": "with the given weights",
+                          "blend": {"weights": [round(float(x), 3) for x in w], **{n: round(v, 5) for n, v in m.items()}}}}
+
+
+def mix(here: Shortlist, measure: str, k: int, steps: int = 8) -> np.ndarray:
+    """Weights for a blend that does well on ``here`` (U-33): start with the best model, then add
+    one unit of weight at a time to the model that helps most, and stop when nothing helps
+    (Caruana et al. 2004)."""
+    n = here.F.shape[1] // 2
+    one = np.eye(n, dtype=np.float32)
+
+    def value(w: np.ndarray) -> float:
+        top = _top_from_rows(here.urow, here.items, here.F[:, 0::2] @ w, here.truth.shape[0], k)
+        return float(per_user_metrics(top, here.truth, k)[measure].mean())
+
+    weights, best, best_value, idle = np.zeros(n, np.float32), one[0], -1.0, 0
+    for _ in range(steps):
+        values = [value(weights + one[j]) for j in range(n)]
+        weights = weights + one[int(np.argmax(values))]
+        if max(values) > best_value * 1.002:
+            best, best_value, idle = weights, max(values), 0
+        else:
+            idle += 1
+        if idle >= 3:
+            break
+    return best
 
 
 # ---- the model used after training ---------------------------------------------------------

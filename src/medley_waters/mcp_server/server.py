@@ -243,6 +243,10 @@ def build_server(workspace: Workspace, *, max_jobs: int = 1, python: Optional[st
     def model_dir(model: str, recommender: Optional[bool] = False) -> Path:
         """recommender: False = tabular model only, True = recommender only, None = any kind."""
         p = ws.model_folder(model)
+        if (p / "recommend-study.json").exists():
+            if not (p / "model" / "recommender.json").exists():
+                raise ToolError(f"{p} is a study that did not finish: run recommend_study again")
+            p = p / "model"
         is_rec = (p / "recommender.json").exists()
         if recommender is True or (recommender is None and is_rec):
             if not is_rec:
@@ -715,6 +719,12 @@ def build_server(workspace: Workspace, *, max_jobs: int = 1, python: Optional[st
                 rows.append({"model": str(f.parent), "name": f.parent.name, "algorithm": r.get("model"),
                              "task": r.get("task"), "target": r.get("target"), "data": r.get("data"),
                              "metrics": {t.get("metric"): t.get(r.get("delivered"))}, "verdict": r.get("verdict"),
+                             "trained": time.strftime("%Y-%m-%d %H:%M", time.localtime(f.stat().st_mtime))})
+                continue
+            if r.get("kind") == "recommend-study":
+                rows.append({"model": r["model_path"], "name": f.parent.name, "algorithm": r.get("algorithm"),
+                             "task": "recommendation", "target": r["columns"]["item_col"], "data": r.get("data"),
+                             "metrics": {r["metric"]: r["test"].get(r["delivered"])}, "verdict": r.get("verdict"),
                              "trained": time.strftime("%Y-%m-%d %H:%M", time.localtime(f.stat().st_mtime))})
                 continue
             rows.append({"model": str(f.parent), "name": f.parent.name, "algorithm": r.get("algorithm"),
