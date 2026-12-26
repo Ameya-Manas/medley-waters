@@ -143,6 +143,16 @@ def pool(cands: list[Candidates], n_items: int) -> tuple[np.ndarray, np.ndarray,
 
 
 def _top_from_rows(urow: np.ndarray, items: np.ndarray, scores: np.ndarray, n_users: int, k: int) -> np.ndarray:
+    """The k best items of each user, best first; -1 where a user has fewer. Rows come user by user."""
+    size = np.bincount(urow, minlength=n_users)
+    if len(urow) and size.max() > 4 * k and (np.diff(urow) >= 0).all():
+        # Sorting millions of rows for every weight is slow: first drop what is below each user's k-th best
+        first = np.cumsum(size) - size
+        table = np.full((n_users, size.max()), -np.inf, dtype=scores.dtype)
+        table[urow, np.arange(len(urow)) - first[urow]] = scores
+        least = np.partition(table, table.shape[1] - k, axis=1)[:, table.shape[1] - k]
+        near = scores >= least[urow]
+        urow, items, scores = urow[near], items[near], scores[near]
     order = np.lexsort((-scores, urow))
     u = urow[order]
     start = np.searchsorted(u, np.arange(n_users))

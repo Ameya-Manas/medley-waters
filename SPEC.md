@@ -1280,7 +1280,7 @@ no extra beyond the core (PyTorch, SciPy); cold start uses sentence embeddings w
   settings: `recent` 0.25 and up to 6 random settings (U-9) for each algorithm (baselines and
   neural models excluded), four half-lives of recent popularity, and ideas given with
   `--try JSON`. Each is compared with the usual setting of its algorithm,
-  user by user (at most 3,000), on the latest 20% of the earlier events. It is kept if the gain
+  user by user (at most 10,000), on the latest 20% of the earlier events. It is kept if the gain
   is above 2 standard errors there and above 0 on the period before that, one setting per
   algorithm (the largest sum of both gains). `--max-hours` (1) limits the trying; the user's ideas come first,
   then quick algorithms before slow ones. The usual and the kept settings (neural ones only if
