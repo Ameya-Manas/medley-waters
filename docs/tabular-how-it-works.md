@@ -179,3 +179,70 @@ held-out accuracy on Spaceship did keep rising with more rows (0.794 at 3,000, 0
 5,000, 0.813 at 7,000), so on a machine with plenty of memory,
 `MW_NEURAL_MAX_ROWS="tabicl=7000"` is worth trying. A GPU removes the problem (limit
 100,000).
+
+## 8. Extreme values in new rows
+
+A linear or neural model multiplies its inputs. If one new row holds a height of 1.13
+instead of 0.113, the prediction moves ten times as far as it should, or much further. A
+tree model does not have this problem: every value beyond its last split ends in the same
+leaf.
+
+We met this in a real table. The [abalone](https://archive.ics.uci.edu/dataset/1/abalone)
+data has one animal with a height of 1.13, while all others but one are at most 0.25. It has 8
+rings, and no animal has more than 29. Trained on all other rows, `ridge` predicted 30.5
+rings for it.
+
+So models that need scaled numbers (`ridge`, `elastic_net`, `logistic_regression`, `svr`,
+`svc`, `mlp`, `tabm`, `tabicl`) now have two limits (SPEC D-3b, D-3c):
+
+1. **Inputs.** Take the range that holds the middle 98% of the training values and add its
+   own width on both sides. If most ages lie between 20 and 80, the limits are -40 and 140. A
+   value outside is moved to the limit. This also applies to the training rows, so one
+   wrong value there cannot bend the whole model.
+2. **Predictions.** A predicted number may pass the smallest and largest training target by
+   at most half of the target's range.
+
+For the abalone, `ridge` now predicts 14.0 rings. That is still wrong, since the row is
+wrong, but it is no longer absurd.
+
+**Why there is room beyond the training data.** Limits exactly at the training minimum and
+maximum stop wild predictions a little better. They also stop a model from following a
+trend: on a made-up series that grows steadily, `ridge` made 2.5 times the error on the
+latest 20% of the days. With the wide limits it made the same error as without any.
+
+**What we measured.** The rule was chosen on 17 public tables. This is the check of the
+finished code on 12 tables, 9 of them not used for the choice, with 3 random splits each.
+"Wrong values" means that one number in each of 100 test rows was multiplied by 100. Error
+is relative to the same model without limits, so 0.80 means 20% lower. Regression models ran
+on the 6 regression tables, classifiers on the other 6.
+
+| Model | Ordinary rows, average | Ordinary rows, worst split | Rows with a wrong value, average |
+|---|---|---|---|
+| `ridge` | 0.997 | 1.002 | 0.034 |
+| `elastic_net` | 0.997 | 1.000 | 0.223 |
+| `logistic_regression` | 1.000 | 1.004 | 0.195 |
+| `mlp` (10 tables) | 0.997 | 1.004 | 0.153 |
+| `svr` | 1.000 | 1.001 | 0.934 |
+| `svc` | 1.001 | 1.014 | 0.540 |
+
+For `mlp`, two tables are left out (`Ailerons`, `elevators`): their targets are so small
+that it is useless there, with or without limits.
+
+We also trained `tabm` on 900 rows of three tables, 14 runs in all, with short training. On
+ordinary rows nothing changed (at most 0.3%). On rows with a wrong value its typical error
+without limits was 5 to 3,000 times the target's spread, and 0.9 to 3 times with them.
+`tabicl` handles outliers itself: the limits changed nothing on ordinary rows and gave 3%
+more error on rows with a wrong value (three tables, one run each).
+
+**What it does not do.** It does not find or repair the wrong value, and `mw predict` does
+not report it. Dates are not limited, because time always moves beyond the training data;
+there the second limit is the only one. If your new rows really are far outside the
+training data and a straight line should continue, use `--no-limits`.
+
+| Alternative | Why it is not used |
+|---|---|
+| Limits at the training minimum and maximum | slightly safer, but cannot follow a trend (see above) |
+| Robust scaling with a smooth limit near 3, as in [RealMLP](https://arxiv.org/abs/2407.04491) | equally safe and good for `mlp` when training rows hold wrong values, but on ordinary rows 2% to 7% more error for `ridge`, `elastic_net` and the `mlp` classifier in our test. RealMLP is tuned around it, our models are not |
+| Limit only the predictions | does not help classification, and any wrong value still pushes the prediction to the limit |
+| Replace each value by its rank (quantile transform) | removes outliers completely, and with them the distances between large values. Not measured |
+| Remove the outlying rows | a new row still needs an answer, and rare values are often real |

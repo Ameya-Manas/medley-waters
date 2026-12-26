@@ -15,6 +15,8 @@ from sklearn.impute import SimpleImputer
 from sklearn.pipeline import Pipeline, make_pipeline
 from sklearn.preprocessing import FunctionTransformer, OneHotEncoder, OrdinalEncoder, StandardScaler
 
+from .limits import LimitExtremes
+
 TEXT_MAX_FEATURES = 20_000
 TEXT_SVD_COMPONENTS = 128
 
@@ -109,13 +111,15 @@ def build_preprocessor(
     schema: dict[str, str], *, needs_scaling: bool, accepts_sparse: bool, skew_fix: bool = False,
     text_features: str = "tfidf", embedding_model: str | None = None,
     native_categorical: bool = False, task: str | None = None, arithmetic: bool = False,
-    target_encoding: bool = False, group_stats: bool = False,
+    target_encoding: bool = False, group_stats: bool = False, limit_extremes: bool = False,
 ) -> ColumnTransformer:
     """text_features: "tfidf" (D-3), "embeddings" or "both" (SPEC N-1).
     native_categorical: categories stay strings for a model that encodes them itself
     (CatBoost, SPEC B-3); missing values become the category "__missing__".
     arithmetic / target_encoding / group_stats: the target-aware features of SPEC F-11..F-13
-    (they need the labels at fit time; task is the label kind)."""
+    (they need the labels at fit time; task is the label kind).
+    limit_extremes: for models that need scaling, number columns stay within a wide range
+    around the training data (SPEC D-3b)."""
     by_type: dict[str, list[str]] = {}
     for col, t in schema.items():
         by_type.setdefault(t, []).append(col)
@@ -125,6 +129,8 @@ def build_preprocessor(
     if needs_scaling:
         if skew_fix:
             num.insert(0, SkewLog())
+        if limit_extremes:
+            num.append(LimitExtremes())
         num.append(StandardScaler())
     if by_type.get("numeric"):
         parts.append(("numeric", make_pipeline(*num), by_type["numeric"]))
@@ -171,12 +177,14 @@ def build_preprocessor(
 
     nums, cats = by_type.get("numeric", []), by_type.get("categorical", [])
     if arithmetic and len(nums) >= 2:  # SPEC F-11
-        parts.append(("arithmetic", ArithmeticFeatures(task=task, scale=needs_scaling), nums))
+        parts.append(("arithmetic", ArithmeticFeatures(task=task, scale=needs_scaling,
+                                                       limit=limit_extremes), nums))
     if target_encoding and cats and task in ("regression", "binary", "multiclass"):  # F-12
         parts.append(("target_encoding", TargetEncodedCategories(task=task, scale=needs_scaling), cats))
     if group_stats and nums and cats:  # F-13
         parts.append(("group_stats", GroupDeviation(task=task, n_categorical=len(cats),
-                                                    scale=needs_scaling), nums + cats))
+                                                    scale=needs_scaling, limit=limit_extremes),
+                      nums + cats))
 
     return ColumnTransformer(
         parts, remainder="drop", sparse_threshold=0.3 if accepts_sparse else 0.0,

@@ -165,6 +165,9 @@ More engineered features, all generic:
 - Columns whose names end in the same word (`...SF`, `...Bath`, `..._amount`) can be
   summed into `sum_<word>`; columns named as totals are left out.
 - Linear models get log(1 + x) for skewed non-negative numbers (`--no-skew-fix`).
+- Linear, kernel and neural models keep far-out values within wide limits around the
+  training data, so one mistyped number in a new row cannot give a wild prediction
+  (`--no-limits`; see [the guide](docs/tabular-how-it-works.md#8-extreme-values-in-new-rows)).
 
 `--algorithm auto` keeps the scale, year and sum features only if they improve the
 cross-validated score of a tree and a linear reference model (`--no-feature-check` to

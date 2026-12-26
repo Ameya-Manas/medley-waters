@@ -249,7 +249,8 @@ section 5, each once (8,000 rows at most, CPU, without the neural models). It sa
   without that column.
 - **The locked test did its job.** On abalones the assistant had also added a neural network (`mlp`). It was best in
   cross-validation. When we repeated its training, it predicted 51 rings for one animal with a wrongly noted height;
-  the highest number in the table is 29.
+  the highest number in the table is 29. Since then such models have
+  [limits on extreme values](tabular-how-it-works.md#8-extreme-values-in-new-rows). The trial was not repeated with them.
 
 This is three tables and one try each, so it says how the tools behave, not how much you will gain.
 

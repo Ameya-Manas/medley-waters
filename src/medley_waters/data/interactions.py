@@ -28,6 +28,8 @@ import numpy as np
 import pandas as pd
 from sklearn.base import BaseEstimator, TransformerMixin
 
+from .limits import wide_limits
+
 SCORE_ROWS = 20_000  # rows sampled to score candidate features
 OPS = ("add", "sub", "mul", "div")
 
@@ -95,6 +97,9 @@ class _Finish:
             med = np.nanmedian(np.where(np.isfinite(out), out, np.nan), axis=0)
         self.median_ = np.where(np.isfinite(med), med, 0.0)
         filled = self._fill(out)
+        self.limits_ = wide_limits(filled) if getattr(self, "limit", False) and self.scale else None
+        if self.limits_ is not None:
+            filled = np.clip(filled, *self.limits_)
         self.mean_ = filled.mean(axis=0)
         sd = filled.std(axis=0)
         self.std_ = np.where(sd > 0, sd, 1.0)
@@ -112,18 +117,23 @@ class _Finish:
 
     def _finish(self, out: np.ndarray) -> np.ndarray:
         out = np.asarray(out, dtype="float64")
-        return out if out.shape[1] == 0 else self._scale(self._fill(out))
+        if out.shape[1] == 0:
+            return out
+        out = self._fill(out)
+        limits = getattr(self, "limits_", None)  # SPEC D-3b; absent in models saved before it
+        return self._scale(out if limits is None else np.clip(out, *limits))
 
 
 class ArithmeticFeatures(_Finish, BaseEstimator, TransformerMixin):
     """F-11: pairwise arithmetic of the numeric columns most related to the target."""
 
     def __init__(self, task: Optional[str] = None, max_columns: int = 10, max_features: int = 20,
-                 scale: bool = False):
+                 scale: bool = False, limit: bool = False):
         self.task = task
         self.max_columns = max_columns
         self.max_features = max_features
         self.scale = scale  # linear models: signed log of the long tails, then standardise
+        self.limit = limit  # keep extreme values within wide limits (SPEC D-3b)
 
     def fit(self, X, y=None):
         df = _numeric(X)
@@ -255,8 +265,9 @@ class GroupDeviation(_Finish, BaseEstimator, TransformerMixin):
     overall mean. Input: numeric columns first, then ``n_categorical`` category columns."""
 
     def __init__(self, task: Optional[str] = None, n_categorical: int = 0, max_numeric: int = 5,
-                 max_categorical: int = 3, scale: bool = False):
+                 max_categorical: int = 3, scale: bool = False, limit: bool = False):
         self.scale = scale
+        self.limit = limit
         self.task = task
         self.n_categorical = n_categorical
         self.max_numeric = max_numeric

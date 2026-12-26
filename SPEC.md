@@ -57,6 +57,17 @@ from Python.
   skewness above 0.75 in the training data is replaced by log(1 + x) before imputation and
   scaling (values below 0 at prediction time count as 0). Tree models are unaffected: a
   monotone transform does not change their splits. `--no-skew-fix` turns it off.
+- **D-3b Limits on inputs.** For algorithms that declare `needs_scaling`, a numeric value
+  MUST stay within the 1st to 99th percentile of the training column, extended on both
+  sides by that range's own width; a value outside is moved to the limit, in training rows
+  too. A column whose 1st and 99th percentile are equal is limited to its training minimum
+  and maximum. The limits apply after D-3a and imputation and before scaling, and to the
+  columns of F-11 and F-13. Dates are not limited. Tree models are unaffected.
+- **D-3c Limits on predictions.** A regression prediction of the same algorithms MUST stay
+  within the training target's range, extended on both sides by half of it, in the
+  target's own units (after a log target is undone, section Y). `--no-limits`, or
+  `{"limits": False}` in `feature_engineering`, turns D-3b and D-3c off. Models saved
+  before these rules keep predicting as they did.
 - **D-4 Labels.** Classification labels MAY be any hashable type (strings, ints,
   bools). They are encoded internally and decoded on output, so `predict` returns the
   original labels. Multi-label targets follow section C. When training data comes from a
@@ -127,8 +138,8 @@ training, prediction, ensembles and serving share it. `feature_engineering=False
   `sum`, `all`, `overall`) are left out so nothing is counted twice; year columns too. Off
   by default: a candidate for F-10.
 - **F-9 Groups and options.** `feature_engineering` is `True` (defaults), `False` (all of
-  section F and D-3a off) or a dict of overrides with the keys `split`, `id_groups`,
-  `ordinal`, `years`, `sums`, `skew`, `arithmetic`, `target_encoding`, `group_stats`
+  section F and D-3a to D-3c off) or a dict of overrides with the keys `split`, `id_groups`,
+  `ordinal`, `years`, `sums`, `skew`, `limits`, `arithmetic`, `target_encoding`, `group_stats`
   (booleans; the last three also `"trees"` / `"scaled"`, F-14) and `ordinal_skip` (columns). Defaults: all on
   except `sums` and F-11..F-13. A group given explicitly in the dict is never changed by F-10.
 - **F-10 Feature check.** `auto_train` (`--algorithm auto`) first finds which of the groups

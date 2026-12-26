@@ -32,7 +32,7 @@ TASKS = ("auto", "regression", "classification")
 
 
 # ---- helpers ------------------------------------------------------------------
-FEATURE_GROUPS = ("split", "id_groups", "ordinal", "years", "sums", "skew", "arithmetic", "target_encoding",
+FEATURE_GROUPS = ("split", "id_groups", "ordinal", "years", "sums", "skew", "limits", "arithmetic", "target_encoding",
                   "group_stats")
 TARGET_AWARE = ("arithmetic", "target_encoding", "group_stats")  # SPEC F-11..F-13
 
@@ -176,7 +176,8 @@ def cmd_train(args) -> int:
     id_columns = None if not args.id_columns else (
         [] if args.id_columns == "none" else _split_list(args.id_columns))
     fe: Any = not args.no_feature_engineering
-    if fe and (args.no_ordinal or args.ordinal_skip or args.no_skew_fix or args.features):
+    if fe and (args.no_ordinal or args.ordinal_skip or args.no_skew_fix or args.no_limits
+               or args.features):
         fe = {}
         for group in _split_list(args.features) or []:  # SPEC F-11..F-13, forced on
             if group not in TARGET_AWARE:
@@ -188,6 +189,8 @@ def cmd_train(args) -> int:
             fe["ordinal_skip"] = _split_list(args.ordinal_skip)
         if args.no_skew_fix:
             fe["skew"] = False
+        if args.no_limits:
+            fe["limits"] = False
     if args.formula:  # SPEC F-15
         from medley_waters.data.formulas import split_formula
 
@@ -681,6 +684,9 @@ def build_parser() -> argparse.ArgumentParser:
                    help="comma-separated columns that are not ordered even if they look like a scale")
     t.add_argument("--no-skew-fix", action="store_true",
                    help="don't log-transform skewed numeric columns for linear/kernel/neural models")
+    t.add_argument("--no-limits", action="store_true",
+                   help="let linear/kernel/neural models use values, and give predictions, far "
+                        "outside the training data")
     t.add_argument("--features", metavar="GROUPS",
                    help="force target-aware feature groups on: arithmetic (a+b, a-b, a*b, a/b of "
                         "numeric pairs), target_encoding (category -> mean target, out-of-fold), "
