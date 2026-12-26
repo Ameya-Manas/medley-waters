@@ -246,7 +246,8 @@ training, prediction, ensembles and serving share it. `feature_engineering=False
   2026-12-08). Start it before merging a pull request that touches training, Ray or file
   handling: Actions tab > "tests" > "Run workflow" (pick the branch), or
   `gh workflow run tests.yml --ref <branch>`. The runners have no GPU, so CI covers the
-  CPU paths only; GPU paths (H-*, I-6) are still checked by hand.
+  CPU paths only; GPU paths (H-*, I-6) are still checked by hand. Each system runs three
+  jobs side by side, with the test files a-e, f-l and m-z by first letter: together every file.
 - **CI-2** Tests that download models from Hugging Face carry the pytest marker
   `network`. A run skips them (`pytest -m "not network"`) unless started with the
   `network` option, which also keeps the Hugging Face cache between runs. A test that
