@@ -5,12 +5,12 @@ with the same three calls whatever the algorithm. Data can be any size and any
 mix of numbers, categories, dates and free text, and a GPU is used automatically
 when one is present. The rules are in [SPEC.md](SPEC.md).
 
-What is in it (v0.23.0):
+What is in it (v0.24.0):
 
 | Paradigm | Command | Section |
 |---|---|---|
 | Regression and classification (binary, multi-class, multi-label) on tables, text or both | `mw train`, `mw predict`, `mw serve` | [Command line](#command-line) |
-| An agent for tables: a language model of your choice proposes, plain code checks, measures and decides | `mw agent` | [Let an agent try](#let-an-agent-try) |
+| Not sure which of these you need? Point the agent at your data: it says what fits, asks what you need, and builds it. For tables it also tries the ideas of a language model of your choice | `mw agent` | [Let an agent try](#let-an-agent-try) |
 | Check whether a table is safe to train on: leaks, repeated people or things, time order | `mw check` | [Check the data](#check-the-data-first) |
 | Retrieval-augmented generation: ask your own documents | `mw rag` | [Ask your documents](#ask-your-documents-rag) |
 | Recommendation systems | `mw recommend` | [Recommend items](#recommend-items-recommendation-systems) |
@@ -25,7 +25,7 @@ Installation is under [Install](#install).
 
 ```bash
 mw check data.csv --target price                            # would a score on this table be too good to be true?
-mw agent data.csv                                           # a conversation, then ideas tested against plain mw train
+mw agent my-data                                            # any file or folder: what can it do for you? A conversation, then a plan
 mw train data.csv --target price --task regression          # picks the best algorithm, saves the model
 mw train s3://bucket/events/ --target churned --task classification   # large data: distributed on Ray
 mw train news.csv --target tags --label-sep "|"              # multi-label
@@ -81,13 +81,19 @@ How it works, what it found in 53 public tables, what it misses, and the alterna
 
 ### Let an agent try
 
+`mw agent` takes any file or folder. It recognises a table to predict from, a list of who bought what, documents, and
+questions with answers. If it is not sure, it asks. Then it asks the few things that data cannot tell, shows the plan, and after your OK it
+runs the ordinary command for it, which you can read and run again by hand:
+
 ```bash
+mw agent my-folder                            # what is this good for?
+mw agent orders.csv --kind recommend          # or say it: train, recommend, rag, finetune
 mw agent loans.csv                            # asks what you need, shows a plan, starts after your OK
 mw agent loans.csv --llm ollama:qwen3.5:9b    # a model on your own machine
 mw agent loans.csv --llm anthropic            # or Claude, OpenAI, any OpenAI-compatible server, or none
 ```
 
-The language model proposes new columns, columns to leave out and algorithms. Plain code does the rest: it runs the
+No language model is needed for that. For a table to predict from, one can bring ideas. It proposes new columns, columns to leave out and algorithms. Plain code does the rest: it runs the
 data check first, locks a fifth of the rows away, keeps an idea only if its gain is clearly larger than luck, and
 finally trains plain `mw train` with the same time. You get the model that is better on the locked rows, and a report
 that says whether the ideas helped.
@@ -442,6 +448,7 @@ your documents, all on your machine. Install the extra once: `pip install -e ".[
 | `rag_search` | best passages from your documents with their sources (the agent writes the answer) |
 | `rag_ask` | medley-waters' own cited answer, with `mode`, `corrective`, `verify`, `reranker`, `llm`, `local_only` |
 | `rag_index`, `rag_index_info` | build or update an index; describe it |
+| `inspect_data` | what a file or folder is good for, the next tool to call and what to ask you |
 | `check_data` | reasons why a score on a table would be too good, with questions for you |
 | `train_model` | `mw train` as a background job; returns a job id at once |
 | `study_start`, `study_try`, `study_finish`, `study_info` | the assistant brings ideas for a table; plain code keeps those that clearly help and compares the result with plain `mw train` ([a study](docs/agent-how-it-works.md#8-bring-your-own-assistant)) |
@@ -667,7 +674,9 @@ src/medley_waters/
     team.py           several GPUs: sharing work, agreeing, combining results
     serving.py        Ray Serve deployment, OpenAI chat format
     progress.py       progress.jsonl
-  agent/              an agent for tables (SPEC AG)
+  agent/              the agent (SPEC AG)
+    kinds.py          what is this data good for?
+    door.py           the front door: the conversation that ends in a plain command
     study.py          the rules: locked test, keep rule, rival, budget, record
     ideas.py          what the language model sees and proposes; the fixed plan
     talk.py           the conversation about what you need

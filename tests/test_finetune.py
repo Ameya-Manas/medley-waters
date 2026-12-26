@@ -3,6 +3,7 @@ tiny random chat model; the network and GPU checks are at the end and in the not
 import itertools
 import json
 import sys
+import time
 
 import numpy as np
 import pandas as pd
@@ -199,6 +200,25 @@ def test_ft13_the_fit_test_halves_the_batch_and_keeps_the_effective_batch():
         raise torch.OutOfMemoryError("no")
 
     assert find_fit(never, 6, 8, "cpu") is None
+
+
+def test_ft13_a_batch_that_fits_into_ram():
+    """Without a GPU a full memory ends the process, so the batch is worked out beforehand."""
+    psutil = pytest.importorskip("psutil")
+    from medley_waters.finetune.hardware import cpu_batch
+
+    asked = []
+
+    def step(batch, longest):
+        asked.append((batch, longest))
+        held = np.ones(200 * 2**20 // 8)
+        time.sleep(.1)
+        return float(held[0])
+
+    used, free = psutil.Process().memory_info().rss, psutil.virtual_memory().available
+    assert cpu_batch(step, 4, model_bytes=used) == 4                    # 0.2 GB each
+    assert cpu_batch(step, 4, model_bytes=used - free) == 1             # as if one example took all there is
+    assert asked == [(1, True)] * 2
 
 
 def test_ft13_the_fit_test_uses_the_trainer_loss(work, options, tiny_model):
