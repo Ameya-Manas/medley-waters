@@ -36,6 +36,7 @@ log = logging.getLogger("medley_waters")
 MARKER = "recommender.json"
 MAX_EVAL_USERS = 10_000
 MAX_COLD_EVAL_USERS = 2_000
+EASE_ALONE = 8_000       # items from which EASE runs alone
 MIN_STAGE2_USERS = 100   # fewer users in the period before the test cannot teach a second stage
 
 
@@ -99,13 +100,16 @@ def _fit_task(name: str, params: dict, X, times, device: Optional[str], seed: in
     return make_model(name, params).fit(X, times, device=device, seed=seed, side=side)
 
 
-def _resources(name: str, cpus: int = 1, threads: int = 1) -> dict[str, Any]:
+def _resources(name: str, cpus: int = 1, threads: int = 1, n_items: int = 0) -> dict[str, Any]:
     """Ray resources of one candidate. Neural models on a CPU need several threads, so
-    they reserve half the CPUs (U-20); the others take one CPU each."""
+    they reserve half the CPUs (U-20). EASE holds two items x items matrices: with many items
+    it takes the whole machine, so that one is in memory at a time. The others take one CPU each."""
     from ..devices import cluster_gpus
 
     gpu = ALGORITHMS[name]["gpu"] and cluster_gpus() >= 1
     n_cpu = max(1, cpus // 2, threads) if ALGORITHMS[name].get("neural") and not gpu else 1
+    if name == "ease" and not gpu and n_items > EASE_ALONE:
+        n_cpu = max(1, min(cpus, os.cpu_count() or 1))
     return {"num_cpus": n_cpu, "num_gpus": 1 if gpu else 0}
 
 
@@ -264,14 +268,14 @@ def train_recommender(
     T_ref = {kind: ray.put(T) for kind, T in period.times.items()}
 
     def task_threads(n: str) -> int:
-        return _resources(n, cpus, threads)["num_cpus"] if ALGORITHMS[n].get("neural") else threads
+        return max(threads, _resources(n, cpus, threads, inter.n_items)["num_cpus"])
 
     keep = POOL if (stage2 != "off" and ctx is not None and len({n for n, _ in configs}) >= 2) \
         or (stage2 == "ranker" and ctx is not None) or blend_weights else 0
     if blend_weights and ctx is None:
         raise ValueError("Not enough data: no user has both a training history and a relevant test interaction")
     task = ray.remote(_fit_eval_task)
-    futures = [task.options(**_resources(n, cpus, threads)).remote(
+    futures = [task.options(**_resources(n, cpus, threads, inter.n_items)).remote(
         n, p, X_ref, T_ref[MODELS[n].times_kind], ctx_ref, device, seed, task_threads(n), side_ref, keep)
         for n, p in configs]
     results = ray.get(futures)
@@ -308,7 +312,7 @@ def train_recommender(
             if ctx_b is not None and len(ctx_b.users) >= MIN_STAGE2_USERS:
                 _say(verbose, f"Second stage: {', '.join(c['algorithm'] for c in comps)} on the period before the test")
                 Xb, cb, tb = ray.put(earlier.X), ray.put(ctx_b), {q: ray.put(T) for q, T in earlier.times.items()}
-                done = ray.get([task.options(**_resources(n, cpus, threads)).remote(
+                done = ray.get([task.options(**_resources(n, cpus, threads, inter.n_items)).remote(
                     n, p, Xb, tb[MODELS[n].times_kind], cb, device, seed, task_threads(n), side_ref, POOL)
                     for n, p in ((c["algorithm"], c["params"]) for c in comps)])
                 if not any("error" in r for r in done):
@@ -369,12 +373,12 @@ def train_recommender(
         share = max(1, cpus // len(comps))
         futs = []
         for a, p in comps:
-            r_ = _resources(a, cpus, share)
+            r_ = _resources(a, cpus, share, inter.n_items)
             if not r_["num_gpus"]:
-                r_["num_cpus"] = share
+                r_["num_cpus"] = max(share, r_["num_cpus"] if a == "ease" else 1)
             futs.append(ray.remote(_fit_task).options(**r_).remote(
-                a, p, X_all, times_matrix(inter, inter.relevant, MODELS[a].times_kind), device, seed, share,
-                side_ref))
+                a, p, X_all, times_matrix(inter, inter.relevant, MODELS[a].times_kind), device, seed,
+                max(share, int(r_["num_cpus"])), side_ref))
         components = ray.get(futs)
         model = components[0]
     else:

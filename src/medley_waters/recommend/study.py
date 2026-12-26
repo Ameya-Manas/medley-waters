@@ -318,11 +318,12 @@ class _Study:
         from .stage2 import POOL
 
         X, times, ctx_ref = put
+        n_items = len(ctx.allowed)
         cpus = int(ray.cluster_resources().get("CPU", os.cpu_count() or 1))
         task = ray.remote(_fit_eval_task)
         refs = []
         for a, p in configs:
-            need = _resources(a, cpus, 1)
+            need = _resources(a, cpus, 1, n_items)
             refs.append(task.options(**need).remote(a, p, X, times[MODELS[a].times_kind], ctx_ref, self.s.device,
                                                     self.s.seed, int(need["num_cpus"]), None, max(POOL, self.k)))
         done, left = ray.wait(refs, num_returns=len(refs), timeout=max(1.0, deadline - time.time()))

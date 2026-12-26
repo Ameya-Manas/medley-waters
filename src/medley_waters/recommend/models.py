@@ -247,7 +247,8 @@ class EASE(RecModel):
         P = torch.linalg.inv(G)
         B = -P / torch.diag(P)[None, :]
         B.fill_diagonal_(0.0)
-        self.B = B.cpu().numpy()
+        # torch hands over a matrix ordered by columns, which SciPy would copy at every score
+        self.B = np.ascontiguousarray(B.cpu().numpy())
 
     def score(self, H, users=None) -> np.ndarray:
         return np.asarray((H > 0).astype(np.float32) @ self.B, dtype=np.float32)
