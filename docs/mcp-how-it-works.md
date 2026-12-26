@@ -20,7 +20,7 @@ client                                   mw mcp
   | -- initialize / discover --------------> |   protocol version, server name,
   | <------------- capabilities, instructions|   "instructions" text for the model
   | -- tools/list -------------------------> |
-  | <------ 16 tools: name, description,     |
+  | <------ 24 tools: name, description,     |
   |         JSON schema of the arguments     |
   |                                          |
   |   (the model reads the descriptions and decides to call one)
@@ -128,6 +128,13 @@ server lists them as `lost`, since it cannot follow a process it did not start.
 `predict` and `explain` with data use jobs too (loading a model imports Ray and
 PyTorch), but wait up to two minutes by default, so small predictions come back in the
 same call. `explain` without data just reads the importance saved at training.
+
+**A study** (`study_start`, `study_try`, `study_finish`) works the same way: each step is a job, and the state lives in the
+study's folder between them. What is new there is a question that only you can answer, such as "is this column known
+when you predict?". A tool that hands it to the assistant can only hope that the assistant asks you. So the server
+asks you itself, in a form that your client shows (**elicitation** in MCP). In the protocol of July 2026 the
+tool returns the form as an unfinished result, and the client calls it again with your answers; in older versions the
+server sends a request and waits. The server does both, and clients without forms get the question as a normal result.
 
 ## 6. Safety: paths and untrusted text
 

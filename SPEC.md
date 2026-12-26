@@ -57,6 +57,17 @@ from Python.
   skewness above 0.75 in the training data is replaced by log(1 + x) before imputation and
   scaling (values below 0 at prediction time count as 0). Tree models are unaffected: a
   monotone transform does not change their splits. `--no-skew-fix` turns it off.
+- **D-3b Limits on inputs.** For algorithms that declare `needs_scaling`, a numeric value
+  MUST stay within the 1st to 99th percentile of the training column, extended on both
+  sides by that range's own width; a value outside is moved to the limit, in training rows
+  too. A column whose 1st and 99th percentile are equal is limited to its training minimum
+  and maximum. The limits apply after D-3a and imputation and before scaling, and to the
+  columns of F-11 and F-13. Dates are not limited. Tree models are unaffected.
+- **D-3c Limits on predictions.** A regression prediction of the same algorithms MUST stay
+  within the training target's range, extended on both sides by half of it, in the
+  target's own units (after a log target is undone, section Y). `--no-limits`, or
+  `{"limits": False}` in `feature_engineering`, turns D-3b and D-3c off. Models saved
+  before these rules keep predicting as they did.
 - **D-4 Labels.** Classification labels MAY be any hashable type (strings, ints,
   bools). They are encoded internally and decoded on output, so `predict` returns the
   original labels. Multi-label targets follow section C. When training data comes from a
@@ -127,8 +138,8 @@ training, prediction, ensembles and serving share it. `feature_engineering=False
   `sum`, `all`, `overall`) are left out so nothing is counted twice; year columns too. Off
   by default: a candidate for F-10.
 - **F-9 Groups and options.** `feature_engineering` is `True` (defaults), `False` (all of
-  section F and D-3a off) or a dict of overrides with the keys `split`, `id_groups`,
-  `ordinal`, `years`, `sums`, `skew`, `arithmetic`, `target_encoding`, `group_stats`
+  section F and D-3a to D-3c off) or a dict of overrides with the keys `split`, `id_groups`,
+  `ordinal`, `years`, `sums`, `skew`, `limits`, `arithmetic`, `target_encoding`, `group_stats`
   (booleans; the last three also `"trees"` / `"scaled"`, F-14) and `ordinal_skip` (columns). Defaults: all on
   except `sums` and F-11..F-13. A group given explicitly in the dict is never changed by F-10.
 - **F-10 Feature check.** `auto_train` (`--algorithm auto`) first finds which of the groups
@@ -1008,7 +1019,7 @@ API: it adds no modelling of its own. Code: `medley_waters.mcp_server`; the `mcp
   Q-27, Q-30; `rag_search` and `rag_ask` take `source` and `colbert`, `rag_ask` also
   `vision_model`, mode `full`, `decompose` and `abstain` (Q-37..Q-40), and page results
   carry the path of their image); the tabular tools `list_algorithms`, `check_data` (DC-1, read-only), `train_model`,
-  `predict`, `explain`, `list_models`, `model_info`; the recommendation tools
+  `predict`, `explain`, `list_models`, `model_info`; the study tools of AG-13; the recommendation tools
   `recommend_train` (a job) and `recommend` (in process, user / users / items /
   similar_to; `model_info` accepts a recommender too); the fine-tuning tools of FT-31; and
   the job tools `job_status`,
@@ -1494,15 +1505,15 @@ improved a full `mw train` clearly on 2. Measurements and alternatives:
   otherwise stratified at random. Descriptions, ideas, training and selection use the other rows
   only. The locked rows are scored once, at the end. A column that names the groups is not a feature.
 - **AG-4 A menu, not code.** The only actions are `add_column` (a formula, F-15), `drop_columns`,
-  `try_algorithm` (a registered one that `mw train` does not compare by itself; kernel models up to 5,000 rows) and `tune` (tune the final model for longer); a reply with nothing but `stop`
-  ends the ideas. Anything else, a repeated idea, or a formula that uses the target is refused with a reason that the
+  `try_algorithm` (a registered one that `mw train` does not compare by itself; kernel models up to 5,000 rows)
+  and `tune` (tune the final model for longer); a reply with nothing but `stop` ends the ideas. Anything else, a repeated idea, or a formula that uses the target is refused with a reason that the
   proposer sees. Text from a model is never executed.
 - **AG-5 Batches.** Up to 8 ideas at a time, each compared with the table so far on the same 5
   folds (V-1, V-2 or V-7, as the locked test) of at most 20,000 working rows, with one tree
   reference model (as in F-10) at default settings.
 - **AG-6 Keep rule.** The gain is the mean difference of the per-row loss (log loss, squared error, or
-  absolute error for `mae`). An idea is kept only if it is larger than 2 standard errors and if it holds on a second set of folds (by
-  time: on the latest fold alone). The standard error has two parts: the spread of the gain over rows (over groups,
+  absolute error for `mae`). An idea is kept only if it is larger than 2 standard errors and if it holds on
+  a second set of folds (by time: on the latest fold alone). The standard error has two parts: the spread of the gain over rows (over groups,
   or 40 blocks of time, where rows belong together), and the spread of the gains of 8 shuffled copies of real
   columns, which mean nothing but change the model as any new column does. Further kept ideas of a batch are measured again
   on top of the first. Everything else is "no clear change" or "clearly worse". An algorithm joins the final
@@ -1533,6 +1544,20 @@ improved a full `mw train` clearly on 2. Measurements and alternatives:
   settings (validated by code) and questions back are answered; without one, plain answers do. `Conversation`
   does no input or output itself, so that other front ends can use it. `--yes`, `--json` or no terminal: no
   questions, and `--target` is required.
+- **AG-13 A study in steps.** `mw study start | try | finish` and the MCP tools `study_start`, `study_try`,
+  `study_finish` and `study_info` run the same study with ideas from a person or an assistant; each step is one job
+  (P-5) and the study lives in its folder in between, so time between steps is not counted. All rules above hold, and:
+  - Open questions of the check stop `start` before anything is tried, with an id per question and what each answer
+    means. They are answered by `--answer ID=yes|no|unknown` or accepted as unknown with `--careful`. The MCP server
+    puts them to the user in a form of the client (MCP elicitation, in both protocol generations); without forms
+    the assistant gets them with the instruction to ask the user. The report names who answered.
+  - A step returns results for the working rows only: per idea the verdict, the change of the error, its size in
+    standard errors and the reason, and what is left of the limits. More than 8 ideas at once are refused.
+  - Once `finish` has begun, no further idea is measured, even if it is interrupted; it can only be run again.
+  - The path of the table in a study folder is checked like any path (P-4). Example values only with
+    `share_examples`. While a step of a study runs, the server refuses another one.
+- **AG-14 A test is unseen once.** A study counts the finished studies of the same table (a fingerprint of all cells) that lie
+  in the same parent folder, and its report says that the locked rows may no longer be quite unseen.
 
 ## 8. Serving (S)
 
@@ -1607,7 +1632,7 @@ improved a full `mw train` clearly on 2. Measurements and alternatives:
   [--allow-remote] [--keep-jobs]` serves the tools of section P. It prints one line to
   stderr saying where it listens and which roots it may use.
 
-## 10. Out of scope for v0.22
+## 10. Out of scope for v0.23
 
 A graphical UI (planned after the CLI), neural tabular models on the distributed tier, TabPFN
 (its current weights are non-commercial and need a sign-in token),

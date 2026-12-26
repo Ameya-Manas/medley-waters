@@ -138,6 +138,7 @@ class SklearnStyleEstimator(Estimator):
         self.prep_ = None
         self.labels_ = None
         self.target_ = None
+        self.y_limits_ = None
 
     # ---- data ---------------------------------------------------------------
     def _transform(self, X, fitting: bool = False, y=None):
@@ -182,6 +183,7 @@ class SklearnStyleEstimator(Estimator):
                 target_encoding=y is not None and group_applies(fe["target_encoding"],
                                                                 self.needs_scaling),
                 group_stats=y is not None and group_applies(fe["group_stats"], self.needs_scaling),
+                limit_extremes=fe["limits"],
             )
             out = self.prep_.fit_transform(X, y) if y is not None else self.prep_.fit_transform(X)
             self.cat_features_ = []
@@ -213,6 +215,17 @@ class SklearnStyleEstimator(Estimator):
         if self.log_target:
             yt = forward_target(yt, "log")
         return yt
+
+    def _target_limits(self, y):
+        """SPEC D-3c: only for models that extrapolate; trees cannot leave the range."""
+        from ..data.features import feature_options
+        from ..data.limits import target_limits
+
+        if y is None or self.paradigm != "regression" or not self.needs_scaling:
+            return None
+        if not feature_options(getattr(self, "feature_engineering", True))["limits"]:
+            return None
+        return target_limits(y)
 
     @property
     def log_target(self) -> bool:
@@ -276,6 +289,7 @@ class SklearnStyleEstimator(Estimator):
     # ---- estimator API ------------------------------------------------------
     def fit(self, X, y=None) -> "SklearnStyleEstimator":
         yt = self._encode_y(y) if y is not None else None
+        self.y_limits_ = self._target_limits(y)
         # the labels reach preprocessing for the target-aware features (SPEC F-11..F-13)
         Xt = self._transform(X, fitting=True, y=yt)
         device = self._resolve_device()
@@ -298,6 +312,9 @@ class SklearnStyleEstimator(Estimator):
         pred = np.asarray(self.model_.predict(self._transform(X)))
         if self.log_target:  # back from log1p units to the target's own (SPEC Y-2)
             pred = inverse_target(pred, "log")
+        limits = getattr(self, "y_limits_", None)  # absent in models saved before D-3c
+        if limits is not None:
+            pred = np.clip(pred, *limits)
         if self.task == "multilabel":
             return pred.reshape(len(pred), -1).astype(int)
         pred = pred.ravel()

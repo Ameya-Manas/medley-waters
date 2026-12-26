@@ -29,7 +29,7 @@ MAX_SUM_MEMBERS = 20
 # Which engineered feature groups are on by default (SPEC F-9). Sums are candidates:
 # auto_train keeps them only when cross-validation says they help.
 DEFAULT_GROUPS = {"split": True, "id_groups": True, "ordinal": True, "years": True,
-                  "sums": False, "skew": True,
+                  "sums": False, "skew": True, "limits": True,
                   # target-aware, built in preprocessing (SPEC F-11..F-13); off by default,
                   # candidates for the feature check (F-10)
                   "arithmetic": False, "target_encoding": False, "group_stats": False}

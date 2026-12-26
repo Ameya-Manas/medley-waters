@@ -5,7 +5,7 @@ with the same three calls whatever the algorithm. Data can be any size and any
 mix of numbers, categories, dates and free text, and a GPU is used automatically
 when one is present. The rules are in [SPEC.md](SPEC.md).
 
-What is in it (v0.22.0):
+What is in it (v0.23.0):
 
 | Paradigm | Command | Section |
 |---|---|---|
@@ -99,6 +99,10 @@ An online model sees column names and summary numbers, never your rows. Which mo
 to choose (also for a PC with 16 GB), what we measured and the alternatives:
 [docs/agent-how-it-works.md](docs/agent-how-it-works.md).
 
+**With Claude, Cursor or VS Code** you need no key and no local model: add [`mw mcp`](#use-it-from-claude-or-another-ai-agent-mcp)
+and say "run a study on loans.csv, I want to predict defaulted". The assistant brings the ideas, and the same rules
+apply to it. With your own ideas, use `mw study start`, `try` and `finish`.
+
 A new column can also be given by hand: `mw train loans.csv --target defaulted --formula "burden = loan / income"`.
 
 ### Explanations, thresholds and text
@@ -161,6 +165,9 @@ More engineered features, all generic:
 - Columns whose names end in the same word (`...SF`, `...Bath`, `..._amount`) can be
   summed into `sum_<word>`; columns named as totals are left out.
 - Linear models get log(1 + x) for skewed non-negative numbers (`--no-skew-fix`).
+- Linear, kernel and neural models keep far-out values within wide limits around the
+  training data, so one mistyped number in a new row cannot give a wild prediction
+  (`--no-limits`; see [the guide](docs/tabular-how-it-works.md#8-extreme-values-in-new-rows)).
 
 `--algorithm auto` keeps the scale, year and sum features only if they improve the
 cross-validated score of a tree and a linear reference model (`--no-feature-check` to
@@ -437,6 +444,7 @@ your documents, all on your machine. Install the extra once: `pip install -e ".[
 | `rag_index`, `rag_index_info` | build or update an index; describe it |
 | `check_data` | reasons why a score on a table would be too good, with questions for you |
 | `train_model` | `mw train` as a background job; returns a job id at once |
+| `study_start`, `study_try`, `study_finish`, `study_info` | the assistant brings ideas for a table; plain code keeps those that clearly help and compares the result with plain `mw train` ([a study](docs/agent-how-it-works.md#8-bring-your-own-assistant)) |
 | `job_status`, `list_jobs`, `cancel_job` | follow a job (last log lines, result), or stop it |
 | `predict`, `explain` | predictions file + summary; SHAP ranking and one row's contributions |
 | `recommend_train`, `recommend` | train a recommender (job); top items for a user, a list of items, or items similar to one, with optional diversity / genre-balance dials |
@@ -600,6 +608,7 @@ src/medley_waters/
   explain.py          SHAP explanations (--explain)
   cli.py              the `mw` command (thin layer over the Python API)
   agent_cli.py        the `mw agent` command
+  study_cli.py        the `mw study` commands: a study step by step
   check_cli.py        the `mw check` command
   rag_cli.py          the `mw rag` commands
   recommend_cli.py    the `mw recommend` commands
@@ -767,7 +776,7 @@ mw train ...
 - **Early stopping of tuning trials** (ASHA) on top of the TPE search that `--tune` uses now.
 - **GPU-only tabular models** to measure on a real NVIDIA machine: TabDPT, RealMLP, and
   Qwen3-Reranker / Qwen3-Embedding for `mw rag`.
-- **Agent:** the same studies as MCP tools, then RAG, recommendations and fine-tuning.
+- **Agent:** RAG, recommendations and fine-tuning with the same conversation.
 - **Clustering** as a plugin pack on the same registry.
 - **Fine-tuning:** models split across GPUs. DPO when
   someone has preference data.

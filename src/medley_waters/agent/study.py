@@ -37,6 +37,15 @@ class StudyError(ValueError):
     pass
 
 
+class OpenQuestions(StudyError):
+    """The data check has questions that only the user can answer, and nobody has yet (AG-13)."""
+
+    def __init__(self, questions: list[dict[str, Any]]) -> None:
+        self.questions = questions
+        super().__init__("The data check has open questions: " + " ".join(
+            f"[{q['id']}] {q['question']}" for q in questions))
+
+
 @dataclass
 class StudySettings:
     target: str
@@ -65,7 +74,13 @@ class Study:
 
     def __init__(self, df: pd.DataFrame, settings: StudySettings, folder: Path | str, *,
                  ask: Optional[Callable[[dict], Optional[bool]]] = None,
-                 say: Callable[[str], None] = lambda text: None, resume: bool = False) -> None:
+                 say: Callable[[str], None] = lambda text: None, resume: bool = False,
+                 answers: Optional[dict[str, Optional[bool]]] = None, careful: bool = False,
+                 answered_by: str = "you") -> None:
+        """``ask`` is called with each open question of the data check. Or give ``answers``, by the
+        id of the question (True, False, or None for "not known"): a question without an entry
+        stops the study with ``OpenQuestions`` before anything is tried, unless ``careful``: then it
+        gets the careful choice, which the report shows."""
         self.s, self.folder, self.say = settings, Path(folder), say
         self.started = time.time()
         self.state: dict[str, Any] = {"drop": [], "formulas": {}, "also": [], "tune": False}
@@ -73,11 +88,19 @@ class Study:
         self.spent = 0.0          # seconds of an earlier, interrupted run
         self.batches = self.dry = 0
         self.report: Optional[dict[str, Any]] = None
+        self.ended = False        # the final test was started: no more ideas
+        self.answers, self.careful, self.answered_by = answers, careful, answered_by
         if self.folder.exists() and any(self.folder.iterdir()) and not resume:
             raise StudyError(f"{self.folder} is not empty. Choose another folder, or continue it with --resume")
         self.folder.mkdir(parents=True, exist_ok=True)
         saved = self._read_state() if resume else None
-        self._prepare(df, ask, saved)
+        try:
+            self._prepare(df, ask, saved)
+        except OpenQuestions:  # nothing was started, so nothing is left behind
+            (self.folder / "log.jsonl").unlink(missing_ok=True)
+            if not any(self.folder.iterdir()):
+                self.folder.rmdir()
+            raise
 
     # ---- before the first idea -----------------------------------------------------------
     def _prepare(self, df: pd.DataFrame, ask, saved: Optional[dict]) -> None:
@@ -110,10 +133,13 @@ class Study:
         self.transform = resolve_target_transform(self.paradigm, "auto", self.metric, self.profile)
 
         self.log("continued" if saved else "started", settings=asdict(s), rows=len(df))
-        self.check = check_data(df.drop(columns=s.drop), s.target, task=task, id_columns=s.id_columns,
-                                group_col=s.group_col if s.group_col not in s.drop else None,
-                                time_col=s.time_col if s.time_col not in s.drop else None,
-                                column_types=s.column_types, random_state=s.seed)
+        self.table = _fingerprint(df)
+        self.tested_before = saved.get("tested_before", 0) if saved else self._earlier_tests()
+        self.check = (saved or {}).get("check") or check_data(
+            df.drop(columns=s.drop), s.target, task=task, id_columns=s.id_columns,
+            group_col=s.group_col if s.group_col not in s.drop else None,
+            time_col=s.time_col if s.time_col not in s.drop else None,
+            column_types=s.column_types, random_state=s.seed)
         if saved:
             self.decisions, self.split = saved["decisions"], saved["split"]
         else:
@@ -122,7 +148,8 @@ class Study:
         self.X = df.drop(columns=[s.target] + self.removed)
         if self.X.shape[1] == 0:
             raise StudyError("No columns are left to learn from")
-        if saved and saved["fingerprint"] != self._fingerprint():
+        self.fingerprint = _fingerprint(pd.concat([self.X, self.y], axis=1))
+        if saved and saved["fingerprint"] != self.fingerprint:
             raise StudyError(f"{self.folder} was started with other data")
 
         self._lock_test(df)
@@ -130,11 +157,35 @@ class Study:
         if saved:
             for k in ("state", "tried", "batches", "dry", "spent"):
                 setattr(self, k, saved[k])
-        self.base = self._losses([self.state])[0]
+            self.ended = saved.get("ended", False)
+        base = self._saved_base(saved) if saved else None
+        self.base = self._losses([self.state])[0] if base is None else base
         if isinstance(self.base, str):
             raise StudyError(f"The table cannot be learned: {self.base}")
         self.noise = saved["noise"] if saved else self._placebo_noise()
         self._save_state()
+
+    def _earlier_tests(self) -> int:
+        """Finished studies of the same table next to this one. Whoever has read their reports knows
+        something about the locked rows, so the new test is no longer quite unseen (AG-14)."""
+        from ..rag.storage import read_json
+
+        n = 0
+        for path in self.folder.resolve().parent.glob("*/study.json"):
+            try:
+                n += (path.parent / "report.json").exists() and read_json(path).get("table") == self.table
+            except (OSError, ValueError, AttributeError):
+                continue
+        return n
+
+    def _saved_base(self, saved: dict) -> Optional[np.ndarray]:
+        """The losses that ideas are compared with, unless a crash left an older file."""
+        try:
+            base = np.load(self.folder / "base.npy", allow_pickle=False)
+        except (OSError, ValueError):
+            return None
+        same = len(base) == len(self.y_ideas) and saved.get("base") == float(np.nanmean(base))
+        return base if same else None
 
     def _placebo_noise(self) -> float:
         """Standard deviation of the gain (mean loss per row) of columns that mean nothing."""
@@ -148,6 +199,15 @@ class Study:
     def _decide(self, df: pd.DataFrame, ask) -> tuple[list[dict], dict]:
         """An answer for every warning of the data check: the user's, or else the careful one."""
         s, out = self.s, []
+        if self.answers is not None:
+            questions = self._questions()
+            unknown = set(self.answers) - {q["id"] for q in questions}
+            if unknown:
+                raise StudyError(f"There is no question {', '.join(sorted(unknown))}. Questions: "
+                                 + (", ".join(q["id"] for q in questions) or "none"))
+            left = [q for q in questions if q["id"] not in self.answers]
+            if left and not self.careful:
+                raise OpenQuestions(left)
         split = {"group_col": s.group_col, "time_col": s.time_col, "copies": False}
         chosen = bool(s.group_col or s.time_col)
         for f in self.check["findings"]:
@@ -195,10 +255,28 @@ class Study:
             self.log("decision", **d)
         return out, split
 
-    @staticmethod
-    def _answer(finding: dict, ask) -> tuple[Optional[bool], str]:
-        answer = ask(finding) if ask else None
-        return answer, "you" if answer is not None else "assumed"
+    def _questions(self) -> list[dict[str, Any]]:
+        """The questions that ``_decide`` will put to the user, with what each answer means."""
+        out, chosen = [], bool(self.s.group_col or self.s.time_col)
+        for f in self.check["findings"]:
+            split = f["kind"] in ("groups", "time")
+            if f["level"] != "warning" or f["kind"] == "copies" or not f["question"] or (split and chosen) or \
+                    (not split and set(f["columns"]) <= set(self.s.keep)):
+                continue
+            names = ", ".join(f["columns"])
+            yes, no = {"groups": (f"test on new values of {names}", "split the rows at random"),
+                       "time": (f"test on later rows, by {names}", "split the rows at random"),
+                       }.get(f["kind"], (f"keep {names}", f"leave out {names}"))
+            out.append({"id": f"{f['kind']}:{f['columns'][0]}", "finding": f["message"], "question": f["question"],
+                        "yes": yes, "no": no, "not_known": yes if split else no})
+        return out
+
+    def _answer(self, finding: dict, ask) -> tuple[Optional[bool], str]:
+        if self.answers is not None:
+            answer = self.answers.get(f"{finding['kind']}:{finding['columns'][0]}")
+        else:
+            answer = ask(finding) if ask else None
+        return answer, self.answered_by if answer is not None else "assumed"
 
     def _lock_test(self, df: pd.DataFrame) -> None:
         """The locked fifth: by time, by group, with copies together, or at random."""
@@ -355,6 +433,8 @@ class Study:
 
     def over(self) -> Optional[str]:
         """Why no further batch may start, or None (AG-8)."""
+        if self.ended:
+            return "the final test was already started"
         if self.batches >= self.s.max_batches:
             return f"{self.batches} batches were tried"
         if self.dry >= self.s.patience:
@@ -363,8 +443,27 @@ class Study:
             return "the time for ideas is used up"
         return None
 
+    def view(self, share_examples: bool = False) -> dict[str, Any]:
+        """The study as someone with ideas needs to see it: never anything about the locked rows
+        but their number (AG-13)."""
+        from .ideas import describe_table
+
+        sp = self.split
+        return {
+            "study": str(self.folder), "goal": self.s.goal, "target": self.s.target, "task": self.paradigm.value,
+            "metric": self.metric, "table": describe_table(self, share_examples),
+            "decisions": [{k: d[k] for k in ("finding", "action", "by")} for d in self.decisions],
+            "left_out": self.removed, "tested_before": self.tested_before,
+            "locked": {"rows": len(self._test), "split": f"latest rows by {sp['time_col']}" if sp["time_col"]
+                       else f"whole groups of {sp['group_col']}" if sp["group_col"] else "at random"},
+            "algorithms": self.algorithms, "kept": self.state, "tried": [outcome(r) for r in self.tried],
+            "left": {"batches": max(0, self.s.max_batches - self.batches), "ideas_per_batch": self.s.batch_size,
+                     "seconds": max(0, round(0.3 * 3600 * self.s.max_hours - self.seconds())), "over": self.over()}}
+
     def try_batch(self, actions: list[dict[str, Any]], source: str = "agent") -> list[dict[str, Any]]:
         """Measure up to ``batch_size`` proposals and keep those that clearly help."""
+        if self.ended:
+            raise StudyError("The final test was already started, so no more ideas can be tried")
         results, runnable = [], []
         for action in actions[: self.s.batch_size]:
             action = dict(action) if isinstance(action, dict) else action
@@ -539,16 +638,19 @@ class Study:
             fh.write(line + "\n")
 
     def _save_state(self) -> None:
-        from ..rag.storage import atomic_write_json
+        import io
 
+        from ..rag.storage import atomic_write_bytes, atomic_write_json
+
+        buffer = io.BytesIO()
+        np.save(buffer, self.base)
+        atomic_write_bytes(self.folder / "base.npy", buffer.getvalue())
         atomic_write_json(self.folder / "study.json", {
             "settings": asdict(self.s), "decisions": self.decisions, "split": self.split, "state": self.state,
-            "noise": self.noise, "tried": self.tried, "batches": self.batches, "dry": self.dry, "spent": round(self.seconds(), 1),
-            "rows": len(self.y), "fingerprint": self._fingerprint()})
-
-    def _fingerprint(self) -> str:
-        h = pd.util.hash_pandas_object(pd.concat([self.X.astype(str), self.y.astype(str)], axis=1), index=False)
-        return format(int(h.to_numpy("uint64").sum(dtype="uint64")), "x")
+            "noise": self.noise, "tried": self.tried, "batches": self.batches, "dry": self.dry,
+            "spent": round(self.seconds(), 1), "ended": self.ended, "rows": len(self.y), "check": self.check,
+            "base": float(np.nanmean(self.base)), "fingerprint": self.fingerprint, "table": self.table,
+            "tested_before": self.tested_before})
 
     def _read_state(self) -> dict:
         path = self.folder / "study.json"
@@ -565,6 +667,8 @@ class Study:
         from ..ray_backend.auto import refit_on
 
         ideas_seconds = self.seconds()
+        self.ended = True
+        self._save_state()
         changed = bool(self.state["drop"] or self.state["formulas"] or self.state["also"])
         budget = max(0.0, 3600 * self.s.max_hours - ideas_seconds)
         # Tuning as long as the ideas took, or longer if that was one of the ideas
@@ -595,6 +699,7 @@ class Study:
         self.report = {
             "kind": "agent", "goal": self.s.goal, "data": self.s.data, "target": self.s.target,
             "task": self.encoder.task_, "metric": self.metric, "rows": len(self.y),
+            "tested_before": self.tested_before,
             "check": self.check["findings"], "decisions": self.decisions, "split": self.split,
             "left_out": self.removed, "notes": notes or [], "experiments": self.tried, "kept": self.state,
             "test": test, "verdict": self._verdict(test, changed), "delivered": better,
@@ -678,6 +783,21 @@ class Study:
 
 
 # ---- helpers ------------------------------------------------------------------------------------------
+def _fingerprint(df: pd.DataFrame) -> str:
+    h = pd.util.hash_pandas_object(df.astype(str), index=False)
+    return format(int(h.to_numpy("uint64").sum(dtype="uint64")), "x")
+
+
+def outcome(r: dict[str, Any]) -> dict[str, Any]:
+    """One tried idea, for a program: an error change below 0 is better."""
+    out = {"idea": r["label"], "verdict": r["verdict"]}
+    if "gain_pct" in r:
+        out.update(error_change_pct=-r["gain_pct"], standard_errors=-r["z"])
+    if r.get("note"):
+        out["note"] = r["note"]
+    return out
+
+
 def gain_z(base: np.ndarray, new: np.ndarray, units: np.ndarray, noise: float = 0.0) -> float:
     """Mean gain per row in standard errors. Rows of one unit (a person, a period) are not
     independent, so the error is counted over units. ``noise``: what a meaningless column does."""
