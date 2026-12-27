@@ -123,6 +123,8 @@ class FrontDoor:
         q, text = self.current, str(text).strip()
         if q is None:
             return ""
+        if q.key == "task":                                # free text, not a choice
+            return self._take(q, "" if text.lower().rstrip(".!") in UNSURE | NO else text)
         low = text.lower().rstrip(".!")
         if low in UNSURE | {"you decide", "you choose", "your choice", "up to you", "whatever", "either"}:
             if q.default is None:
@@ -328,8 +330,11 @@ class FrontDoor:
         return out + self._ask_worth()
 
     def _ask_worth(self) -> list[Question]:
-        """Advice before training (AG-20)."""
-        out = [Question("advice", "Shall I first find out whether fine-tuning is worth it? I compare a small trial training "
+        """What the model is for, and advice before training (AG-20)."""
+        out = [Question("task", "In one sentence: what shall the model do? It goes into the prompt and helps small models a lot, "
+                        "for example: Write the SQL query that answers the question for this table.", default="",
+                        note="Enter to leave it out"),
+               Question("advice", "Shall I first find out whether fine-tuning is worth it? I compare a small trial training "
                         "with a good prompt and with methods that need no language model, on questions that none of them has "
                         "seen. It takes up to an hour; a full training can take many without a GPU.",
                         [(True, "yes"), (False, "no, train right away")], True, "Enter for yes")]
@@ -470,6 +475,7 @@ class FrontDoor:
                 found = {}
             if (found.get("prompt"), found.get("answer")) != (prompt, answer):
                 flags = ["--prompt-col", prompt, "--answer-col", answer]
+        flags += ["--system", self.answers["task"]] if self.answers.get("task") else []
         flags += (["--seed", str(self.seed)] if self.seed else []) + self._common()
         data = str(self.look.data)
         if self.answers.get("advice"):
@@ -561,7 +567,7 @@ class FrontDoor:
         return {"kind": self.kind, "tool": tool[0], "then": tool[1], "arguments": given[self.kind], "questions": [
             {"ask": q.text, "options": [{"means": text, "arguments": _argument(q.key, value)} for value, text in q.options]}
             if q.options else {"ask": q.text, "usual": _argument(q.key, q.default),
-                               "note": "put the user's number in place of the usual one"} for q in questions]}
+                               "note": "put the user's " + ("sentence" if q.key == "task" else "number") + " in place of the usual one"} for q in questions]}
 
 
 # ---- helpers ------------------------------------------------------------------------------------------
@@ -601,6 +607,8 @@ def _argument(key: str, value: Any) -> dict[str, Any]:
         return {"tool": "recommend_study"} if value else {}
     if key == "rag_study":
         return {"tool": "rag_study"} if value else {}
+    if key == "task":
+        return {"system": "the sentence; write it yourself from the examples if the user has none"}
     if key == "advice":
         return {} if value else {"tool": "finetune_check"}
     if key == "learn":

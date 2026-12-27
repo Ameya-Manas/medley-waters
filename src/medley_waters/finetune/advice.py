@@ -34,6 +34,7 @@ PROMPT_SHARE = .4                                 # of the time, for the answers
 STRONGER_QUESTIONS = 40
 POOR, LITTLE = .5, .15                            # nothing works: below the first, and hardly above the most common answer
 REWRITING = .7                                    # answers that share so many words with their questions correct them
+EXACT = .2                                        # when a way gets this part exactly right, exact match decides
 CLOSE = .03                                       # a cheaper way may be this much worse
 WEIGHT = 10 ** .5                                 # of the features: larger means less regularisation
 ANSWERS, ADVICE = "answers.jsonl", "advice.json"
@@ -228,6 +229,10 @@ def score_all(answers: dict[str, list[str]], judge: list[Example], metric: Optio
             scores[name]["json"] = np.array([json_score(a, e.answer) for a, e in zip(texts, judge)])
         if primary == "right_changes":
             scores[name][primary] = np.array([right_changes(question_of(e), a, e.answer) for a, e in zip(texts, judge)])
+    # Shared words and shared fields reach 0.9 for answers that are still wrong, such as an SQL query with
+    # one wrong column. Where a way gets a fair part exactly right, that is what counts.
+    if not metric and max(float(v["exact_match"].mean()) for k, v in scores.items() if k != STRONGER) >= EXACT:
+        primary = "exact_match"
     groups = [e.group() for e in judge]
 
     def against(a: str, b: str) -> Optional[dict[str, Any]]:
@@ -247,7 +252,7 @@ WAYS = {COMMON: "always the most common answer", NEAREST: "the answer of the mos
         STRONGER: "{stronger} with the same good prompt"}
 
 
-def decide(scores: dict[str, Any], found: dict[str, Any], trial: dict[str, Any], full: dict[str, Any], n_learned: int
+def decide(scores: dict[str, Any], found: dict[str, Any], trial: dict[str, Any], full: dict[str, Any]
            ) -> dict[str, Any]:
     """Which way to take: the cheapest one that comes close to the best. `scores` is what `score_all` returned."""
     m, against = scores["means"], scores["against"]
@@ -284,7 +289,8 @@ def decide(scores: dict[str, Any], found: dict[str, Any], trial: dict[str, Any],
                 f"Your answers are {found['different_answers']} classes, and a plain classifier does as well as the language "
                 "model or better. Train one: it takes minutes and answers thousands of questions per second."}
     if way == TRIED:
-        choice, text = "finetune", (f"Fine-tuning is worth it: after only {trial['examples']} examples it beats a good prompt.")
+        choice, text = "finetune", (f"Fine-tuning is {'' if sure else 'probably '}worth it: after a trial on {trial['examples']} examples the model "
+                                      "does better than with a good prompt.")
         reasons.append(f"Training on all {full['examples']:,} examples takes up to about {hours} on this machine"
                        + (", and more examples usually help further." if more else "."))
     else:
@@ -334,7 +340,7 @@ def advise(data: Any, *, out: Optional[str | Path] = None, llm: Any = None, tria
             Progress(folder, started).write("evaluate", f"Asking {llm.name} with the same prompt")
         answers[STRONGER] = ask_stronger(llm, recipe, judge[:STRONGER_QUESTIONS], job["generation"]["max_new_tokens"])
     scores = score_all(answers, judge, s.metric, s.seed)
-    verdict = decide(scores, found, job["trial"], job["full_training"], len(parts["train"]))
+    verdict = decide(scores, found, job["trial"], job["full_training"])
     result = {
         "kind": "finetune-advice", "folder": str(folder), "data": prepared["data"]["source"], "model": s.model,
         "stronger_model": getattr(llm, "name", None), "examples": found, "learned_from": len(parts["train"]),
@@ -391,10 +397,16 @@ def describe(r: dict[str, Any]) -> str:
     lines += [f"           {w:<{width}}  {v:.2f}" for w, v in ways]
     if r["trial"].get("skipped"):
         lines.append(f"           No trial training: {r['trial']['skipped']}")
+    if not r["sure"]:
+        lines.append("           Some of these are closer together than chance allows to tell apart.")
     lines += [f"Advice:    {r['advice']}"] + [f"           {t}" for t in r["reasons"]]
     if r["command"]:
         lines.append(f"Next:      {in_words(r['command'])}")
-    lines.append(f"The prompt is ready to use: mw finetune predict {r['prompt']} new_questions.csv")
+    use = f"mw finetune predict {r['prompt']} new_questions.csv"
+    if r["choice"] == "prompt":
+        lines.append(f"Next:      {use}")
+    elif r["choice"] != "none":
+        lines.append(f"Without training you can also use the good prompt: {use}")
     lines.append(f"All answers side by side: {r['answers_side_by_side']}")
     return "\n".join(lines)
 

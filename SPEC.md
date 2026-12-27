@@ -1576,14 +1576,25 @@ Measurements and alternatives: [docs/finetune-advice-how-it-works.md](docs/finet
 - **FT-43 Held out.** `mw finetune advise DATA` splits as `train` does and MUST NOT look at the test questions of
   `train`. Of the rest, up to 100 questions (at most a quarter) decide and up to 30 stop the trial early; all rows of one
   question stay together. Everything else is there to learn from.
-- **FT-44 Contestants.** Always the most common answer; the answer of the most similar example; a logistic regression on
+- **FT-44 Contestants.** Always the most common answer; the question itself, unchanged; the answer of the most similar example; a logistic regression on
   words and meaning, when the answers are classes; the model with the instruction alone and with the good prompt; the model
   after a trial training on up to 200 examples; with `--llm`, a stronger model with the same good prompt on up to 40 questions. All
-  answer the same questions. Scores are those of FT-21; for JSON answers the `json` score of FT-32 decides.
+  answer the same questions. Exact match decides as soon as one way (the stronger model aside) gets 20% exactly right. Otherwise
+  scores are those of FT-21; for JSON answers the `json` score of FT-32 decides, and for answers
+  that repeat most of the question (corrections) the overlap of the changes made with the changes wanted.
 - **FT-45 Time.** `--max-hours` (1) holds for the whole comparison. The good prompt decides how many questions there is
   time for (at least 30), then the measured speed decides the size of the trial. With time for fewer than 50 examples there is no
   trial and the advice says so. `--no-trial` skips it.
-- **FT-46 Verdict.** VERDICT_TODO
+- **FT-46 Verdict.** By plain rules, in this order:
+  1. The best way scores below 0.5 and less than 0.15 above the most common answer: `none`. Nothing learned the task; the advice
+     names document search, a stronger model and missing information as the three things to look at.
+  2. The answers are classes and the classifier or the most similar example is within 0.03 of the best: `classifier` (`mw train`).
+  3. The good prompt is within 0.03 of the best: `prompt`. If the trial is as close and saw at most half of the examples, the
+     advice says that a full training may get ahead, and how long it takes here.
+  4. Otherwise: `finetune`, with the estimated time for all examples.
+
+  A cheaper way always wins a close race. `sure` is true only when the way taken is clearly better (FT-22) than all others,
+  and fewer than 30 deciding questions are called too few.
 - **FT-47 Result.** The folder holds `advice.json`, `answers.jsonl` (all answers side by side), `progress.jsonl` and `prompt/`. The
   result names the exact `mw` command that goes on, or none when a person has to act first. A stronger
   model is used only when named; an online one receives the questions it answers and their similar examples, and the command says so
@@ -1699,7 +1710,7 @@ code decides. The ideas are labelled experimental: on 10 public tables they impr
   study. Options for tables only are named as unused elsewhere.
 - **AG-19 For an assistant.** The MCP tool `inspect_data` returns the same: the kinds, whether it is sure, the next tool, the known arguments,
   and the questions for the user with the arguments that each answer stands for. It obeys P-4.
-- **AG-20 Advice before training.** For fine-tuning the front door offers `mw finetune advise` (FT-43 to FT-47) first; Enter takes it. A
+- **AG-20 Advice before training.** For fine-tuning the front door offers `mw finetune advise` (FT-43 to FT-47) first; Enter takes it. Before that it asks for one sentence about the task, for the prompt (`--system`); Enter leaves it out. A
   language model that is there may answer some of the questions too: a yes is the usual answer for one on this machine, a no for an
   online one, and the question says what is sent. After the advice it offers the command that the advice names; without anybody to ask it runs it.
 

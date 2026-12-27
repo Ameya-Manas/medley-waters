@@ -106,6 +106,41 @@ def test_ft44_without_a_language_model():
     assert "classifier" not in advice.plain_rivals(recipe.Recipe(free), free, free[:3])
 
 
+# ---- FT-46: the verdict -----------------------------------------------------------------------------
+def verdict(kind="text", seen=100, n=100, **right):
+    """What the rules say when each way gets this part of n questions right."""
+    judge = [pair(f"q {i}", f"a{i}", i) for i in range(n)]
+    answers = {way: [f"a{i}" if i < share * n else "?" for i in range(n)] for way, share in {
+        "common": 0, "echo": 0, "nearest": 0, "instruction": 0, **right}.items()}
+    found = {"kind": kind, "different_answers": 5}
+    ran = {"examples": seen} if "trial" in right else {"skipped": "no time"}
+    return advice.decide(advice.score_all(answers, judge, None, 0), found, ran, {"examples": 400, "seconds": 7200})
+
+
+@pytest.mark.parametrize("ways, kind, choice", [
+    ({"prompt": .3, "trial": .6}, "text", "finetune"),
+    ({"prompt": .6, "trial": .4}, "text", "prompt"),
+    ({"prompt": .6, "trial": .62}, "text", "prompt"),                                # close: the cheaper way
+    ({"prompt": .6, "trial": .6, "classifier": .58}, "classes", "classifier"),
+    ({"prompt": .6, "trial": .8, "classifier": .5}, "classes", "finetune"),
+    ({"prompt": .5, "trial": .4, "nearest": .7}, "text", "prompt"),                  # a copy is no way for free text
+    ({"prompt": .02, "trial": .05}, "text", "none"),
+    ({"prompt": .4, "trial": .4, "classifier": .4, "common": .35}, "classes", "none"),
+    ({"prompt": .6}, "text", "prompt"),
+])
+def test_ft46_the_cheapest_way_that_comes_close(ways, kind, choice):
+    assert verdict(kind, **ways)["choice"] == choice
+
+
+def test_ft46_the_reasons_say_what_is_open():
+    assert "2 h" in " ".join(verdict(prompt=.6, trial=.6)["reasons"])                # a full training may get ahead
+    assert "too few" in verdict(n=20, prompt=.3, trial=.9)["reasons"][0]
+    assert "rag index" in verdict(prompt=0, trial=.05)["reasons"][0]
+    assert "too hard for this small one" in " ".join(verdict(prompt=0, trial=.05, stronger=.6)["reasons"])
+    assert verdict(prompt=.3, trial=.9)["sure"] and not verdict(prompt=.6, trial=.62)["sure"]
+    assert "Without a trial" in verdict(prompt=.6)["advice"]
+
+
 # ---- FT-43 to FT-47: the whole path ----------------------------------------------------------------
 class Oracle:
     """A stronger model that is always right."""
@@ -180,4 +215,9 @@ def test_ft44_corrections_are_judged_by_their_changes():
     assert advice.right_changes(asked, asked, asked) == 1.0
     judge = [pair(f"{asked} {i}", f"{wanted} {i}", i) for i in range(12)]
     s = advice.score_all({"echo": [e.context[-1]["content"] for e in judge]}, judge, None, 0)
+    good = [json.dumps({"team": "a", "code": str(i)}) for i in range(12)]
+    asks = [pair(f"q {i}", a, i) for i, a in enumerate(good)]
+    close = [json.dumps({"team": "a", "code": "x"})] * 12
+    assert advice.score_all({"prompt": close}, asks, None, 0)["metric"] == "json"
+    assert advice.score_all({"prompt": close, "trial": good[:6] + close[6:]}, asks, None, 0)["metric"] == "exact_match"
     assert s["metric"] == "right_changes" and s["means"]["echo"] == 0.0 and s["all"]["echo"]["word_f1"] > .8

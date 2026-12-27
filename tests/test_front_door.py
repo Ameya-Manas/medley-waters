@@ -330,9 +330,9 @@ def test_ag18_a_conversation_to_the_end(tmp_path, monkeypatch, capsys):
 
 def test_ag18_training_a_language_model_asks_twice(tmp_path, monkeypatch, capsys):
     pairs(question="customer_wrote", answer="we_replied").to_csv(tmp_path / "mail.csv", index=False)
-    code, ran = run(monkeypatch, tmp_path / "mail.csv", "--kind", "finetune", replies=["a style", "1", "no", "yes", "no"])
+    code, ran = run(monkeypatch, tmp_path / "mail.csv", "--kind", "finetune", replies=["a style", "1", "Reply to the customer?", "no", "yes", "no"])
     assert code == 0 and [c[1] for c in ran] == ["check"]
-    assert ran[0][3:] == ["--prompt-col", "customer_wrote", "--answer-col", "we_replied"]
+    assert ran[0][3:] == ["--prompt-col", "customer_wrote", "--answer-col", "we_replied", "--system", "Reply to the customer?"]
 
 
 def advises(monkeypatch, command):
@@ -346,11 +346,11 @@ def test_ag20_advice_before_training(tmp_path, monkeypatch, capsys):
     pairs().to_csv(tmp_path / "qa.csv", index=False)
     monkeypatch.chdir(tmp_path)
     advises(monkeypatch, ["finetune", "train", "qa.csv"])
-    code, ran = run(monkeypatch, tmp_path / "qa.csv", "--kind", "finetune", "--llm", "none", replies=["", "", "yes", "no"])
+    code, ran = run(monkeypatch, tmp_path / "qa.csv", "--kind", "finetune", "--llm", "none", replies=["", "", "", "yes", "no"])
     out = capsys.readouterr().out
     assert code == 0 and [c[1] for c in ran] == ["advise"] and "Shall I go on with mw finetune train qa.csv" in out
     advises(monkeypatch, None)                                                  # the prompt is enough: nothing left to run
-    code, ran = run(monkeypatch, tmp_path / "qa.csv", "--kind", "finetune", "--llm", "none", replies=["", "", "yes"])
+    code, ran = run(monkeypatch, tmp_path / "qa.csv", "--kind", "finetune", "--llm", "none", replies=["", "", "", "yes"])
     assert code == 0 and [c[1] for c in ran] == ["advise"]
 
 
@@ -358,7 +358,7 @@ def test_ag20_advice_before_training(tmp_path, monkeypatch, capsys):
 def test_ag20_a_stronger_model_answers_only_after_a_yes(tmp_path, provider, usual):
     pairs().to_csv(tmp_path / "qa.csv", index=False)
     door = agent.FrontDoor(agent.look(tmp_path / "qa.csv"), Said({}, provider), kind="finetune", llm_name=provider)
-    for _ in range(2):
+    for _ in range(3):
         door.question()
         door.answer("")
     assert ("sent there" in door.question()) is not usual and door.current.default is usual
