@@ -41,7 +41,8 @@ rec.similar("1193")
 rec.save("mw-models/movies"); rec = recommend.load("mw-models/movies")
 ```
 
-From an AI agent: `mw mcp` exposes `recommend_train` (a background job) and `recommend`.
+From an AI agent: `mw mcp` exposes `recommend_train` and `recommend_study` (background jobs) and `recommend`.
+For a score on events that nothing was chosen on: [`mw recommend study`](recommend-study-how-it-works.md).
 
 ## 2. From a log file to a matrix
 

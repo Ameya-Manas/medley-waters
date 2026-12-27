@@ -24,7 +24,7 @@ from medley_waters.mcp_server.jobs import JobManager  # noqa: E402
 FAST_RAG = {"embedding.model": "hashing", "retrieval.reranker": None, "llm.provider": "extractive"}
 EXPECTED_TOOLS = {"workspace_info", "rag_search", "rag_ask", "rag_index_info", "rag_index",
                   "list_algorithms", "inspect_data", "check_data", "train_model", "predict", "explain", "list_models",
-                  "model_info", "job_status", "list_jobs", "cancel_job", "recommend_train", "recommend",
+                  "model_info", "job_status", "list_jobs", "cancel_job", "recommend_train", "recommend_study", "recommend",
                   "finetune_check", "finetune_train", "finetune_predict",
                   "study_start", "study_try", "study_finish", "study_info"}
 
@@ -325,6 +325,20 @@ def test_ag13_a_study_through_the_tools(server, root, tmp_path_factory):
     for tool, more in (("study_try", {"ideas": [{"do": "tune"}]}), ("study_finish", {})):
         r = call(server, tool, {"study": "foreign", **more})
         assert r.is_error and "outside" in r.content[0].text
+
+
+def test_u35_a_recommendation_study_through_the_tool(server, root):
+    from test_recommend_study import events
+
+    events().to_csv(root / "events.csv", index=False)
+    args = {"interactions": "events.csv", "neural": "off", "max_hours": 0.02, "out": "mw-models/events-study"}
+    r = call(server, "recommend_study", {**args, "interactions": "../events.csv"})
+    assert r.is_error and "outside" in r.content[0].text
+    end = done(server, ok(call(server, "recommend_study", {**args, "ideas": [{"algorithm": "ease", "params": {"reg": 50}}]})))
+    assert end["settings_tried"] and end["test"]["users"] >= 100 and end["verdict"] and end["command"].startswith("mw recommend")
+    assert ok(call(server, "recommend", {"model": "events-study", "user": "u1", "k": 3}))
+    assert any(m["name"] == "events-study" and m["verdict"] == end["verdict"] for m in ok(call(server, "list_models")))
+    assert call(server, "predict", {"model": "events-study", "data": "events.csv"}).is_error
 
 
 @pytest.mark.parametrize("mode", ["auto", "legacy"])  # protocols since 2026-07-28, and before

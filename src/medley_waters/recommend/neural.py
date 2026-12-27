@@ -129,6 +129,7 @@ class TwoTower(RecModel):
         coo = Xb.tocoo()
         pu, pi = coo.row.astype(np.int64), coo.col.astype(np.int64)
         counts = np.asarray(Xb.sum(axis=1)).ravel()
+        self.has_user = counts > 0
         pop = np.asarray(Xb.sum(axis=0)).ravel() + 1.0
         logq = torch.as_tensor(np.log(pop / pop.sum()), dtype=torch.float32, device=dev)
         has = torch.as_tensor(pop > 1.0, dtype=torch.float32, device=dev)
@@ -193,6 +194,8 @@ class TwoTower(RecModel):
             hist = torch.as_tensor(np.asarray(Hb @ self.hist_id) / n)
             hf = torch.as_tensor(np.asarray(Hb @ self.IF) / n) if self.IF is not None else None
             known = users >= 0
+            if self.recent < 1:  # users without recent events have no trained vector
+                known &= self.has_user[users]
             uid = np.zeros((H.shape[0], self.hist_id.shape[1]), np.float32)
             uid[known] = self.user_id[users[known]]
             uf = None

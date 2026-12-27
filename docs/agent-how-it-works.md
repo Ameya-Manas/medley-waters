@@ -195,8 +195,9 @@ Not measured: tables with hidden column names, larger open models, more than two
 
 ## 7. What it cannot do yet
 
-- Ideas are tried only for tables with one target, regression or classification, that fit in memory. For recommendations,
-  documents and fine-tuning it finds the settings and runs the plain command, without trying to beat it.
+- Ideas of a language model are tried only for tables with one target, regression or classification, that fit in memory.
+  For recommendations there is [a study without a language model](recommend-study-how-it-works.md). For documents and
+  fine-tuning it finds the settings and runs the plain command, without trying to beat it.
 - New columns come from one row at a time. "Average of this customer's last five orders" needs other rows and is
   not on the menu.
 - A single locked test has luck of its own. On small tables its interval is wide, and the report shows it.
@@ -274,7 +275,7 @@ which one fits:
 | You have | You can | It runs |
 |---|---|---|
 | a table with one row per case (houses, customers, tests) | predict a column | the study of this page |
-| a list of who bought, watched or rated what | recommend items to people | `mw recommend train` |
+| a list of who bought, watched or rated what | recommend items to people | `mw recommend study`, or `mw recommend train` |
 | a folder of documents, or a table of texts | ask questions, and get answers with their sources | `mw rag index`, then `mw rag ask` |
 | questions with answers, conversations | teach a small language model to answer like that | `mw finetune check`, then `mw finetune train` |
 
@@ -290,8 +291,10 @@ From which rating on did somebody like it? It goes from 1 to 5.
 This is the plan to recommend items to people:
   - Learn from who (customer_id) had what (product_id), and compare several methods with simply recommending what is popular
   - Liked means rating of 3.5 or more
-  - Test on the latest events, with lists of 5
-  - Run: mw recommend train orders.csv --user-col customer_id --item-col product_id ...
+  - Lock the latest fifth of the events away, learn and compare on the earlier ones, also with other settings,
+    and score the result once on the locked ones
+  - Lists of 5
+  - Run: mw recommend study orders.csv --user-col customer_id --item-col product_id ...
 
 Shall I start? (yes, no, or what to build instead: train, rag, finetune)
 ```
@@ -304,7 +307,8 @@ thing people sent us" (a column). With numbers it was unreliable and once made o
 **What it asks.** Only what the data cannot tell, one question at a time, and Enter always takes the usual choice:
 
 - *Recommendations:* may something be recommended again (yes for groceries, no for films)? From which rating on did
-  somebody like it? Is it for the coming weeks or for the very next step? How many will be seen at once?
+  somebody like it? Is it for the coming weeks or for the very next step? How many will be seen at once? Shall it take
+  longer, for [a score that can be trusted and more settings](recommend-study-how-it-works.md)?
 - *Documents:* may the passages go to an online model (only if you have chosen one; Enter means no)? Shall search models for many
   languages be used (only if the texts are not English)? Shall pictures of the pages be searched (only if PDF files
   hold no text)? After indexing it asks for a question whose answer you know. That is the quickest test there is.

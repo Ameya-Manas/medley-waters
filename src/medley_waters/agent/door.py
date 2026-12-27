@@ -72,6 +72,7 @@ class FrontDoor:
         self.current: Optional[Question] = None
         self._frame: Optional[pd.DataFrame] = None
         self._sample: Optional[dict[str, Any]] = None
+        self._study: Optional[bool] = None                 # can these events have a study?
         said, seen = kind_from_words(goal), look.kind if look.sure else None
         if said is not None and said not in {g.kind for g in look.guesses}:
             said = seen = None                             # their words and their data disagree: ask
@@ -220,8 +221,21 @@ class FrontDoor:
             out.append(Question("moment", "When will you use the recommendations?", [
                 ("time", "for the coming days or weeks, such as a newsletter or a home page"),
                 ("last", "for the very next step, such as what to play or show after this")], "time", "Enter for 1"))
+            if self.answers.get("moment") == "time" and self._can_study():
+                out.append(Question("study", "Shall I check the result on the latest events, which stay locked away until "
+                                    "the end, and try more settings? You then know what the recommendations are really "
+                                    "worth. It takes about three times as long.",
+                                    [(True, "yes"), (False, "no, only compare the usual methods once")], True, "Enter for yes"))
         out.append(Question("k", "How many will a person see at once?", default=10, note="Enter for 10"))
         return out
+
+    def _can_study(self) -> bool:
+        if self._study is None:
+            from ..recommend.study import why_not
+
+            self._study = why_not(self.look.data, user_col=self._known("user_col"), item_col=self._known("item_col"),
+                                  time_col=self._known("time_col")) is None
+        return self._study
 
     def _rating(self) -> Optional[tuple[str, float, float, float]]:
         from ..recommend.data import default_threshold, detect_feedback
@@ -343,7 +357,7 @@ class FrontDoor:
 
     def _recommend(self) -> list[list[str]]:
         s, a = self.look.guess("recommend").settings, self.answers
-        cmd = ["recommend", "train", str(self.look.data), "--user-col", self._known("user_col"),
+        cmd = ["recommend", "study" if a.get("study") else "train", str(self.look.data), "--user-col", self._known("user_col"),
                "--item-col", self._known("item_col")]
         for flag, key in (("--rating-col", "rating_col"), ("--time-col", "time_col"), ("--items", "items"),
                           ("--users", "users")):
@@ -420,8 +434,13 @@ class FrontDoor:
                 if s.get(side):
                     lines.append(f"Use what {Path(s[side]).name} says about the {side}")
             last = a.get("moment") == "last"
-            lines.append("Test on " + ("the last thing that each person had" if last else "the latest events" if
-                         s.get("time_col") else "a random part of the events") + f", with lists of {int(a.get('k') or 10)}")
+            if a.get("study"):
+                lines.append("Lock the latest fifth of the events away, learn and compare on the earlier ones, also with "
+                             "other settings, and score the result once on the locked ones")
+            else:
+                lines.append("Test on " + ("the last thing that each person had" if last else "the latest events" if
+                             s.get("time_col") else "a random part of the events"))
+            lines.append(f"Lists of {int(a.get('k') or 10)}")
         elif self.kind == "rag":
             lines.append(f"Cut the texts into passages and make them searchable by words and by meaning, in {self.index}")
             if a.get("multilingual"):
@@ -455,7 +474,8 @@ class FrontDoor:
                      "user_col", "item_col", "rating_col", "time_col", "items", "users") if known.get(k)}},
                  "rag": {"documents": [self.look.path]},
                  "finetune": {"data": data, **{k: known[k] for k in ("prompt_col", "answer_col") if known.get(k)}}}
-        tool = {"recommend": ("recommend_train", "recommend"), "rag": ("rag_index", "rag_search or rag_ask"),
+        better = " (with times in the data, recommend_study instead: more settings, and a score that can be trusted)"
+        tool = {"recommend": ("recommend_train", "recommend" + (better if known.get("time_col") else "")), "rag": ("rag_index", "rag_search or rag_ask"),
                 "finetune": ("finetune_check", "finetune_train, if the user agrees to the time it takes")}[self.kind]
         questions = getattr(self, f"_ask_{self.kind}")()
         return {"kind": self.kind, "tool": tool[0], "then": tool[1], "arguments": given[self.kind], "questions": [
@@ -497,6 +517,8 @@ def _argument(key: str, value: Any) -> dict[str, Any]:
         return {"split": "last"} if value == "last" else {}
     if key == "multilingual":
         return dict(zip(("embedder", "reranker"), MULTILINGUAL)) if value else {}
+    if key == "study":
+        return {"tool": "recommend_study"} if value else {}
     if key == "learn":
         return {} if value == "skill" else {"instead": "inspect_data with kind='rag'"}
     return {key: value} if value not in (False, "auto") else {}

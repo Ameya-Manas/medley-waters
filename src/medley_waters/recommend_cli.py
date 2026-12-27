@@ -31,6 +31,47 @@ def _print_frame(df, max_width: int = 60) -> None:
         print(df.to_string(index=False))
 
 
+def _configs(text: Optional[str], weights: bool = False) -> Optional[list[tuple]]:
+    """``[["ease", {"reg": 2000}], ["als", {}]]`` as pairs, or with a weight as a third part."""
+    if not text:
+        return None
+    value = json.loads(text)
+    if not isinstance(value, list) or not all(isinstance(c, list) and len(c) in ((2, 3) if weights else (2,))
+                                              and isinstance(c[0], str) and isinstance(c[1], dict)
+                                              and all(isinstance(w, (int, float)) for w in c[2:]) for c in value):
+        raise ValueError('Give a JSON list of algorithms with settings, such as [["ease", {"reg": 2000}], ["als", {}]]')
+    return [tuple(c) for c in value]
+
+
+def cmd_study(args) -> int:
+    from .cli import _init_ray
+    from .recommend.study import StudyError, StudySettings, run_study, summary
+
+    _init_ray(args.ray_address, args.verbose)
+    ideas = [{"algorithm": a, "params": p} for a, p in _configs(args.try_) or []]
+    stem = Path(str(args.interactions).rstrip("/\\")).stem.split("*")[0] or "interactions"
+    out = args.out or f"mw-models/{_slug(stem)}-study-{time.strftime('%Y%m%d-%H%M%S')}"
+    fields = ("items", "users", "user_col", "item_col", "rating_col", "time_col", "item_id_col", "user_id_col",
+              "positive_threshold", "repeats", "k", "neural", "device", "max_hours", "seed")
+    s = StudySettings(data=args.interactions, metric=args.metric or f"ndcg@{args.k}", ideas=ideas,
+                      **{f: getattr(args, f) for f in fields})
+    try:
+        r = run_study(args.interactions, folder=out, settings=s,
+                      say=(lambda text: None) if args.json or args.quiet else (lambda text: print(text, flush=True)))
+    except StudyError as exc:
+        from .cli import CLIError
+
+        raise CLIError(str(exc)) from exc
+    if args.json:
+        print(json.dumps({**r, "report": str(Path(out) / "report.md")}, default=str))
+        return 0
+    print("\n" + "\n".join(summary(r)))
+    print(f"\nThe report, with every setting that was tried: {Path(out) / 'report.md'}")
+    print(f"The recommender, trained on all events: {Path(out) / 'model'}")
+    print(f"  mw recommend predict {Path(out) / 'model'} --all-users -o recommendations.csv")
+    return 0
+
+
 def cmd_train(args) -> int:
     from .cli import _init_ray
     from .recommend import train_recommender
@@ -43,7 +84,8 @@ def cmd_train(args) -> int:
         item_col=args.item_col, rating_col=args.rating_col, time_col=args.time_col,
         item_id_col=args.item_id_col, user_id_col=args.user_id_col, feedback=args.feedback,
         positive_threshold=args.positive_threshold, algorithm=args.algorithm,
-        candidates=_list(args.candidates) or None, params=params, k=args.k, metric=args.metric,
+        candidates=_list(args.candidates) or None, params=params, configs=_configs(args.configs, weights=True),
+        k=args.k, metric=args.metric,
         split=args.split, test_size=args.test_size, tune=args.tune, item_text=args.item_text,
         neural=args.neural, repeats=args.repeats, stage2=args.stage2, genre_col=args.genre_col,
         item_text_model=args.item_text_model,
@@ -84,7 +126,7 @@ def cmd_train(args) -> int:
     if st:
         est = st["estimates"]
         parts = [f"{x} {est[x].get(r['metric'], 0):.4f}" for x in ("blend", "ranker") if est.get(x)]
-        print(f"Second stage (cross-fitted {r['metric']}): {', '.join(parts)}; best single "
+        print(f"Second stage ({r['metric']}, {est['how']}): {', '.join(parts)}; best single "
               f"{est['best_single']['algorithm']} {est['best_single'].get(r['metric'], 0):.4f}; "
               f"chosen: {st['chosen']}")
     if r.get("rerank_tradeoff"):
@@ -108,6 +150,9 @@ def cmd_train(args) -> int:
     print(f"  mw recommend predict {out} --user {some_user}")
     print(f"  mw recommend predict {out} --all-users -o recommendations.csv")
     print(f"  mw recommend similar {out} {rec.item_ids[0]}")
+    if v.get("scheme", "").startswith("time") and len(r["leaderboard"]) > 1:
+        print(f"The method was chosen on the same events that gave its score, so that may be a little too good. "
+              f"For a score from events that nothing was chosen on, and more settings: mw recommend study {args.interactions}")
     print(f"  mw recommend serve {out}")
     return 0
 
@@ -275,6 +320,9 @@ def add_recommend_parser(sub) -> None:
                         "bpr, two_tower, sasrec")
     t.add_argument("--candidates", help="comma-separated algorithms for auto mode")
     t.add_argument("--params", help='JSON hyperparameters for --algorithm, e.g. \'{"factors": 128}\'')
+    t.add_argument("--configs", help='compare exactly these settings, as JSON: \'[["ease", {"reg": 2000}], '
+                                     '["als", {"recent": 0.5}]]\' (recent: learn from the latest share of events). With a '
+                                     'weight in each, such as ["als", {}, 0.3], the result is that blend')
     t.add_argument("-k", type=int, default=10, help="list length to evaluate (default 10)")
     t.add_argument("--metric", default="ndcg@10",
                    help="selection metric: ndcg, recall, precision, hit_rate, coverage @K (default ndcg@10)")
@@ -310,6 +358,36 @@ def add_recommend_parser(sub) -> None:
     t.add_argument("--json", action="store_true", help="print the report as one JSON object")
     t.add_argument("-q", "--quiet", action="store_true")
     t.set_defaults(func=cmd_train)
+
+    y = rs.add_parser("study", help="train with a score that you can trust, and try more settings",
+                      description="Cuts the events in three by time: the oldest for learning, the middle ones for "
+                                  "comparing methods and settings, and the latest fifth is scored once, at the end. "
+                                  "Shows what plain mw recommend train is really worth, and saves the better "
+                                  "recommender, trained on all events. Needs a time column.")
+    y.add_argument("interactions", help="file, folder or glob: one row per user-item event, with its time")
+    y.add_argument("--items", help="optional item file")
+    y.add_argument("--users", help="optional user file")
+    for flag, text in (("--user-col", "user id column"), ("--item-col", "item id column"),
+                       ("--rating-col", "rating, click or count column; 'none' = each row is one event"),
+                       ("--time-col", "time column")):
+        y.add_argument(flag, help=f"{text} (default: detected by name)")
+    y.add_argument("--item-id-col", help="id column of the item file")
+    y.add_argument("--user-id-col", help="id column of the user file")
+    y.add_argument("--positive-threshold", type=float, help="value from which an interaction counts as liked")
+    y.add_argument("--repeats", choices=("auto", "on", "off"), default="auto",
+                   help="may items a user already had be recommended again?")
+    y.add_argument("-k", type=int, default=10, help="list length (default 10)")
+    y.add_argument("--metric", help="ndcg, recall, precision or hit_rate @K (default ndcg@k)")
+    y.add_argument("--neural", choices=("auto", "on", "off"), help="include the neural models (as in train)")
+    y.add_argument("--try", dest="try_", metavar="JSON", help='ideas of yours to try as well: \'[["als", {"factors": 128}]]\'')
+    y.add_argument("--max-hours", type=float, default=1.0,
+                   help="time for trying settings (default 1); the models of the final comparison come on top")
+    y.add_argument("--device", choices=("auto", "gpu", "cpu"), help="default auto (env MW_DEVICE)")
+    y.add_argument("--seed", type=int, default=0)
+    y.add_argument("-o", "--out", help="folder of the study (default mw-models/<data>-study-<time>)")
+    y.add_argument("--json", action="store_true", help="print the report as one JSON object")
+    y.add_argument("-q", "--quiet", action="store_true")
+    y.set_defaults(func=cmd_study)
 
     p = rs.add_parser("predict", help="recommend items for users or a list of items",
                       description="Top-k items, leaving out items the user already interacted with.")
@@ -354,7 +432,7 @@ def add_recommend_parser(sub) -> None:
     sv.add_argument("--host", default="127.0.0.1")
     sv.add_argument("--port", type=int, default=8000)
     sv.add_argument("--replicas", default="1", help="number or 'auto'")
-    for sp_ in (t, sv):
+    for sp_ in (t, y, sv):
         sp_.add_argument("--ray-address", help="connect to an existing Ray cluster")
         sp_.add_argument("-v", "--verbose", action="store_true", help="show Ray logs")
     sv.set_defaults(func=cmd_serve)

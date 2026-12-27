@@ -113,14 +113,14 @@ def sequential(args) -> None:
     from medley_waters.recommend.data import load_interactions, split_interactions
     from medley_waters.recommend.evaluate import EvalContext, evaluate
     from medley_waters.recommend.models import make_model
-    from medley_waters.recommend.recommender import _times_matrix
+    from medley_waters.recommend.periods import times_matrix
 
     torch.set_num_threads(args.cpus or 4)
     inter = load_interactions(args.data)
     spl = split_interactions(inter, split="last")
     tr = spl.train & inter.relevant
     X = inter.matrix(tr)
-    T = _times_matrix(inter, tr)
+    T = times_matrix(inter, tr)
     import scipy.sparse as sp
 
     rel = spl.test & inter.relevant

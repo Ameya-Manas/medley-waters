@@ -18,14 +18,15 @@ concurrency:
 
 jobs:
   test:
-    name: ${{ matrix.os }} / py${{ matrix.python }}
+    name: ${{ matrix.os }} / py${{ matrix.python }} / tests ${{ matrix.files }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 75  # a stalled run stops here instead of using minutes for hours (Windows needs ~55)
+    timeout-minutes: 60  # a stalled run stops here (Windows needs ~35)
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest]
         python: ["3.13"]
+        files: ["a-e", "f-l", "m-z"]  # test files by first letter, side by side; together they are all files
     env:
       PYTHONUTF8: "1"
       PIP_DISABLE_PIP_VERSION_CHECK: "1"
@@ -63,8 +64,10 @@ jobs:
 
       - name: Tests (no model downloads)
         if: ${{ !inputs.network }}
-        run: python -m pytest -m "not network" -ra --durations=25
+        shell: bash
+        run: python -m pytest tests/test_[${{ matrix.files }}]*.py -m "not network" -ra --durations=25
 
       - name: Tests (full, with model downloads)
         if: inputs.network
-        run: python -m pytest -ra --durations=25
+        shell: bash
+        run: python -m pytest tests/test_[${{ matrix.files }}]*.py -ra --durations=25

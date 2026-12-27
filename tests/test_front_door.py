@@ -144,6 +144,30 @@ def test_ag16_recommend_questions_become_flags(tmp_path):
     assert "--positive-threshold 4" in " ".join(door.commands()[0]) and "--repeats" not in door.commands()[0]
 
 
+def test_u35_the_study_is_offered_when_the_events_allow_it(tmp_path):
+    many = purchases(4_000)
+    many["customer_id"] = np.random.default_rng(1).integers(0, 300, len(many))
+    many.to_csv(tmp_path / "orders.csv", index=False)
+
+    def talk(*replies):
+        door = agent.FrontDoor(agent.look(tmp_path / "orders.csv"))
+        for reply in replies:
+            assert door.question()
+            door.answer(reply)
+        while door.question():
+            door.answer("")
+        return door
+
+    door = talk()
+    assert door.commands()[0][:2] == ["recommend", "study"] and "Lock the latest fifth" in door.plan()
+    door = talk("", "", "no")                                       # repeats, moment, the study
+    assert door.commands()[0][:2] == ["recommend", "train"] and "Test on the latest events" in door.plan()
+    door = talk("", "last")                                         # the very next step: the study has no such test
+    assert door.commands()[0][:2] == ["recommend", "train"] and "study" not in door.answers
+    purchases().to_csv(tmp_path / "orders.csv", index=False)        # 60 customers are too few
+    assert talk().commands()[0][:2] == ["recommend", "train"]
+
+
 def test_ag16_language_and_privacy(tmp_path):
     found = agent.look(documents(tmp_path / "hindi", HINDI))
     online = Said({}, provider="anthropic")

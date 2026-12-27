@@ -16,8 +16,10 @@ from __future__ import annotations
 from .data import Interactions, detect_columns, detect_feedback, load_interactions, split_interactions
 from .evaluate import ranking_metrics
 from .models import ALGORITHMS, MODELS, make_model
+from .later import score_later
 from .recommender import (Recommender, is_recommender, list_recommenders, load_recommender,
                           train_recommender)
+from .study import run_study
 
 train = train_recommender
 load = load_recommender
@@ -31,4 +33,4 @@ def serve(model, **kwargs):
 
 __all__ = ["ALGORITHMS", "Interactions", "MODELS", "Recommender", "detect_columns", "detect_feedback",
            "is_recommender", "list_recommenders", "load", "load_interactions", "load_recommender",
-           "make_model", "ranking_metrics", "serve", "split_interactions", "train", "train_recommender"]
+           "make_model", "ranking_metrics", "run_study", "score_later", "serve", "split_interactions", "train", "train_recommender"]
