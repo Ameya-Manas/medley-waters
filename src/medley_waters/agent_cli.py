@@ -139,6 +139,9 @@ def carry_out(door, talk: bool, as_json: bool) -> int:
             code = main(command)
         if code:
             return code
+    if door.kind == "finetune" and door.answers.get("advice"):
+        if code := follow_advice(door, talk, as_json, done):
+            return code
     if as_json:
         print(json.dumps({"kind": door.kind, **door.look.describe(), "steps": done}, default=str))
     elif door.kind == "rag" and talk:
@@ -149,6 +152,33 @@ def carry_out(door, talk: bool, as_json: bool) -> int:
             print()
         print(f"More questions: {in_words(door.ask_command('your question'))}")
     return 0
+
+
+def follow_advice(door, talk: bool, as_json: bool, done: list[dict[str, Any]]) -> int:
+    """Go on with the way that the advice names, after an OK."""
+    import contextlib
+    import io
+
+    from .agent.door import in_words
+    from .agent.talk import YES
+    from .cli import main
+
+    advice = json.loads((Path(door.advice_folder) / "advice.json").read_text(encoding="utf-8"))
+    command = advice["command"]
+    if command is None:                                    # the advice has said what is left to do
+        return 0
+    if talk:
+        print(f"\nShall I go on with {in_words(command)}? (yes, no)")
+        if _hear().strip().lower().rstrip(".!") not in YES:
+            return 0
+    if not as_json:
+        print(f"\n> {in_words(command)}\n", flush=True)
+        return main(command)
+    text = io.StringIO()
+    with contextlib.redirect_stdout(text):
+        code = main([*command, "--json"])
+    done.append({"command": in_words(command), "result": json.loads(text.getvalue()) if code == 0 else None})
+    return code
 
 
 def front_door(args, talk: bool, llm: Any):

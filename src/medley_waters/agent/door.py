@@ -317,7 +317,7 @@ class FrontDoor:
             ("skill", "how to answer: a style, a format, or a fixed skill that also works for new questions"),
             ("facts", "facts that stand in these texts, to be looked up")], "skill", "Enter for 1")]
         if s.get("shape") in ("conversation", "preference"):
-            return out
+            return out + self._ask_worth()
         cols = [c for c in self.frame().columns if not pd.api.types.is_numeric_dtype(self.frame()[c])]
         if not s.get("prompt_col"):
             out.append(self._column("prompt_col", "Which column holds the question or the input?", cols))
@@ -325,6 +325,20 @@ class FrontDoor:
             asked = self._known("prompt_col")
             out.append(self._column("answer_col", "Which column holds the answer that the model should give?",
                                     [c for c in cols if c != asked]))
+        return out + self._ask_worth()
+
+    def _ask_worth(self) -> list[Question]:
+        """Advice before training (AG-20)."""
+        out = [Question("advice", "Shall I first find out whether fine-tuning is worth it? I compare a small trial training "
+                        "with a good prompt and with methods that need no language model, on questions that none of them has "
+                        "seen. It takes up to an hour; a full training can take many without a GPU.",
+                        [(True, "yes"), (False, "no, train right away")], True, "Enter for yes")]
+        if self.answers.get("advice") and self.llm is not None:
+            online = is_online(self.llm)
+            out.append(Question("stronger", f"Shall {self.llm.name} answer up to 40 of the questions as well, to show what a "
+                                "stronger model can do with a good prompt?" + (" It is an online service, so these questions "
+                                "and some similar examples with their answers are sent there." if online else ""),
+                                [(True, "yes"), (False, "no")], not online, "Enter for no" if online else "Enter for yes"))
         return out
 
     # ---- what cannot work --------------------------------------------------------------------------
@@ -458,8 +472,17 @@ class FrontDoor:
                 flags = ["--prompt-col", prompt, "--answer-col", answer]
         flags += (["--seed", str(self.seed)] if self.seed else []) + self._common()
         data = str(self.look.data)
+        if self.answers.get("advice"):
+            llm = ["--llm", self.llm_name or "auto", *(["--llm-url", self.llm_url] if self.llm_url else []),
+                   *(["--local-only"] if self.local_only else [])] if self.answers.get("stronger") else []
+            return [["finetune", "advise", data, *flags, *llm, "-o", self.advice_folder]]
         return [["finetune", "check", data, *flags],
                 ["finetune", "train", data, *flags, *(["-o", self.out] if self.out else [])]]
+
+    @property
+    def advice_folder(self) -> str:
+        stem = re.sub(r"[^A-Za-z0-9_-]+", "-", Path(self.look.path).resolve().stem.split("*")[0]).strip("-") or "data"
+        return self.out or str(Path("mw-models") / f"{stem}-advice-{self.moment}")
 
     def plan(self) -> str:
         """What will happen, for a last look before it starts."""
@@ -500,9 +523,14 @@ class FrontDoor:
                               "" if a.get("online") else "; answers are written on this computer too"))
                          + ". Then you ask questions")
         elif self.kind == "finetune":
-            lines.append("First a check, without training: does it fit in memory, and how long would it take?")
-            lines.append("Then, if you agree, teach a small language model and compare its answers with those of the "
-                         "original one on questions that it never saw")
+            if a.get("advice"):
+                lines.append("Answer held-out questions without a language model, with a good prompt and after a small trial "
+                             "training" + (f"; {self.llm.name} answers up to 40 of them too" if a.get("stronger") else ""))
+                lines.append("Say which way is worth it, and offer to go on with it")
+            else:
+                lines.append("First a check, without training: does it fit in memory, and how long would it take?")
+                lines.append("Then, if you agree, teach a small language model and compare its answers with those of the "
+                             "original one on questions that it never saw")
         lines += [f"Run: {in_words(c)}" for c in self.commands()]
         return "\n".join(f"  - {x}" for x in lines)
 
@@ -527,7 +555,8 @@ class FrontDoor:
         better = " (with times in the data, recommend_study instead: more settings, and a score that can be trusted)"
         tool = {"recommend": ("recommend_train", "recommend" + (better if known.get("time_col") else "")), "rag": ("rag_index", "rag_search or rag_ask"
                         " (rag_study instead of rag_index finds the best setup, if the user has the time)"),
-                "finetune": ("finetune_check", "finetune_train, if the user agrees to the time it takes")}[self.kind]
+                "finetune": ("finetune_advise", "what its advice says; finetune_check and finetune_train right away if the "
+                                                "user wants no advice")}[self.kind]
         questions = getattr(self, f"_ask_{self.kind}")()
         return {"kind": self.kind, "tool": tool[0], "then": tool[1], "arguments": given[self.kind], "questions": [
             {"ask": q.text, "options": [{"means": text, "arguments": _argument(q.key, value)} for value, text in q.options]}
@@ -572,6 +601,8 @@ def _argument(key: str, value: Any) -> dict[str, Any]:
         return {"tool": "recommend_study"} if value else {}
     if key == "rag_study":
         return {"tool": "rag_study"} if value else {}
+    if key == "advice":
+        return {} if value else {"tool": "finetune_check"}
     if key == "learn":
         return {} if value == "skill" else {"instead": "inspect_data with kind='rag'"}
     return {key: value} if value not in (False, "auto") else {}

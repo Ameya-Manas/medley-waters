@@ -21,7 +21,7 @@ def _options(args) -> dict[str, Any]:
 
     from .finetune.settings import Settings
 
-    given = {f.name: getattr(args, f.name) for f in fields(Settings)}
+    given = {f.name: getattr(args, f.name, None) for f in fields(Settings)}
     return {k: v for k, v in given.items() if v is not None and v is not False}
 
 
@@ -173,6 +173,28 @@ def _too_long(tok: dict[str, Any]) -> str:
     return f" ({n:,} longer example(s) left out)" if n else ""
 
 
+def cmd_advise(args) -> int:
+    from . import finetune
+    from .agent.models import choose_llm, is_online
+
+    llm = choose_llm(args.llm, url=args.llm_url, local_only=args.local_only, device=args.device or "auto")
+    show = None if args.json or args.quiet else _show
+    if llm is not None and show:
+        print(f"{llm.name} gets some of your examples to answer" + (
+            ". It is an online service, so they leave this computer" if is_online(llm) else ", on your own machine"), flush=True)
+    r = finetune.advise(args.data, out=args.out, llm=llm, trial=not args.no_trial, show=show, **_options(args))
+    if args.json:
+        return _json(r)
+    print_advice(r)
+    return 0
+
+
+def print_advice(r: dict[str, Any]) -> None:
+    from .finetune.advice import describe
+
+    print("\n" + describe(r))
+
+
 def cmd_train(args) -> int:
     from . import finetune
     from .finetune.progress import duration
@@ -257,6 +279,13 @@ def cmd_info(args) -> int:
     i = finetune.load(args.model).info()
     if args.json:
         return _json(i)
+    if i["method"] == "prompt":
+        p = i["prompt"]
+        print(f"{i['base_model']}, not tuned: it is asked with a good prompt")
+        print(f"instruction: {p['instruction']}")
+        print(f"examples:    the {p['examples_per_question']} most similar ones before each question")
+        print(f"data:        {i['data']['source'] or 'a table in memory'}; {i['data']['description']}")
+        return 0
     t, h = i["training"], i["hardware"]
     print(f"{i['base_model']} fine-tuned with {i['method'].upper()} (LoRA rank {t['lora_rank']})")
     if i["start"]:
@@ -332,6 +361,23 @@ def add_finetune_parser(sub) -> None:
     add_arguments(c)
     c.set_defaults(func=cmd_check)
 
+    a = fs.add_parser("advise", help="is fine-tuning worth it for these examples, or does something simpler do?",
+                      description="Answers held-out questions without a language model, with a good prompt, with a stronger "
+                                  "model if you name one, and after a small trial training. Then says which way to "
+                                  "take, and the command for it.")
+    a.add_argument("data", help="file, folder or glob with a question and an answer column, or chat messages")
+    add_arguments(a, skip=("method", "teacher", "start", "reward", "samples", "generate", "adapter_only", "max_hours"))
+    a.add_argument("--max-hours", type=float, metavar="H", help="time for the whole comparison (default 1)")
+    a.add_argument("--no-trial", action="store_true", help="only prompts and simple methods, no trial training")
+    a.add_argument("--llm", default="none", metavar="PROVIDER[:MODEL]",
+                   help="a stronger model to compare with, e.g. ollama:qwen3.5:9b, anthropic, openai:MODEL (default none). "
+                        "It receives up to 40 of your questions with similar examples")
+    a.add_argument("--llm-url", help="Ollama or OpenAI-compatible server (vLLM, LM Studio, ...)")
+    a.add_argument("--local-only", action="store_true", help="never use an online model")
+    a.add_argument("-o", "--out", help="folder for the result (default mw-models/<data>-advice-<time>)")
+    a.add_argument("-q", "--quiet", action="store_true")
+    a.set_defaults(func=cmd_advise)
+
     t = fs.add_parser("train", help="fine-tune and compare with the original model",
                       description="Only DATA is required (and --reward with --method grpo, --teacher with distill). Columns are recognised by name: prompt/completion, "
                                   "question/answer, instruction/input/output, or messages.")
@@ -374,7 +420,7 @@ def add_finetune_parser(sub) -> None:
 
     for sp in (p, e, s):
         sp.add_argument("--device", choices=("auto", "gpu", "cpu"), help="default auto (env MW_DEVICE)")
-    for sp in (c, t, s):
+    for sp in (c, a, t, s):
         sp.add_argument("-v", "--verbose", action="store_true", help="show Ray logs")
-    for sp in (c, t, p, e, i, o):
+    for sp in (c, a, t, p, e, i, o):
         sp.add_argument("--json", action="store_true", help="print one JSON object")

@@ -23,6 +23,8 @@ from medley_waters.finetune.data import Example, load_examples, split_examples  
 
 GRPO = {"method": "grpo", "reward": "word_overlap", "lr": 0.002, "device": "cpu", "generate": 24}
 
+_offline = pytest.fixture(scope="module", autouse=True)(tiny.no_embedding_model)
+
 
 def example(answer: str = "", **row) -> Example:
     messages = [{"role": "user", "content": "q"}] + ([{"role": "assistant", "content": answer}] if answer else [])

@@ -23,6 +23,8 @@ from medley_waters.finetune.data import load_examples  # noqa: E402
 
 ANSWERED = 120
 
+_offline = pytest.fixture(scope="module", autouse=True)(tiny.no_embedding_model)
+
 
 @pytest.fixture(scope="module")
 def work(tmp_path_factory):
@@ -155,7 +157,7 @@ def test_ft40_the_small_model_learns_from_both(distilled, work):
     assert e["train"] == direct.report["examples"]["train"] + e["train_from_teacher"]
     assert e["test"] == direct.report["examples"]["test"]
     assert {p.name for p in folder.iterdir()} == {"adapter", "merged", "direct", "report.json", "questions.json",
-                                                  "test_answers.jsonl", "teacher_answers.jsonl", "progress.jsonl"}
+                                                  "test_answers.jsonl", "teacher_answers.jsonl", "progress.jsonl", "prompt"}
     row = json.loads((folder / "test_answers.jsonl").read_text().splitlines()[0])
     assert {"tuned_directly", "tuned", "teacher"} <= set(row)
 
