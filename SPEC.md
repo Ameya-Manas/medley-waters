@@ -1035,7 +1035,7 @@ search, the `hashing` embedder and the extractive answerer still work.
   bare chunk, and an index without it keeps its fingerprint.
 - **Q-47 What is compared.** Plain `mw rag index`; passages of 125, 250, 500 and 1,000 tokens with keyword search, search by
   meaning and both, without a reranker (always both when most comparing questions are written ones, because their choice of
-  words is a habit of the writer); other embedding models; titles; and rerankers on the best setups of
+  words is a habit of the writer); other embedding models, the winner with two more sizes; titles; and rerankers on the best setups of
   the three best sizes. The models are for English or for many languages, after the texts (`--languages`), and `--embedder`
   and `--reranker` add more. In a collection of more than a million tokens, setups are compared on the documents with
   questions and random others up to that size. A setup that fails, or for which there is no time left

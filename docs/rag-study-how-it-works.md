@@ -74,7 +74,7 @@ four sizes for corona papers, and the worst but one for IBM support pages, where
 2. **Lock.** The questions are cut in two, and no document has questions on both sides. If you have fewer than 60 real
    questions, all of them are locked: they are the most honest test, and questions by the model do the comparing.
 3. **Compare**, from cheap to expensive: four sizes with three ways to search (only by words, only by
-   meaning, both; section 6 says why written questions may not choose this); then two other embedding models; then titles in
+   meaning, both; section 6 says why written questions may not choose this); then two other embedding models (the winner with two more sizes); then titles in
    front of the passages; then two rerankers on the best setups of the three best sizes.
 4. **Keep only what is sure.** The best setup replaces the usual one only if its gain is more than two standard errors, question by
    question. With thirty setups one is always lucky.

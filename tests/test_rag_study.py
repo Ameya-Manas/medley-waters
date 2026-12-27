@@ -275,6 +275,16 @@ def test_q47_without_questions_there_is_no_study(tmp_path, light):
         run_study([tmp_path / "empty"], folder=tmp_path / "run")
 
 
+def test_q47_a_better_embedding_model_is_tried_with_more_sizes(tmp_path, light, monkeypatch):
+    rows = library(tmp_path / "docs")
+    monkeypatch.setattr(Bench, "until", lambda self, s, who: np.full(
+        len(list(who)), 1000.0 + s.size - 400 * (s.embedder == "mine/better") - (s.search == "both")))
+    r = run_study([tmp_path / "docs"], folder=tmp_path / "run", questions=rows, settings=StudySettings(
+        llm="none", embedders=["mine/better"]))
+    assert {e["size"] for e in r["experiments"] if e["embedder"] == "mine/better" and not e["reranker"]} == {125, 250, 500}
+    assert {e["size"] for e in r["experiments"] if e["embedder"] == "mine/better" and e["reranker"]} == {125, 250, 500}
+
+
 def test_q48_plain_stays_unless_the_gain_is_clear(tmp_path, light, monkeypatch):
     rows = library(tmp_path / "docs")
     real = Bench.until

@@ -497,6 +497,10 @@ class _Study:
         look(replace(dense, embedder=e) for e in embedders)
         top = best(s for s in until if not s.reranker)[0]
         look([replace(top, titles=True)])
+        top = best(s for s in until if not s.reranker)[0]
+        if top.embedder != plain.embedder:               # the better model gets its chance with two more sizes
+            order = dict.fromkeys(s.size for s in best(s for s in until if not s.reranker))
+            look(replace(top, size=n) for n in [n for n in order if n != top.size][:2])
         self.say("Rerankers ...")
         # A reranker can turn the order of the sizes around: the best setup of every size gets its chance
         per_size = [best(s for s in until if not s.reranker and s.size == n)[:1] for n in SIZES]
@@ -726,5 +730,5 @@ def markdown(r: dict[str, Any]) -> str:
         out += ["", "## Questions that could not be judged", ""] + [f"- {x['question']}: {x['why']}" for x in q["without_place"][:50]]
     if r["unreadable"]:
         out += ["", "## Files without text", ""] + [f"- {k}: {v}" for k, v in list(r["unreadable"].items())[:50]]
-    out += ["", "## Repeat it", "", "```bash", r["commands"]["plain"], r["commands"]["delivered"], "```", ""]
+    out += ["", "## Repeat it", "", "```bash", *dict.fromkeys(r["commands"].values()), "```", ""]
     return "\n".join(out)
