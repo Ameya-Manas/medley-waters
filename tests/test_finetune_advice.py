@@ -104,3 +104,69 @@ def test_ft44_without_a_language_model():
     assert out["common"] == ["ball"] * 10
     free = [pair(f"q {i}", f"answer {i}", i) for i in range(30)]
     assert "classifier" not in advice.plain_rivals(recipe.Recipe(free), free, free[:3])
+
+
+# ---- FT-43 to FT-47: the whole path ----------------------------------------------------------------
+class Oracle:
+    """A stronger model that is always right."""
+    name, provider, model = "oracle", "ollama", "oracle"
+
+    def generate(self, system, messages, max_tokens=0):
+        words = messages[-1]["content"].split()
+        assert "in the form" in system or "exactly one" in system
+        return type("Reply", (), {"text": f" {words[3]} | {words[4]}\n"})()
+
+
+@pytest.fixture(scope="module")
+def work(tmp_path_factory):
+    d = tmp_path_factory.mktemp("advice")
+    orders().to_csv(d / "orders.csv", index=False)
+    return d
+
+
+@pytest.fixture(scope="module")
+def advised(work):
+    events = []
+    r = finetune.advise(str(work / "orders.csv"), out=work / "advice", llm=Oracle(), show=events.append,
+                        model=tiny.build_chat(work), lr=.005, rank=32, batch_size=8, epochs=6.0, device="cpu", max_hours=.2)
+    return r, events
+
+
+def test_ft44_everybody_answers_the_same_questions(advised, work):
+    r, events = advised
+    rows = [json.loads(x) for x in (work / "advice" / "answers.jsonl").read_text(encoding="utf-8").splitlines()]
+    assert len(rows) == r["questions"] >= 30
+    assert {"common", "nearest", "classifier", "instruction", "prompt", "trial"} <= set(r["scores"]) and r["scores"]["stronger"] == 1.0
+    assert all({"question", "reference", "prompt", "trial"} <= set(row) for row in rows)
+    table = orders()
+    assert all(table["question"][row["row"]] == row["question"] for row in rows)
+    locked = {e.index for e in split_examples(load_examples(orders()).examples)["test"]}
+    assert not locked & {row["row"] for row in rows}
+    assert r["trial"]["examples"] <= 200 and r["full_training"]["examples"] == 192
+    assert [e["stage"] for e in events][-1] == "evaluate"
+
+
+def test_ft47_what_an_advice_leaves_behind(advised, work, capsys):
+    r, _ = advised
+    assert {p.name for p in (work / "advice").iterdir()} == {"advice.json", "answers.jsonl", "progress.jsonl", "prompt"}
+    text = advice.describe(r)
+    assert "Advice:" in text and "a plain classifier" in text and "oracle with the same good prompt" in text
+    if r["choice"] == "classifier":
+        assert r["command"] == ["train", str(work / "orders.csv"), "--target", "answer"]
+    with pytest.raises(FinetuneError, match="already holds"):
+        finetune.advise(str(work / "orders.csv"), out=work / "advice", model=tiny.build_chat(work), device="cpu")
+
+
+def test_ft42_the_prompt_answers_like_a_model(advised, work, capsys):
+    r, _ = advised
+    model = finetune.load(r["prompt"])
+    out = model.predict(orders().drop(columns="answer").head(3), device="cpu")
+    assert list(out.columns) == ["sku", "question", "answer"] and out["answer"].notna().all()
+    assert main(["finetune", "info", r["prompt"]]) == 0
+    assert "not tuned" in capsys.readouterr().out
+    with pytest.raises(FinetuneError, match="no tuned model"):
+        model.evaluate(orders())
+    for option in ("start", "teacher"):
+        with pytest.raises(FinetuneError, match="holds a prompt"):
+            finetune.train(orders(), out=work / option, method="distill" if option == "teacher" else "sft", device="cpu",
+                           **{option: r["prompt"]})

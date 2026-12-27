@@ -5,7 +5,7 @@ with the same three calls whatever the algorithm. Data can be any size and any
 mix of numbers, categories, dates and free text, and a GPU is used automatically
 when one is present. The rules are in [SPEC.md](SPEC.md).
 
-What is in it (v0.26.0):
+What is in it (v0.27.0):
 
 | Paradigm | Command | Section |
 |---|---|---|
@@ -380,6 +380,7 @@ recommend.serve("mw-models/movies-recommender")   # Ray Serve endpoint
 ## Fine-tune a language model
 
 ```bash
+mw finetune advise support.csv       # is it worth it, or does something simpler do? Up to an hour
 mw finetune check support.csv        # reads the data, tests memory, estimates time; trains nothing
 mw finetune train support.csv        # LoRA fine-tuning, then a comparison with the original model
 mw finetune predict mw-models/<model> new_questions.csv -o answers.csv   # all columns + the answer
@@ -392,9 +393,15 @@ Give it a file with a question and an answer column (`question`/`answer`,
 `prompt`/`completion`, `instruction`/`input`/`output`; others with `--prompt-col` and
 `--answer-col`) or a `messages` column of conversations. mw tests what fits your GPU,
 trains Qwen3.5-2B (or `--model NAME`) with LoRA, and then lets three contestants answer the
-same held-out questions: the original model, the original model with a few of your examples
-in its prompt, and the fine-tuned one. The verdict comes with a 95% interval, and says so
+same held-out questions: the original model, the original model with a good prompt (an instruction
+and your most similar examples), and the fine-tuned one. The verdict comes with a 95% interval, and says so
 when fine-tuning was not needed.
+
+**Is it worth it?** `mw finetune advise` answers some of your own questions in several ways: with the answer of the most
+similar example, with a plain classifier, with a good prompt, and after a small trial training (with `--llm ollama:MODEL`,
+`anthropic` or `openai:MODEL` also with a stronger model). Plain rules then say which way to take, and give you the command
+for it. The good prompt can be used by itself, without any training: `mw finetune predict <folder>/prompt new_questions.csv`.
+How it works, what we measured and the alternatives: [docs/finetune-advice-how-it-works.md](docs/finetune-advice-how-it-works.md).
 
 **Learning from scores (GRPO, experimental).** When you can check an answer more easily than
 write a perfect one, let the model try several answers and learn from their scores:
@@ -444,6 +451,7 @@ without GRPO there, and [examples/distill_kaggle.ipynb](examples/distill_kaggle.
 ```python
 from medley_waters import finetune
 
+finetune.advise("support.csv")["advice"]               # is it worth it?
 finetune.check("support.csv")                          # what fits, how long it takes
 model = finetune.train("support.csv", max_hours=2)
 model.report["comparison"]["advice"]
@@ -472,6 +480,7 @@ your documents, all on your machine. Install the extra once: `pip install -e ".[
 | `predict`, `explain` | predictions file + summary; SHAP ranking and one row's contributions |
 | `recommend_train`, `recommend` | train a recommender (job); top items for a user, a list of items, or items similar to one, with optional diversity / genre-balance dials |
 | `recommend_study` | a score on locked, later events, and more settings, with the assistant's own ideas (job) |
+| `finetune_advise` | is fine-tuning worth it for these examples, or does a classifier, a good prompt or document search do? (job) |
 | `finetune_check`, `finetune_train`, `finetune_predict` | what fits and how long it takes; fine-tune a language model and compare it with the original; answer questions with it (jobs) |
 | `list_models`, `model_info`, `list_algorithms`, `workspace_info` | what is there |
 
@@ -688,6 +697,8 @@ src/medley_waters/
     hardware.py       precision, fit test, model loading (4-bit too)
     worker.py         the Ray Train job: fit, baseline, train (TRL), test, save
     launch.py         check(), train(), resume(): start the job, build the report
+    recipe.py         the good prompt: an instruction and the most similar examples
+    advice.py         mw finetune advise: is it worth it? Simple ways, prompts, a trial training
     grpo.py           learning from scores: writing answers, trying the reward, GRPO (TRL)
     distill.py        learning from a stronger model: who answers what, writing, the three jobs
     rewards.py        built-in rewards, your own functions, combining them
@@ -807,7 +818,7 @@ mw train ...
 - **Early stopping of tuning trials** (ASHA) on top of the TPE search that `--tune` uses now.
 - **GPU-only tabular models** to measure on a real NVIDIA machine: TabDPT, RealMLP, and
   Qwen3-Reranker / Qwen3-Embedding for `mw rag`.
-- **Agent:** advice for fine-tuning, and a UI.
+- **Agent:** a UI.
 - **Clustering** as a plugin pack on the same registry.
 - **Fine-tuning:** models split across GPUs. DPO when
   someone has preference data.

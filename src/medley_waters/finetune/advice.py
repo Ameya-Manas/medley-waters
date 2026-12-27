@@ -20,6 +20,7 @@ import numpy as np
 
 from .data import Example, _take
 from .evaluate import generate_answers, paired_difference, primary_metric, score_answers
+from .progress import duration
 from .recipe import Recipe, json_of, labels_of, question_of
 from .model import PROMPT
 from .settings import FinetuneError, Settings, flag, load_function
@@ -31,6 +32,7 @@ TRIAL, MIN_TRIAL, TRIAL_VALID = 200, 50, 30       # examples for the trial train
 HOURS = 1.0
 PROMPT_SHARE = .4                                 # of the time, for the answers to prompts
 STRONGER_QUESTIONS = 40
+POOR = .5
 CLOSE = .03                                       # a cheaper way may be this much worse
 WEIGHT = 10 ** .5                                 # of the features: larger means less regularisation
 ANSWERS, ADVICE = "answers.jsonl", "advice.json"
@@ -218,18 +220,50 @@ def score_all(answers: dict[str, list[str]], judge: list[Example], metric: Optio
 
 
 # ---- the verdict --------------------------------------------------------------------------------------
-CHOICES = {"classifier": "a plain classifier", "prompt": "a good prompt, without any training", "finetune": "fine-tuning",
-           "documents": "a search in your documents", "stronger": "a stronger model", "examples": "better or more examples"}
 WAYS = {COMMON: "always the most common answer", NEAREST: "the answer of the most similar example",
         CLASSIFIER: "a plain classifier", INSTRUCTION: "{model} with an instruction",
         PROMPTED: "{model} with a good prompt (similar examples too)", TRIED: "{model} after a trial on {n} examples",
         STRONGER: "{stronger} with the same good prompt"}
 
 
-def decide(scores: dict[str, Any], found: dict[str, Any], trial: dict[str, Any], full: dict[str, Any]
+def decide(scores: dict[str, Any], found: dict[str, Any], trial: dict[str, Any], full: dict[str, Any], n_learned: int
            ) -> dict[str, Any]:
-    """Which way to take, by plain rules. `scores` is what `score_all` returned."""
-    raise NotImplementedError
+    """Which way to take: the cheapest one that comes close to the best. `scores` is what `score_all` returned."""
+    m, against = scores["means"], scores["against"]
+    classes, asked = found["kind"] == "classes", max((PROMPTED, INSTRUCTION), key=m.get)
+    plain = max((k for k in (CLASSIFIER, NEAREST) if k in m), key=m.get, default=None)
+    ways = ([plain] if classes and plain else []) + [asked] + ([TRIED] if TRIED in m else [])
+    top = max(m[w] for w in ways)
+    way = next(w for w in ways if m[w] >= top - CLOSE)
+    reasons, sure = [], all(against(w, way)["verdict"] == "better" for w in ways if w != way)
+    more = trial.get("examples") and full["examples"] >= 2 * trial["examples"]
+    hours = duration(full["seconds"])
+
+    if scores["questions"] < MIN_JUDGED:
+        reasons.append(f"Only {scores['questions']} questions could be held out, too few to be sure of anything. A few hundred "
+                       "examples give a much clearer answer.")
+    if top < POOR and top <= m[COMMON] + CLOSE:
+        choice = "examples"
+        text = "None of the ways does better than always giving the most common answer, so do not train yet."
+        reasons.append("Either the questions do not hold what is needed for the answer, or people answered alike questions "
+                       "differently. Read some of the answers side by side.")
+        return {"choice": choice, "advice": text, "reasons": reasons, "sure": sure}
+    if way in (CLASSIFIER, NEAREST):
+        return {"choice": "classifier", "sure": sure, "reasons": reasons, "advice":
+                f"Your answers are {found['different_answers']} classes, and a plain classifier does as well as the language "
+                "model or better. Train one: it takes minutes and answers thousands of questions per second."}
+    if way == TRIED:
+        choice, text = "finetune", (f"Fine-tuning is worth it: after only {trial['examples']} examples it beats a good prompt.")
+        reasons.append(f"Training on all {full['examples']:,} examples takes up to about {hours} on this machine"
+                       + (", and more examples usually help further." if more else "."))
+    else:
+        choice, text = "prompt", "A good prompt does as well as a trial training: you do not need fine-tuning now."
+        if TRIED not in m:
+            text = "Without a trial training only this much is known: the good prompt is the best of the simple ways."
+        elif more and m[TRIED] >= top - CLOSE:
+            reasons.append(f"They are close, and the trial saw only {trial['examples']} of your {full['examples']:,} examples. A full "
+                           f"training (up to about {hours}) may get ahead, and a tuned model answers faster because its prompt is short.")
+    return {"choice": choice, "advice": text, "reasons": reasons, "sure": sure}
 
 
 # ---- running it -----------------------------------------------------------------------------------------
@@ -269,7 +303,7 @@ def advise(data: Any, *, out: Optional[str | Path] = None, llm: Any = None, tria
             Progress(folder, started).write("evaluate", f"Asking {llm.name} with the same prompt")
         answers[STRONGER] = ask_stronger(llm, recipe, judge[:STRONGER_QUESTIONS], job["generation"]["max_new_tokens"])
     scores = score_all(answers, judge, s.metric, s.seed)
-    verdict = decide(scores, found, job["trial"], job["full_training"])
+    verdict = decide(scores, found, job["trial"], job["full_training"], len(parts["train"]))
     result = {
         "kind": "finetune-advice", "folder": str(folder), "data": prepared["data"]["source"], "model": s.model,
         "stronger_model": getattr(llm, "name", None), "examples": found, "learned_from": len(parts["train"]),

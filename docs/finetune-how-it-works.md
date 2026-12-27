@@ -25,6 +25,7 @@ step for learning from example answers (SFT). Learning from scores has
 
 ```bash
 pip install -e ".[finetune]"                   # Python 3.11 or newer
+mw finetune advise support.csv                 # is it worth it? (its own page: finetune-advice-how-it-works.md)
 mw finetune check support.csv                  # reads the data, tests memory, estimates time
 mw finetune train support.csv                  # trains, then compares with the original model
 mw finetune predict MODEL new_questions.csv -o answers.csv
@@ -48,8 +49,9 @@ narrow task done the same way every time. It is a poor way to teach **facts**: a
 that saw a price list during training will still mix prices up. For facts that live in
 documents, use `mw rag`, which looks them up.
 
-Often the cheapest alternative is good enough: put a few examples in the prompt. That is
-why every run also tests that (section 7).
+Often a cheaper way is good enough: a plain classifier, or a good prompt with similar examples in it.
+`mw finetune advise` [finds out before you train](finetune-advice-how-it-works.md), and every training run also
+compares with the good prompt (section 7).
 
 ## 3. What training changes: LoRA
 
@@ -166,7 +168,7 @@ Three contestants answer the same test examples:
 | Contestant | What it tells you |
 |---|---|
 | Original model | What you had before |
-| Original model + 3 examples in the prompt | What you get without any training |
+| Original model with a good prompt | What you get without any training: an instruction about the form of the answer, and your 8 most similar examples ([how](finetune-advice-how-it-works.md#3-the-good-prompt)) |
 | Fine-tuned model | What training added |
 
 Three scores: the **loss** (how surprised the model is by the right answer; lower is
@@ -187,6 +189,9 @@ this one trained model. Training again gives a slightly different model, which o
 exact match by about 2 points (section 8), so do not read much into a narrow win.
 
 ## 8. Measured
+
+These measurements are from before version 0.27, when the rival was a prompt with three fixed examples. The good prompt
+of today is [stronger](finetune-advice-how-it-works.md#6-measured), so expect smaller gains over it.
 
 ### The default model on a GPU
 
@@ -314,7 +319,7 @@ client.chat.completions.create(model="support-sft", messages=[{"role": "user", "
 It answers the same question always the same way and does not stream. It has no password:
 `--host 0.0.0.0` opens it to everyone who can reach the machine.
 
-An AI agent does the same work through [MCP](mcp-how-it-works.md): `finetune_check`,
+An AI agent does the same work through [MCP](mcp-how-it-works.md): `finetune_advise`, `finetune_check`,
 `finetune_train` (a background job) and `finetune_predict`. The tool result includes the
 verdict, so the agent can tell you when fine-tuning was not worth it. An agent may not pass
 its own `--metric` or a reward from a file, because that runs Python code, unless you start the server with

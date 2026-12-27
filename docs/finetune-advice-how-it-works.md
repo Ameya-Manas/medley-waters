@@ -1,0 +1,122 @@
+# How `mw finetune advise` works
+
+Fine-tuning takes minutes to hours, and quite often something simpler does as well. `mw finetune advise` finds out before you
+spend that time: it answers some of your own questions in several ways, compares the answers with yours, and says which way
+to take. No language model decides anything here; plain rules on measured scores do.
+
+- [1. Using it](#1-using-it)
+- [2. The ways it compares](#2-the-ways-it-compares)
+- [3. The good prompt](#3-the-good-prompt)
+- [4. The trial training](#4-the-trial-training)
+- [5. How it decides](#5-how-it-decides)
+- [6. Measured](#6-measured)
+- [7. Alternatives, and why they are not the default](#7-alternatives-and-why-they-are-not-the-default)
+- [8. What it cannot tell you](#8-what-it-cannot-tell-you)
+- [9. Things to try](#9-things-to-try)
+
+## 1. Using it
+
+```bash
+mw finetune advise support.csv                                   # up to an hour; prints the advice and the next command
+mw finetune advise support.csv --system "Name the team that should handle this ticket."    # one sentence helps the prompt
+mw finetune advise support.csv --llm ollama:qwen3.5:9b           # what would a stronger model do with the same prompt?
+mw finetune advise support.csv --no-trial                        # only prompts and simple methods, a few minutes
+mw finetune predict mw-models/<advice>/prompt new.csv            # use the good prompt right away, without any training
+```
+
+`mw agent support.csv` offers it before a training and goes on with whatever the advice says. An assistant connected through
+`mw mcp` has the tool `finetune_advise`. From Python: `medley_waters.finetune.advise("support.csv")`.
+
+The folder holds `advice.json`, `answers.jsonl` (your answer and everybody else's, side by side: worth reading) and `prompt/`.
+
+`--llm` takes `ollama:MODEL`, `anthropic`, `openai:MODEL` or any OpenAI-compatible server with `--llm-url`. It is off unless you
+name one, because an online service receives up to 40 of your questions, with similar examples and their answers.
+
+## 2. The ways it compares
+
+| Way | Costs per answer | Good at |
+|---|---|---|
+| Always the most common answer | nothing | nothing; it shows what a score is worth |
+| The answer of the most similar example | nothing | questions that come back in other words |
+| A plain classifier (only when the answers name classes) | nothing | sorting texts into classes |
+| The model with an instruction | one short prompt | tasks that every chat model knows |
+| The model with a good prompt | one longer prompt | formats, and tasks where a similar example shows the way |
+| The model after a small trial training | one short prompt | a fixed skill, done the same way each time |
+| A stronger model with the good prompt (`--llm`) | your bill, or your patience | tasks that are too hard for a small model |
+
+All of them answer the same questions, and none of them has seen those questions or their answers. The test questions of
+`mw finetune train` are not touched either, so a later training can still be judged fairly.
+
+## 3. The good prompt
+
+A tuned model should have to beat the *best* you can do without training. Until version 0.26 mw compared it with the original model
+and with the original model after three fixed examples. That was too easy: on short answers a small model without an instruction
+often writes a friendly paragraph instead of the one word you need, and scores zero.
+
+The good prompt has two parts, both written by plain code:
+
+1. **An instruction about the form.** "Answer with exactly one of these, and nothing else: ..." when your answers are classes;
+   "Answer with one JSON object and nothing else. Its fields can be: ..." for JSON; otherwise "Give only the answer, in the form and
+   length of the examples." Your own `--system` text comes first. It should say *what* to do; mw only knows what answers look like.
+2. **The 8 most similar examples** from your data, each with its answer, the most similar one last, next to the question.
+   This is document search (RAG) on your examples: *retrieval-augmented* or *kNN* prompting.
+
+"Similar" has two meanings, and mw uses both in turn. A small embedding model finds other words for the same thing ("my card
+is gone" and "I lost my card"). Counting shared words and letter groups finds names, codes and languages the embedding model
+does not know.
+
+`mw finetune train` now uses this prompt as its second rival, and saves it in the folder `prompt` of the run. If the verdict says that
+fine-tuning brings no clear gain, use that folder instead: `mw finetune predict RUN/prompt new.csv`.
+
+## 4. The trial training
+
+The trial is an ordinary `mw finetune train` ([how](finetune-how-it-works.md)) on up to 200 of your examples, cut to the time that is
+left. First mw measures how long one training step takes on your machine; then it knows how many examples fit. If not even 50 do,
+there is no trial and the advice says so.
+
+TODO growth
+
+## 5. How it decides
+
+TODO
+
+## 6. Measured
+
+TODO
+
+## 7. Alternatives, and why they are not the default
+
+- **Predicting the gain without training.** There are formulas from gradients or embeddings. One 2025 method predicts
+  [how many examples a task needs within 9%](https://arxiv.org/abs/2512.24991v1), and newer theory
+  [asks when prediction is possible at all](https://arxiv.org/html/2606.17649v1). They need the same model in memory and do not know
+  your rivals. A small real training answers the real question, and on your machine it also measures the time.
+- **Letting a language model judge the data.** It is quick and sounds convincing, but it cannot see what a 0.8B model will
+  do after 300 updates. We use rules on measured scores.
+- **Automatic prompt search** (DSPy's MIPRO, GEPA). A strong model rewrites the instruction again and again and keeps what scores best.
+  In a [comparison on 17 tasks](https://arxiv.org/pdf/2612.05231) GEPA stayed ahead of tuning on some
+  classification and code tasks. It needs hundreds of calls to a strong model; worth it when you have an API key and no GPU.
+- **More examples in the prompt.** In the same comparison the gain levels off between 25 and 50 examples, and each one makes every answer
+  slower. Eight similar ones are a good bargain on a small computer.
+- **Tuning *and* examples in the prompt.** [Fine-tuned in-context learners](https://arxiv.org/html/2512.19879) see similar examples
+  during training too, and were the best of both in that paper. Every answer then costs as much as the good prompt. mw does not build it (yet).
+- **A tuned encoder** (`mw train --text-model`). For classes, a small text model trained as a classifier is
+  the usual best choice with thousands of examples; `mw train` can compare it with the others.
+- **Cross-validation instead of one held-out set.** Fairer with few examples, but it means several trainings.
+- **Teaching facts by fine-tuning.** Models pick up new facts slowly and mix them up;
+  [looking them up wins clearly](https://aclanthology.org/2024.emnlp-main.15). That is why the advice may send you to `mw rag`.
+
+## 8. What it cannot tell you
+
+- **Small differences.** With 100 questions a score is good to about 10 points either way. The advice prefers the cheaper way when two
+  are close, and says when it is not sure.
+- **What a bigger model would do.** The trial uses one model. If tuning helps a small model, a bigger one is usually better still.
+- **Whether your answers are right.** Everything is compared with *your* answers. If two people would answer differently,
+  no method can score well; read `answers.jsonl` before you blame the model.
+- **Free text.** Shared words are a rough measure for long answers. Give your own score with `--metric my_score.py:function` if you
+  can write one.
+
+## 9. Things to try
+
+- Read twenty lines of `answers.jsonl`. Where do the trial and the prompt fail: the form, the skill, or the knowledge?
+- Run it twice, with and without `--system`. How much is one good sentence worth?
+- Give half of your examples and then all of them. Which way gains the most from more data?

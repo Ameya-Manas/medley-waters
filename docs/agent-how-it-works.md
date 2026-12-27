@@ -277,7 +277,7 @@ which one fits:
 | a table with one row per case (houses, customers, tests) | predict a column | the study of this page |
 | a list of who bought, watched or rated what | recommend items to people | `mw recommend study`, or `mw recommend train` |
 | a folder of documents, or a table of texts | ask questions, and get answers with their sources | `mw rag index` or `mw rag study`, then `mw rag ask` |
-| questions with answers, conversations | teach a small language model to answer like that | `mw finetune check`, then `mw finetune train` |
+| questions with answers, conversations | teach a small language model to answer like that | `mw finetune advise`, then what it advises |
 
 ```
 $ mw agent orders.csv
@@ -314,8 +314,10 @@ thing people sent us" (a column). With numbers it was unreliable and once made o
   hold no text)? Shall it first look for the [setup that finds the most](rag-study-how-it-works.md) (Enter means no, since it takes
   long; a file with real questions is the best test)? After indexing it asks for a question whose answer you know. That is the quickest test there is.
 - *Fine-tuning:* shall the model learn *how* to answer, or *facts*? This is the most common mistake with fine-tuning. A small
-  model learns a tone or a format well, but it mixes up facts. For facts it takes you to document search instead. Before
-  training it checks whether the model fits into memory and how long it would take, and asks again.
+  model learns a tone or a format well, but it mixes up facts. For facts it takes you to document search instead. Shall it
+  [first find out whether fine-tuning is worth it](finetune-advice-how-it-works.md)? Enter means yes: often a plain
+  classifier or a good prompt does as well. If you say no, it checks whether the model fits into memory and how long the
+  training would take, and asks again.
 
 **How it recognises data.** Plain code reads the first 50,000 rows and looks at the names of the columns, at ids that come
 back, and at the length of the texts. In a folder it puts aside a test file, finds the file that describes the
