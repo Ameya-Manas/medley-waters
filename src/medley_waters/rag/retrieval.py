@@ -129,6 +129,8 @@ class Reranker:
                         raise ImportError('The reranker needs the "rag" extra: pip install '
                                           '"medley-waters[rag]" (or turn it off with --reranker none)') from exc
                     model = CrossEncoder(self.name, device=device)
+                    if device == "cpu":                  # bfloat16 is very slow on most processors
+                        model.float()
                     own = getattr(model.tokenizer, "model_max_length", None) or 512
                     model.tokenizer.model_max_length = min(own, _LONGEST) if own < 100_000 else 512
                     _RERANKERS[key] = model

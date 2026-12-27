@@ -123,7 +123,7 @@ no more than 512 pieces of words. That is true for one question in nine only; it
 plain sight.
 
 The new one, [ettin-reranker-17m](https://huggingface.co/blog/ettin-reranker), was distilled from a much larger model. It is
-also fast: 46 passages of 500 tokens per second on 4 CPU cores, against 1.8. **One question took 17 seconds, and now takes less than
+also fast: 46 passages of 500 tokens per second on 4 CPU cores, against 1.8. **One question took 9 to 17 seconds, and now takes less than
 one.** It is better than MiniLM, another well-known small one, on all three collections (0.97, 0.79, 0.74 against 0.96, 0.75, 0.70).
 
 **A trap: what does a score of 6 mean?** `mw rag ask` starts with a quick answer and calls the agent, which searches again and takes
@@ -181,7 +181,36 @@ support mails, or five colleagues with ten minutes will do.
 
 ## 7. Measured
 
-@@SEVEN@@
+Three collections stayed untouched until the study was written. All questions are from people; half were locked away. Each study ran once
+on 4 CPU cores:
+
+| Locked questions | Plain `mw rag` | The study's setup | Difference (95%) | Delivered | Time |
+|---|---|---|---|---|---|
+| 40 contracts, 60 questions | 0.31 | **0.51** | +0.21 (+0.10 to +0.32) | study | 39 min |
+| 150 research papers, 144 questions | 0.27 | 0.25 | -0.02 (-0.07 to +0.04) | plain | 33 min |
+| 191 French articles, 200 questions | 0.83 | nothing clearly better | | plain | 24 min |
+
+- **Contracts.** People ask "What does the agreement between A and B say about a change of control?" The passage about it does not name A or B.
+  With the title in front of each passage the search can tell the contracts apart: that alone lifted the score on the comparing questions
+  from 0.35 to 0.50. Another embedding model had brought it from 0.24 to 0.35, both without a reranker. Is your question usually about *one named document*? Then
+  try `mw rag index --titles`, even without a study.
+- **Research papers.** The best of 22 setups was 0.06 better on the comparing questions, "clearly" by the rule of step 4, and
+  0.02 worse on the locked ones. That is what the lock is for. The scores are low because many questions do not say which paper they mean
+  ("How large is their dataset?"). No search can know that.
+- **French.** @@FR@@
+
+So a study does not always find something better. It did on one collection of three. What you always get is a score you can trust.
+
+The new usual setup of `mw rag` was chosen on other collections, so these three test it as well (60 locked questions each):
+
+| | Usual until 0.25 | Without its reranker | Usual since 0.26 | Gain over the old one (95%) |
+|---|---|---|---|---|
+| French articles | 0.71 | 0.67 | **0.83** | +0.13 (+0.01 to +0.24) |
+| Research papers | 0.15 | 0.13 | **0.25** | +0.10 (+0.01 to +0.19) |
+| Contracts | 0.23 | 0.25 | **0.31** | +0.07 (-0.02 to +0.16) |
+
+Together with section 5 that is better on six of six collections, and clearly so on four. The old reranker took 9 to 11 seconds per question
+here, the new one about 0.6.
 
 ## 8. Alternatives, and why they are not the default
 

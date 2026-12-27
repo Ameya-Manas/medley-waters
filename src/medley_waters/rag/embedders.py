@@ -95,7 +95,9 @@ class SentenceTransformerEmbedder(Embedder):
                         raise ImportError('Dense retrieval needs the "rag" extra: '
                                           'pip install "medley-waters[rag]" (or use '
                                           'embedding model "hashing")') from exc
-                    _MODELS[key] = SentenceTransformer(self.name, device=device)
+                    model = SentenceTransformer(self.name, device=device)
+                    # some models are stored as bfloat16, which most processors only imitate, very slowly
+                    _MODELS[key] = model.float() if device == "cpu" else model
                 self._model = _MODELS[key]
         return self._model
 
