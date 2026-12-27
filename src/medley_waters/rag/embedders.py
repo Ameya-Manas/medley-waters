@@ -78,6 +78,7 @@ class SentenceTransformerEmbedder(Embedder):
         elif query_instruction is None:
             q, p = "", ""
         self.query_prefix, self.passage_prefix = q, p
+        self._own_prompts = query_instruction == "auto" and not (q or p)     # those that come with the model
         self.device_policy = device
         self._model = None
 
@@ -94,7 +95,9 @@ class SentenceTransformerEmbedder(Embedder):
                         raise ImportError('Dense retrieval needs the "rag" extra: '
                                           'pip install "medley-waters[rag]" (or use '
                                           'embedding model "hashing")') from exc
-                    _MODELS[key] = SentenceTransformer(self.name, device=device)
+                    model = SentenceTransformer(self.name, device=device)
+                    # some models are stored as bfloat16, which most processors only imitate, very slowly
+                    _MODELS[key] = model.float() if device == "cpu" else model
                 self._model = _MODELS[key]
         return self._model
 
@@ -110,11 +113,18 @@ class SentenceTransformerEmbedder(Embedder):
         get = getattr(self.model, "get_sentence_embedding_dimension", None)
         return int(get()) if get else int(self._encode(["x"]).shape[1])
 
+    def _prompt(self, *names: str) -> str:
+        """What the makers of the model put before a question or a passage, where they say so."""
+        prompts = getattr(self.model, "prompts", None) or {} if self._own_prompts else {}
+        return next((prompts[n] for n in names if prompts.get(n)), "")
+
     def encode_documents(self, texts):
-        return self._encode([self.passage_prefix + t for t in texts])
+        before = self.passage_prefix or self._prompt("document", "passage")
+        return self._encode([before + t for t in texts])
 
     def encode_queries(self, texts):
-        return self._encode([self.query_prefix + t for t in texts])
+        before = self.query_prefix or self._prompt("query")
+        return self._encode([before + t for t in texts])
 
 
 class OpenAIEmbedder(Embedder):

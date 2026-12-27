@@ -3,8 +3,8 @@
 HTTP:
     GET  /<route>   -> index info (documents, chunks, models, settings)
     POST /<route>   {"question": "...", "mode": "auto|fast|agent", "session": "id",
-                     "top_k": 5, "use_cache": true}
-                    or {"search": "...", "top_k": 5} for passages only
+                     "top_k": 10, "use_cache": true}
+                    or {"search": "...", "top_k": 10} for passages only
 """
 from __future__ import annotations
 

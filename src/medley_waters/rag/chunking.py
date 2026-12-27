@@ -1,9 +1,9 @@
 """Splitting sections into chunks (SPEC Q-5).
 
 Sizes are counted in *tokens*, estimated as words plus punctuation marks. That needs no
-tokenizer download, behaves the same for every embedding model, and is close to (a bit
-below) subword token counts, so a 500-token chunk fits comfortably in a 512-token
-embedding model.
+tokenizer download and behaves the same for every embedding model. A model's own tokens
+(pieces of words) are more: about 1.1 to 1.3 per token here in English texts. The usual
+250-token chunks fit in a model that reads 512 of them; of 500-token chunks up to half do not.
 
 Strategies:
 - ``recursive`` (default): split on paragraphs, then lines, sentences, clauses and words,
@@ -44,10 +44,10 @@ class Chunk:
 
 
 def search_text(chunk: "Chunk") -> str:
-    """What BM25, the embedder and the reranker see: the chunk, after its contextual
-    retrieval context when it has one (Q-21). The answering LLM reads the bare chunk."""
-    ctx = (chunk.meta or {}).get("context")
-    return f"{ctx}\n\n{chunk.text}" if ctx else chunk.text
+    """What BM25, the embedder and the reranker see: the chunk, after its titles (Q-46) and its
+    contextual retrieval context (Q-21) when it has them. The answering LLM reads the bare chunk."""
+    meta = chunk.meta or {}
+    return "\n\n".join([*(meta[k] for k in ("lead", "context") if meta.get(k)), chunk.text])
 
 
 def _split(text: str, separators: list[str], size: int) -> list[str]:
@@ -138,6 +138,12 @@ def _heading_at(text: str, pos: int) -> str:
     return last
 
 
+def _lead(title: str, heading: str, text: str) -> str:
+    """Title and heading, without those that the chunk begins with anyway."""
+    begin = text[:300].lower()
+    return "\n".join(dict.fromkeys(t for t in (title.strip(), heading) if t and t.lower() not in begin))
+
+
 def chunk_document(doc: Document, cfg: ChunkingConfig) -> list[Chunk]:
     chunks: list[Chunk] = []
     for s_idx, section in enumerate(doc.sections):
@@ -150,6 +156,8 @@ def chunk_document(doc: Document, cfg: ChunkingConfig) -> list[Chunk]:
             heading = _heading_at(section.text, pos)
             if heading:
                 meta["heading"] = heading
+            if cfg.titles and (lead := _lead(doc.title, heading, piece)):
+                meta["lead"] = lead
             chunk_id = f"{doc.doc_id}#{s_idx}:{len(chunks)}"
             chunks.append(Chunk(chunk_id=chunk_id, doc_id=doc.doc_id, text=piece, meta=meta))
     return chunks

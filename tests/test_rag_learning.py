@@ -165,7 +165,7 @@ def test_eval_metrics_and_compare(docs, tmp_path, capsys):
     assert rep2["correctness"] == 0.5 and rep2["faithfulness"] == 0.0
     assert main(["rag", "compare", "base", "other", "--index", str(tmp_path / "idx")]) == 0
     out = capsys.readouterr().out
-    assert "correctness" in out and "-0.500" in out and "retrieval.top_k: 5 -> 2" in out
+    assert "correctness" in out and "-0.500" in out and "retrieval.top_k: 10 -> 2" in out
     assert main(["rag", "compare", "base", "other", "--index", str(tmp_path / "idx"), "--json"]) == 0
     c = json.loads(capsys.readouterr().out)
     assert c["per_question"]["correctness"]["a_better"] == 3

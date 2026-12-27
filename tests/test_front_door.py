@@ -1,5 +1,6 @@
 """Acceptance tests for the front door of ``mw agent`` (SPEC AG-15 to AG-19)."""
 import json
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
@@ -183,6 +184,32 @@ def test_ag16_language_and_privacy(tmp_path):
     assert agent.FrontDoor(agent.look(documents(tmp_path / "english"))).question() is None
     assert is_english(SENTENCE * 5) and not is_english(HINDI)
     assert not is_english("el dinero vuelve a la tarjeta en catorce días y nadie sabe cuándo se envía otra vez " * 5)
+
+
+def test_q50_the_study_of_document_search_is_offered(tmp_path):
+    docs = documents(tmp_path / "manuals", SENTENCE * 400)
+    door = agent.FrontDoor(agent.look(docs))
+    assert "which setup finds the most" in door.question() and "1. no, use the usual setup" in door.question()
+    assert "cannot use that file" in door.answer(str(tmp_path / "missing.csv")) and door.question()
+    (tmp_path / "real.csv").write_text("question,quote\nHow?,So.\nWhy?,Because.\n", encoding="utf-8")
+    assert door.answer(str(tmp_path / "real.csv")) == "Good: 2 questions." and door.question() is None
+    (command,) = door.commands()
+    assert command[:3] == ["rag", "study", str(docs)] and command[-2:] == ["--llm", "none"]
+    assert command[command.index("--questions") + 1] == str(tmp_path / "real.csv")
+    assert "real.csv" in door.plan() and "locked" in door.plan() and "Nothing leaves this computer" in door.plan()
+    folder = command[command.index("-o") + 1]
+    assert str(Path(folder) / "index") in door.ask_command("What?")      # questions go to the index of the study
+
+    llm = Said({})                                                            # it can write the questions itself
+    door = agent.FrontDoor(agent.look(docs), llm, llm_name="ollama:some")
+    assert f"questions that {llm.name} writes" in door.question()
+    door.answer("yes")
+    assert door.commands()[0][-2:] == ["--llm", "ollama:some"] and "--questions" not in door.commands()[0]
+    door = agent.FrontDoor(agent.look(docs), llm)
+    door.question(), door.answer("")                                          # Enter: the usual setup
+    assert door.commands()[0][:2] == ["rag", "index"] and door.question() is None
+    offered = agent.FrontDoor(agent.look(docs)).for_tools()
+    assert "rag_study" in offered["then"]
 
 
 def test_ag16_a_model_only_picks_an_option(tmp_path):

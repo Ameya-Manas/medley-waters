@@ -5,7 +5,7 @@ with the same three calls whatever the algorithm. Data can be any size and any
 mix of numbers, categories, dates and free text, and a GPU is used automatically
 when one is present. The rules are in [SPEC.md](SPEC.md).
 
-What is in it (v0.25.0):
+What is in it (v0.26.0):
 
 | Paradigm | Command | Section |
 |---|---|---|
@@ -226,6 +226,7 @@ mw rag index ./docs                          # PDF, DOCX, HTML, Markdown, text, 
 mw rag ask "How long do refunds take?"       # answer + cited sources
 mw rag chat                                  # follow-up questions remember the conversation
 mw rag search "error E1042"                  # just the best passages, no LLM
+mw rag study ./docs --questions real.csv     # find the setup that finds the most in your documents
 mw rag eval --name base                      # score the setup on questions generated from your docs
 mw rag compare base other                    # two eval runs side by side
 mw rag trace                                 # every step of the last answer
@@ -240,7 +241,8 @@ How a question is answered:
 - **Hybrid search.** Keyword search (BM25) finds exact names, codes and numbers;
   vector search (`BAAI/bge-small-en-v1.5`) finds passages that mean the same thing in
   other words. The two lists are merged (reciprocal rank fusion) and a reranker
-  (`BAAI/bge-reranker-base`) reads each candidate with the question to pick the best 5.
+  (`cross-encoder/ettin-reranker-17m-v1`, 17 million parameters, under a second per question on a CPU)
+  reads each candidate with the question to pick the best 10.
 - **Modes.** `--mode fast` does one search and one answer. `--mode agent` lets the LLM
   search several times (new words, narrower sub-questions, or an exact name or code)
   before answering, using the model's native tool calls when it has them.
@@ -284,6 +286,7 @@ measurable with `mw rag eval` + `mw rag compare`:
 | technique | flag | what it does | costs |
 |---|---|---|---|
 | Tracing (on by default) | `mw rag trace` | records every step of an answer: queries, BM25/dense/fused/reranked scores, prompts, replies, tokens, agent decisions; optional OpenTelemetry or Langfuse export (`--trace-export`) | nothing noticeable |
+| Study ([how it works](docs/rag-study-how-it-works.md)) | `mw rag study DOCS` | compares passage sizes, ways to search, search models and rerankers on your documents, scores the best one once on locked questions against plain `mw rag index`, and builds the better index | 20 or more questions (yours, or written by an LLM), and ten minutes to some hours |
 | Richer evals | `mw rag eval --name X` | context precision and recall, faithfulness, answer relevance, LLM-as-judge correctness, cost per answer; `mw rag compare A B` | judge calls at eval time |
 | Contextual retrieval | `index --contextual` | an LLM writes a short "what this chunk is about" for each chunk before BM25 and embedding | 1 LLM call per chunk, at indexing |
 | Corrective RAG | `--corrective` | grades passages, re-searches when none helps, checks the answer and repairs unsupported sentences | 2-4x LLM calls |
@@ -460,6 +463,7 @@ your documents, all on your machine. Install the extra once: `pip install -e ".[
 | `rag_search` | best passages from your documents with their sources (the agent writes the answer) |
 | `rag_ask` | medley-waters' own cited answer, with `mode`, `corrective`, `verify`, `reranker`, `llm`, `local_only` |
 | `rag_index`, `rag_index_info` | build or update an index; describe it |
+| `rag_study`, `rag_study_passages` | find the best setup for your documents, scored on locked questions (job); places to write such questions about |
 | `inspect_data` | what a file or folder is good for, the next tool to call and what to ask you |
 | `check_data` | reasons why a score on a table would be too good, with questions for you |
 | `train_model` | `mw train` as a background job; returns a job id at once |
@@ -660,6 +664,8 @@ src/medley_waters/
     memory.py         answer cache and conversation memory (SQLite)
     trace.py          per-answer traces (mw rag trace), OpenTelemetry export
     evaluate.py       generated questions, recall@k, faithfulness, LLM judge
+    questions.py      questions that know where their answer is written (mw rag study)
+    study.py          compares setups, scores the best on locked questions (mw rag study)
     storage.py        file helpers that behave the same on every OS
     serving.py        Ray Serve deployment
   recommend/          recommendation systems (SPEC U)
@@ -801,7 +807,7 @@ mw train ...
 - **Early stopping of tuning trials** (ASHA) on top of the TPE search that `--tune` uses now.
 - **GPU-only tabular models** to measure on a real NVIDIA machine: TabDPT, RealMLP, and
   Qwen3-Reranker / Qwen3-Embedding for `mw rag`.
-- **Agent:** a study for RAG, advice for fine-tuning, and a UI.
+- **Agent:** advice for fine-tuning, and a UI.
 - **Clustering** as a plugin pack on the same registry.
 - **Fine-tuning:** models split across GPUs. DPO when
   someone has preference data.

@@ -86,6 +86,11 @@ Two tools, two ways to answer:
   auto mode, corrective RAG, citation checks. Use it to study those techniques, or with a
   local LLM when nothing may leave the machine (`local_only=true`).
 
+`rag_study` finds the best setup for these documents ([how](rag-study-how-it-works.md)). It needs questions whose answers stand in
+them, and here the agent helps: `rag_study_passages` shows it random places, it writes questions about them with the
+sentences that answer them, and code checks that those sentences are really there. The user's own questions are worth more, so
+the tool tells the agent to ask for them first.
+
 ## 5. Tabular tools: long work as jobs
 
 Training can take an hour; a client waits for one tool call much less patiently (and

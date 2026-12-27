@@ -276,7 +276,7 @@ which one fits:
 |---|---|---|
 | a table with one row per case (houses, customers, tests) | predict a column | the study of this page |
 | a list of who bought, watched or rated what | recommend items to people | `mw recommend study`, or `mw recommend train` |
-| a folder of documents, or a table of texts | ask questions, and get answers with their sources | `mw rag index`, then `mw rag ask` |
+| a folder of documents, or a table of texts | ask questions, and get answers with their sources | `mw rag index` or `mw rag study`, then `mw rag ask` |
 | questions with answers, conversations | teach a small language model to answer like that | `mw finetune check`, then `mw finetune train` |
 
 ```
@@ -311,7 +311,8 @@ thing people sent us" (a column). With numbers it was unreliable and once made o
   longer, for [a score that can be trusted and more settings](recommend-study-how-it-works.md)?
 - *Documents:* may the passages go to an online model (only if you have chosen one; Enter means no)? Shall search models for many
   languages be used (only if the texts are not English)? Shall pictures of the pages be searched (only if PDF files
-  hold no text)? After indexing it asks for a question whose answer you know. That is the quickest test there is.
+  hold no text)? Shall it first look for the [setup that finds the most](rag-study-how-it-works.md) (Enter means no, since it takes
+  long; a file with real questions is the best test)? After indexing it asks for a question whose answer you know. That is the quickest test there is.
 - *Fine-tuning:* shall the model learn *how* to answer, or *facts*? This is the most common mistake with fine-tuning. A small
   model learns a tone or a format well, but it mixes up facts. For facts it takes you to document search instead. Before
   training it checks whether the model fits into memory and how long it would take, and asks again.
@@ -348,7 +349,7 @@ judgement of one reader, and popular datasets are tidier than most people's file
 | `hotchpotch/bekko-embedding-v1-a25m` | 92% | 90% | 90% | 92% | 86% | 83% |
 | words only (BM25, always used as well) | 94% | 90% | 86% | 81% | 67% | 83% |
 
-The usual reranker is a second trap. On 40 Arabic questions it brought the share of right first passages *down* from 85% to 63%. So the
+The reranker that was usual until 0.25 is a second trap. On 40 Arabic questions it brought the share of right first passages *down* from 85% to 63%. So the
 suggestion is a pair, with `cross-encoder/mmarco-mMiniLMv2-L12-H384-v1` as the reranker (90% on 60 other Arabic questions, 92% in Hindi).
 Both are at least as fast as the usual ones on a CPU. A larger one such as `BAAI/bge-m3` may do better, but takes far longer without a GPU; we did
 not measure it. By hand:

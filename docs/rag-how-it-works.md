@@ -5,7 +5,8 @@ and how to see it working on your own documents. The rules each one follows are 
 [SPEC.md](../SPEC.md) section Q (the rule number is given with each heading).
 
 The order matters: **tracing** and **evaluation** come first because they are how you
-see and measure the other four.
+see and measure the other four. To find the best passage size, search model and reranker for your documents in one go, see
+[mw rag study](rag-study-how-it-works.md).
 
 - [1. Tracing: watch every step](#1-tracing-watch-every-step-q-18)
 - [2. Evaluation: measure, then compare](#2-evaluation-measure-then-compare-q-15-q-19-q-20)
@@ -59,12 +60,12 @@ An example (shortened):
 ```
 Trace 20261207-101501-a3f9c2  9.31s  How long do refunds take?
 |- cache-lookup [span] 1ms  hit=false
-|- search [retriever] 412ms  query=How long do refunds take?  confidence=0.91  found=5
+|- search [retriever] 412ms  query=How long do refunds take?  confidence=0.91  found=10
 |  |- dense [retriever] 38ms  model=BAAI/bge-small-en-v1.5
 |  |    dense: [["returns.md#0:0", 0.83], ...]
 |  |- bm25 [retriever] 1ms
 |  |- fuse [span] 0ms  method=rrf
-|  `- rerank [retriever] 371ms  reranker=BAAI/bge-reranker-base  scored=30  confidence=0.91
+|  `- rerank [retriever] 371ms  reranker=cross-encoder/ettin-reranker-17m-v1  scored=30  confidence=0.91
 `- llm:answer [generation] 8890ms  provider=hf  model=Qwen/...  input_tokens=812  output_tokens=31
 ```
 
@@ -291,7 +292,9 @@ the chunk that holds its answer. Defaults otherwise (bge-small embedder, BM25, R
 bge-reranker-base). LLM: Qwen2.5-1.5B-Instruct on a 4-core CPU (about 3 tokens/s), also
 the judge; contexts by Qwen2.5-0.5B-Instruct. This is a small, easy corpus and a very
 small model: read the numbers as a worked example of *how to measure*, not as verdicts
-on the techniques.
+on the techniques. (Since version 0.26 the usual reranker is `ettin-reranker-17m`, and passages have
+250 tokens: with the 500 that mw used in practice, bge-reranker-base did harm.
+[What we found](rag-study-how-it-works.md#5-what-we-found-in-mw-itself).)
 
 **Retrieval** (`recall@5` = the right chunk is among the 5 given to the LLM):
 
