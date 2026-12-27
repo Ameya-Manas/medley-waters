@@ -102,9 +102,9 @@ def test_q42_question_files_with_the_usual_names(tmp_path):
 
 
 def test_q42_sentences():
-    text = 'It costs 3.50 euros. "Really?" she asked.\nYes! 雨が降る。道が濡れる。\n\nLast line'
+    text = 'It costs 3.50 euros. "Really?" she\nasked.\nYes! 雨が降る。道が濡れる。\n\nLast line'
     got = [text[a:b].strip() for a, b in sentences(text)]
-    assert got == ["It costs 3.50 euros.", '"Really?"', "she asked.", "Yes!", "雨が降る。", "道が濡れる。", "Last line"]
+    assert got == ["It costs 3.50 euros.", '"Really?"', "she\nasked.", "Yes!", "雨が降る。", "道が濡れる。", "Last line"]
 
 
 # ---- Q-43: questions by a language model, checked by code --------------------------------------------------
@@ -230,6 +230,7 @@ def test_q47_a_study_with_questions_of_people(tmp_path, light):
     tried = {e["label"]: e for e in r["experiments"]}
     assert len(tried) == len(r["experiments"]) >= 16 and any("mine/" not in x and "reranker reranker" in x for x in tried)
     assert {e["size"] for e in r["experiments"]} >= set(study_module.SIZES)
+    assert {e["search"] for e in r["experiments"]} == set(study_module.SEARCHES)
     t = r["test"]
     assert t["questions"] == q["locked"]["people"] and t["plain"]["interval"][0] <= t["plain"]["score"] <= t["plain"]["interval"][1]
     if "study" in t:
@@ -255,6 +256,7 @@ def test_q47_few_real_questions_are_the_locked_test(tmp_path, light):
     r = run_study([tmp_path / "docs"], folder=tmp_path / "run", questions=rows[:21], llm=llm, settings=StudySettings(write=40))
     assert r["questions"]["compare"] == {"people": 0, "model": 40} and r["questions"]["locked"] == {"people": 21, "model": 0}
     assert llm.unloaded and r["questions"]["writer"] == "test:writer"
+    assert {e["search"] for e in r["experiments"]} == {"both"}         # written questions may not choose the way to search
     # without a single real question both halves are written ones, and the report says what that means
     r = run_study([tmp_path / "docs"], folder=tmp_path / "run2", llm=Writer(), settings=StudySettings(write=40))
     assert r["questions"]["locked"]["model"] == 20 and "easier to find" in "\n".join(study_module.summary(r))

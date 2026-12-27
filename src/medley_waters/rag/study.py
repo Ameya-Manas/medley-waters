@@ -432,7 +432,7 @@ class _Study:
             "delivered": "study" if chosen != Setup() else "plain", "setup": {**asdict(chosen), "top_k": top_k},
             "description": f"{chosen.label()}, {top_k} at a time", "settings": chosen.overrides(top_k),
             "index": str((self.folder / "index").resolve()),
-            "commands": {"plain": self._command(Setup(), RagConfig().retrieval.top_k), "delivered": self._command(chosen, top_k)},
+            "commands": {"plain": self._command(Setup(), self.bench.top_k(Setup())), "delivered": self._command(chosen, top_k)},
             "seconds": {k: round(v, 1) for k, v in self.seconds.items()},
         }
         from .storage import atomic_write_json, atomic_write_text
@@ -484,9 +484,13 @@ class _Study:
         embedders = list(dict.fromkeys([*more["embedders"], *self.s.embedders]))
         rerankers = [r for r in dict.fromkeys([*more["rerankers"], *self.s.rerankers]) if r != "none"]
         base = replace(plain, reranker=None)
-        self.say(f"Plain mw rag, and {len(SIZES)} passage sizes with 3 ways to search ...")
+        # How many words a written question shares with the text is a habit of its writer: one model's questions made
+        # search by words look best, another's search by meaning, and people needed both. They may not choose.
+        ways = list(SEARCHES) if 2 * _count(self.work)["people"] >= len(self.work) else ["both"]
+        self.say(f"Plain mw rag, and passages of {', '.join(map(str, SIZES[:-1]))} and {SIZES[-1]:,}"
+                 + (f" with {len(ways)} ways to search" if len(ways) > 1 else "") + " ...")
         look([plain])
-        look(replace(base, size=n, search=how) for n in SIZES for how in SEARCHES)
+        look(replace(base, size=n, search=how) for n in SIZES for how in ways)
         self.say("Other embedding models, and titles in front of the passages ...")
         top = best(s for s in until if not s.reranker)[0]
         dense = top if top.search != "words" else best(s for s in until if not s.reranker and s.search != "words")[0]

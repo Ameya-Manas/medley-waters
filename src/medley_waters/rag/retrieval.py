@@ -97,10 +97,10 @@ class SearchResult:
     confidence: Optional[float] = None
 
 
-# The raw score of a reranker that becomes 0.5. This one was trained to order passages, and even useless ones get
+# The raw score of a reranker that becomes 0.5. These were trained to order passages, and even useless ones get
 # scores above 0: without the shift, auto mode would never search again. Measured in
 # docs/rag-study-how-it-works.md, section 5.
-_EVEN = {"cross-encoder/ettin-reranker-17m-v1": 6.5}
+_EVEN = {"cross-encoder/ettin-reranker-17m-v1": 6.5, "cross-encoder/ettin-reranker-32m-v1": 6.5}
 _LONGEST = 1024          # word pieces of question and passage that a reranker reads, if it can read as many
 
 

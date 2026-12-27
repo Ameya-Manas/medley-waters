@@ -73,7 +73,8 @@ four sizes for corona papers, and the worst but one for IBM support pages, where
    cannot invent an answer.
 2. **Lock.** The questions are cut in two, and no document has questions on both sides. If you have fewer than 60 real
    questions, all of them are locked: they are the most honest test, and questions by the model do the comparing.
-3. **Compare**, from cheap to expensive: four sizes with three ways to search; then two other embedding models; then titles in
+3. **Compare**, from cheap to expensive: four sizes with three ways to search (only by words, only by
+   meaning, both; section 6 says why written questions may not choose this); then two other embedding models; then titles in
    front of the passages; then two rerankers on the best setups of the three best sizes.
 4. **Keep only what is sure.** The best setup replaces the usual one only if its gain is more than two standard errors, question by
    question. With thirty setups one is always lucky.
@@ -138,8 +139,80 @@ mode would never have searched again, and no test of the ranking would have show
 | now | 81% | 13% | 0% |
 
 It is far from perfect: in support pages, a page about a similar problem looks just as good as the right one. When the language model
-says that the passages are not enough, the agent starts as well.
+says that the passages are not enough, the agent starts as well. The larger one of the same family, `ettin-reranker-32m`, which the study
+tries, gets the same shift (5%, 6% and 0% sent by mistake; 90%, 15% and 0% rightly).
 
 **A second trap: the words before a question.** Many embedding models were trained with a fixed phrase in front of every question. mw knew
 that phrase for three families of models. For others it now takes it from the model itself. For `snowflake-arctic-embed-s` the
 search by meaning went from 0.75 to 0.89 (encyclopedia) and from 0.41 to 0.56 (corona papers).
+
+## 6. Are questions by a language model good enough?
+
+Most people have no list of real questions, so the study lets a language model write some. Research warns about this. In
+[one study](https://arxiv.org/pdf/2609.14579) search found the right passage for 82 to 90% of written questions and for 53 to 55% of
+real ones, and the order of the setups turned around. [Another](https://arxiv.org/abs/2508.11758v1) found that written questions agree
+fairly well with real ones about the settings of the search. We scored 15 setups with both kinds, on two of our collections:
+
+| Score | IBM support: 200 real | 60 by Qwen3.5 9B | Corona papers: 200 real | 48 by Claude |
+|---|---|---|---|---|
+| Words and meaning, passages of 125 | 0.53 | 0.89 | 0.70 | 0.67 |
+| 250 | 0.70 | 0.93 | 0.64 | 0.71 |
+| 500 | 0.71 | 0.87 | 0.53 | 0.57 |
+| 1,000 | 0.59 | 0.68 | 0.25 | 0.29 |
+| With reranker, 125 | 0.58 | 0.94 | 0.77 | 0.78 |
+| 250 | 0.73 | **0.99** | **0.79** | **0.79** |
+| 500 | **0.76** | 0.83 | 0.54 | 0.51 |
+| Only by words, 250 | 0.64 | 0.95 | 0.65 | 0.59 |
+| Only by meaning, 250 | 0.69 | 0.89 | 0.53 | 0.76 |
+
+Three lessons:
+
+- **The level can be far off.** Qwen's questions make the search look nearly perfect. People who ask IBM describe their
+  trouble in 40 words, and few of those words stand in the answer. So the report warns you when all locked questions are written ones. (The
+  two writers worked on different collections, so the table does not say which one is better.)
+- **They choose size and reranker well enough here.** The setup that the written questions like best is, for real questions, the best
+  one or 0.03 below it. Two collections are not a proof.
+- **They may not choose between words and meaning.** Look at the last two rows. Qwen repeats words of the text and so
+  prefers search by words. Claude avoided them, as the instructions ask, and prefers search by meaning. That is a habit of the writer
+  and says nothing about your users. So when written questions do the comparing, the study always searches by both.
+
+The best plan: let a model write the questions that compare, and **collect 20 or more real ones for the locked test**. Search logs,
+support mails, or five colleagues with ten minutes will do.
+
+## 7. Measured
+
+@@SEVEN@@
+
+## 8. Alternatives, and why they are not the default
+
+| Alternative | What it is | Why not here |
+|---|---|---|
+| Try every combination | all sizes with all models and all rerankers | Hundreds of setups, for hardly more: in [a study with 162 setups](https://arxiv.org/abs/2505.03452) about ten tries came as far as all of them, and going greedily, knob by knob, was as good as anything cleverer |
+| Bayesian or agentic search ([AutoRAG](https://github.com/Marker-Inc-Korea/AutoRAG), [Agentic AutoRAG](https://arxiv.org/pdf/2610.08452)) | a model decides what to try next | Worth it when a try is expensive and there are many knobs. Our tries share vectors and take a minute |
+| Judge the *answers* | a language model writes answers with each setup, another one grades them | It measures what you want in the end. But every question costs an answer and a grade per setup, and the noise of both hides small differences. `mw rag eval` does it for one setup |
+| Recall@k, nDCG, MRR | the usual scores of search | They count passages, so they cannot compare sizes (section 4) |
+| Overlap | how much neighbouring passages share | mw takes a tenth. [A systematic comparison](https://arxiv.org/html/2601.14123v1) found no gain from more |
+| Parent and child passages | search small passages, let the model read the larger ones around them | A good idea for texts where small passages lose their topic. It needs a second kind of index; on our list |
+| *Semantic chunking* | cut where the topic changes, found by a model | Several times the work while indexing, and no steady gain over cutting at paragraphs in the comparisons we read |
+| Contextual retrieval | a language model writes a line about each passage | `mw rag index --contextual`. One call per passage, too slow to compare on a PC. Titles in front are the cheap version, and the study tries them |
+| Teach the search model | fine-tune the embedding model or the reranker on your questions | Can gain more than any knob, and needs thousands of questions and a GPU |
+| Larger search models | such as Qwen3-Embedding, bge-m3, gte-modernbert | `--embedder NAME` and `--reranker NAME` add any model of Hugging Face to the study. On a CPU, indexing takes hours with many of them |
+
+## 9. What it cannot tell you
+
+- **Whether the answers are right.** The study checks that the language model gets to read the right text, not what it makes of it.
+  Try `mw rag eval`, or read twenty answers yourself.
+- **What to do when the answer is in no document.** All its questions have one.
+- **Questions that need several documents** ("which of our pumps is the lightest?"). A question has one place. The agent mode of
+  `mw rag ask` is made for the others.
+- **Pictures and scans.** It searches text.
+- **A second honest answer from the same questions.** Once you have seen the report and changed something, the locked questions are no longer
+  unseen. The report of the next study says so.
+
+## 10. Things to try
+
+1. Write down 20 questions that people really asked you, each with the sentence that answers it, and run the study. Then look
+   at `report.md`: what does the size alone do?
+2. Look at the questions that no setup answered. Often the document says it in a table, or in a picture.
+3. Run `mw rag search "..." --index mw-models/<study>/index` with one of them and see what came first instead.
+4. Compare your own favourite model: `--embedder BAAI/bge-base-en-v1.5`, or `--reranker BAAI/bge-reranker-v2-m3` with a GPU.
