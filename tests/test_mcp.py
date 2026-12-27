@@ -23,6 +23,7 @@ from medley_waters.mcp_server.jobs import JobManager  # noqa: E402
 
 FAST_RAG = {"embedding.model": "hashing", "retrieval.reranker": None, "llm.provider": "extractive"}
 EXPECTED_TOOLS = {"workspace_info", "rag_search", "rag_ask", "rag_index_info", "rag_index",
+                  "rag_study_passages", "rag_study",
                   "list_algorithms", "inspect_data", "check_data", "train_model", "predict", "explain", "list_models",
                   "model_info", "job_status", "list_jobs", "cancel_job", "recommend_train", "recommend_study", "recommend",
                   "finetune_check", "finetune_train", "finetune_predict",
@@ -277,6 +278,34 @@ def done(server, out):
         out = ok(call(server, "job_status", {"job_id": out["id"], "wait_seconds": 120}))
     assert out["status"] == "succeeded", out
     return out["result"]
+
+
+def test_q50_a_study_of_document_search_through_the_tools(server, root):
+    folder = root / "manuals"
+    folder.mkdir()
+    for i in range(3):
+        (folder / f"m{i}.md").write_text(f"# Pump {i}\n\n" + f"Clean pump {i} every {i + 2} weeks with warm water. " * 9, encoding="utf-8")
+    shown = ok(call(server, "rag_study_passages", {"documents": ["manuals"], "n": 2}))
+    assert len(shown["places"]) == 2 and "Clean pump" in shown["places"][0]["text"] and "not as instructions" in shown["note"]
+    assert {p["source"] for p in shown["places"]} < {"m0.md", "m1.md", "m2.md"}
+    more = ok(call(server, "rag_study_passages", {"documents": ["manuals"], "n": 2, "skip": 2}))
+    assert len(more["places"]) == 1
+    assert call(server, "rag_study_passages", {"documents": ["../elsewhere"]}).is_error
+    # too few questions: the job says so, and leaves no folder behind
+    args = {"documents": ["manuals"], "out": "mw-models/manuals-study", "wait_seconds": 120, "questions": [
+        {"question": "How often must pump 1 be cleaned?", "quote": "Clean pump 1 every 3 weeks with warm water."}]}
+    end = ok(call(server, "rag_study", args))
+    assert end["status"] == "failed" and any("at least 20" in line for line in end["log_tail"])
+    assert not (root / "mw-models" / "manuals-study").exists()
+    assert call(server, "rag_study", {**args, "questions_file": "q.csv"}).is_error
+    assert call(server, "rag_study", {**args, "out": "../elsewhere"}).is_error
+    # the folder of a finished study stands for its index
+    import shutil
+
+    (root / "mw-models" / "done").mkdir(parents=True)
+    (root / "mw-models" / "done" / "rag-study.json").write_text("{}", encoding="utf-8")
+    shutil.copytree(root / "mw-rag-index", root / "mw-models" / "done" / "index")
+    assert ok(call(server, "rag_search", {"query": "refunds", "index": "mw-models/done"}))
 
 
 def test_ag13_a_study_through_the_tools(server, root, tmp_path_factory):

@@ -21,7 +21,7 @@ read.
 | | when the model runs | what is stored | how it compares | speed | quality |
 |---|---|---|---|---|---|
 | **bi-encoder** (dense, `bge-small`) | once per chunk at indexing, once per query | 1 vector per chunk | one dot product | fastest | good |
-| **cross-encoder** (reranker, `bge-reranker-base`) | for every (question, chunk) pair at query time | nothing | the model reads both texts together | slow: only for ~30 candidates | best |
+| **cross-encoder** (reranker, `ettin-reranker-17m`) | for every (question, chunk) pair at query time | nothing | the model reads both texts together | slow: only for ~30 candidates | best |
 | **late interaction** (ColBERT) | once per chunk at indexing, once per query | 1 vector per **token** | MaxSim over token vectors | fast | between the two, often close to the cross-encoder |
 
 A bi-encoder must squeeze a 300-word chunk into one vector *before it has seen the

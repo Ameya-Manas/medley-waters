@@ -665,7 +665,8 @@ search, the `hashing` embedder and the extractive answerer still work.
   overrides the defaults. Unknown sections, settings or values MUST fail with the list
   of valid ones.
 - **Q-2 Defaults only.** Auto mode uses the defaults; it does not search over pipeline
-  setups. `mw rag eval` (Q-15) is how a user compares setups.
+  setups. `mw rag eval` (Q-15) is how a user compares setups by hand, and `mw rag study`
+  (Q-42 to Q-50) searches over them on request.
 - **Q-3 Stored settings.** The index folder keeps the configuration it was built with
   (`config.yaml`) and the document paths as absolute paths, so `ask`, `serve` and a
   later `index` need no flags. Query-time settings (retrieval, LLM, agent, cache) MAY be
@@ -679,7 +680,7 @@ search, the `hashing` embedder and the extractive answerer still work.
   to parse is reported (`failed`) and the rest are indexed. Each chunk keeps its source,
   title, heading, and page/row/item so citations can point at them.
 - **Q-5 Chunking.** Sizes are counted in tokens estimated as words plus punctuation (no
-  tokenizer download). `recursive` (default, 500 tokens, 50 overlap) splits on
+  tokenizer download). `recursive` (default, 250 tokens, 25 overlap) splits on
   paragraphs, then lines, sentences, clauses and words, only as far as needed, and packs
   neighbours up to the size with overlap; `fixed` uses word windows; `page` keeps a page
   or row whole unless it is over the size; `none` never splits. No chunk crosses a page
@@ -707,8 +708,10 @@ search, the `hashing` embedder and the extractive answerer still work.
 - **Q-10 Hybrid search.** Each retriever returns `candidates` (50) chunks; `rrf`
   (default; score = sum of 1/(60 + rank)) or `weighted` (min-max scaled, `dense_weight`)
   fusion merges them; a cross-encoder (`retrieval.reranker`, default
-  `BAAI/bge-reranker-base`, `none` to turn off) rescores the best `rerank_candidates`
-  (30) in 0..1, and the best `top_k` (5) go to the LLM. The best reranker score is the
+  `cross-encoder/ettin-reranker-17m-v1`, `none` to turn off) rescores the best `rerank_candidates`
+  (30) in 0..1, and the best `top_k` (10) go to the LLM. A reranker reads up to 1,024 word pieces when it
+  can. The default one was trained to order passages, not to say whether one is relevant; its raw scores
+  are shifted by a measured constant, so that `agent.escalate_below` keeps its meaning. The best reranker score is the
   search's `confidence` (None without a reranker).
 - **Q-11 Answering modes and LLMs.** `fast` runs one search and one LLM call. `agent` lets
   the LLM loop: it starts from a search on the question, then each turn replies with a
@@ -1004,6 +1007,51 @@ search, the `hashing` embedder and the extractive answerer still work.
   compares them with the defaults on BEIR SciFact; defaults change only when a model
   wins there by a margin worth its cost (results in `docs/agentic-rag-how-it-works.md`).
   `benchmarks/agentic_rag.py` measures Q-35..Q-40 on HotpotQA and SQuAD 2.0.
+
+`mw rag study DOCUMENTS` finds the setup that finds the most in these documents
+(`docs/rag-study-how-it-works.md`):
+
+- **Q-42 Questions know their place.** A test question carries its *evidence*: the text of the
+  documents that answers it. A question of a person comes with a `quote`, or with an `answer`, and
+  optionally a `source` (the name of the document); code finds the place, ignoring case, spaces and punctuation.
+  A short quote or answer is widened to its whole sentence. An answer that is not there word for word may
+  stand where at least 60% of its words (rare ones count more) are together in three sentences. A
+  place that is missing or not unique is never guessed: the question is left out and reported with the reason.
+- **Q-43 Written questions.** With a language model, questions are written about places of about 350
+  tokens, spread over the documents and cut at random sentences, so that they fit no passage size
+  better than another. The model names the numbers of the sentences that answer its question; the evidence is
+  copied by code. Questions that point at the text ("this passage"), copy it, or name no valid sentences are
+  thrown away and counted.
+- **Q-44 Two halves.** At least 20 questions are needed. With 60 or more from people, half of those are locked
+  away; with 20 to 59, all of them are locked and written ones do the comparing; otherwise all questions are divided in halves. No
+  document has questions on both sides, unless a third of all questions are about one document.
+- **Q-45 Judged by reading.** The passages of a setup are read best first. A question is answered at the passage
+  with which half of its evidence (runs of five words, passages of the right document only) has been seen. The
+  score is 500 / max(500, tokens read so far), and 0 when that does not happen within the passages that
+  the language model gets. Every setup gives it about the same amount of text (`--read`, by
+  default what plain `mw rag` gives), so its `top_k` follows from the size of its passages.
+- **Q-46 Titles.** `chunking.titles` (`mw rag index --titles`, off by default) puts the title of the document and the
+  heading above a chunk in front of it for keyword search, vectors and the reranker. The LLM reads the
+  bare chunk, and an index without it keeps its fingerprint.
+- **Q-47 What is compared.** Plain `mw rag index`; passages of 125, 250, 500 and 1,000 tokens with keyword search, search by
+  meaning and both, without a reranker; other embedding models; titles; and rerankers on the best setups of
+  the three best sizes. The models are for English or for many languages, after the texts (`--languages`), and `--embedder`
+  and `--reranker` add more. In a collection of more than a million tokens, setups are compared on the documents with
+  questions and random others up to that size. A setup that fails, or for which there is no time left
+  (`--max-hours`), is reported as such.
+- **Q-48 The verdict.** The best setup replaces plain only if its gain over plain on the comparing questions
+  is more than two standard errors. Then the locked questions are opened once, for both, with 95% intervals from
+  2,000 resamples. The one with the better score is delivered. The report says when all locked questions were
+  written by a model, when they are fewer than 50, and when earlier studies in neighbouring folders opened some of them.
+- **Q-49 The result** is an index over all documents in the folder of the study (`index/`), built with the vectors that the
+  study has computed already, next to `report.md`, `report.json`, `questions.jsonl` and `log.jsonl`. The report ends
+  with the two `mw rag index` commands that build the plain and the delivered index without a study. The index MUST rank
+  passages as the study did.
+- **Q-50 In the agent and the MCP server.** `mw agent` offers the study for collections of 50 kB or more
+  (recommended answer: no, it takes long), with a file of questions, or with written ones when there is a language model
+  that may see the texts. MCP: `rag_study_passages` shows places to write questions about, and `rag_study` runs the study as a
+  job with questions of people and of the assistant. Unlike the command, the tool uses no language model of
+  its own unless `llm` names one.
 
 ## 7j. MCP server (P)
 

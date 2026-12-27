@@ -233,7 +233,7 @@ on BEIR SciFact against the defaults (`benchmarks/rag_models.py`, first 50 test 
 |---|---|---|---|---|---|
 | dense bge-small | 0.782 | 0.659 | 0.906 | 0.751 | 0.04 |
 | hybrid BM25 + bge-small, no reranker | 0.847 | 0.749 | 0.921 | 0.834 | 0.02 |
-| hybrid + bge-reranker-base (default) | 0.796 | 0.665 | 0.894 | 0.770 | 8.2 |
+| hybrid + bge-reranker-base (default until 0.25) | 0.796 | 0.665 | 0.894 | 0.770 | 8.2 |
 | hybrid + Qwen3-Reranker-0.6B | not finished | | | | over 70 |
 
 Two findings. First, Qwen3-Reranker-0.6B is impractical on a CPU: it reads every
@@ -250,7 +250,11 @@ this is one data set, not a verdict; but it is a reason to run `mw rag eval
 Qwen3-Embedding-0.6B was not measured on this CPU: indexing the 5,183 abstracts was on
 course for about 75 minutes (bge-small: about 4). On a GPU it is a reasonable
 `--embedder` to try (it beat bge for new-item text in the recommendation work, see
-`docs/recommend-advanced-how-it-works.md`). Defaults stay as they are.
+`docs/recommend-advanced-how-it-works.md`).
+
+Since version 0.26 the default reranker is
+[ettin-reranker-17m](rag-study-how-it-works.md#5-what-we-found-in-mw-itself): smaller, better on our tests and
+about 25 times as fast on a CPU.
 
 ## What we chose not to build, and why
 

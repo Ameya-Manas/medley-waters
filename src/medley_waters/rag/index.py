@@ -199,8 +199,10 @@ class RagIndex:
     # ---- building --------------------------------------------------------------------
     @classmethod
     def build(cls, folder: str | os.PathLike, config: RagConfig,
-              progress: Optional[Callable[[str], None]] = None, llm=None) -> tuple["RagIndex", dict]:
-        """Create or incrementally update the index in ``folder``. Returns (index, report)."""
+              progress: Optional[Callable[[str], None]] = None, llm=None,
+              known: Optional[dict[str, np.ndarray]] = None) -> tuple["RagIndex", dict]:
+        """Create or incrementally update the index in ``folder``. Returns (index, report).
+        ``known`` holds vectors by the text they stand for, from the same embedding model (Q-49)."""
         folder = Path(folder)
         say = progress or (lambda msg: log.info(msg))
         t0 = time.time()
@@ -297,14 +299,18 @@ class RagIndex:
         vectors = None
         n_new = 0
         if config.retrieval.dense and chunks:
-            need = [i for i, r in enumerate(reuse_rows) if r < 0]
+            known = known or {}
+            need = [i for i, r in enumerate(reuse_rows) if r < 0 and search_text(chunks[i]) not in known]
             n_new = len(need)
             fresh = cls._embed([search_text(chunks[i]) for i in need], config, say) if need else None
-            dim = (fresh.shape[1] if fresh is not None else old.vectors.shape[1])
+            dim = (fresh.shape[1] if fresh is not None else len(next(iter(known.values()))) if known
+                   else old.vectors.shape[1])
             vectors = np.zeros((len(chunks), dim), dtype=np.float32)
             for i, r in enumerate(reuse_rows):
                 if r >= 0:
                     vectors[i] = old.vectors[r]
+                elif (text := search_text(chunks[i])) in known:
+                    vectors[i] = known[text]
             if fresh is not None:
                 vectors[need] = fresh
         say(f"{len(chunks)} chunks ({n_new} embedded now, {len(chunks) - n_new} reused)")

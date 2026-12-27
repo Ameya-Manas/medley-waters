@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import re
 import shlex
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Optional
@@ -24,6 +25,7 @@ from .talk import NO, UNSURE, YES, find_column
 # For texts that are not English. The usual pair finds little in Russian, Hindi or Arabic (docs, section 9).
 MULTILINGUAL = ("intfloat/multilingual-e5-small", "cross-encoder/mmarco-mMiniLMv2-L12-H384-v1")
 RAG_TABLES = (".csv", ".tsv", ".json", ".jsonl")     # tables that mw rag reads, row by row
+WORTH_A_STUDY = 50_000                               # bytes; in less text any search finds the place
 SAMPLE = 8                                           # documents read to know language and scans
 ENGLISH = frozenset("the of and to in is that for it with as was are on this be by not or from at an which".split())
 
@@ -73,6 +75,7 @@ class FrontDoor:
         self._frame: Optional[pd.DataFrame] = None
         self._sample: Optional[dict[str, Any]] = None
         self._study: Optional[bool] = None                 # can these events have a study?
+        self.moment = time.strftime("%Y%m%d-%H%M%S")       # in the names of new folders
         said, seen = kind_from_words(goal), look.kind if look.sure else None
         if said is not None and said not in {g.kind for g in look.guesses}:
             said = seen = None                             # their words and their data disagree: ask
@@ -127,6 +130,8 @@ class FrontDoor:
             return self._take(q, q.default)
         if text.endswith("?"):                             # a question back is no choice, whatever words are in it
             return self._interpret(q, text)
+        if q.key == "rag_study" and re.search(r"\.(csv|tsv|xlsx?|jsonl?|parquet)\W*$", low):
+            return self._questions_file(q, text.strip(" .\"'"))
         if low.isdigit() and q.options:
             if 1 <= int(low) <= len(q.options):
                 return self._take(q, q.options[int(low) - 1][0])
@@ -156,6 +161,17 @@ class FrontDoor:
         if q.key == "kind" and (kind := kind_from_words(low)):
             return self._take(q, kind)
         return self._interpret(q, text)
+
+    def _questions_file(self, q: Question, name: str) -> str:
+        """A file with test questions, if it can serve."""
+        from ..rag.questions import read_file
+
+        try:
+            rows = read_file(Path(name).expanduser())
+        except (OSError, ValueError) as exc:
+            return f"I cannot use that file: {exc}."
+        said = self._take(q, str(Path(name).expanduser()))
+        return said or f"Good: {len(rows)} questions."
 
     def _take(self, q: Question, value: Any) -> str:
         if q.key == "kind":
@@ -260,6 +276,14 @@ class FrontDoor:
             out.append(Question("online", f"{self.llm.name} is an online service: to answer a question it receives the "
                                 "passages that were found. May your texts be sent there?",
                                 [(True, "yes"), (False, "no, use only models on this computer")], False, "Enter for no"))
+        size = sum(Path(f).stat().st_size for f in _files(self.look.path))
+        if not self.answers.get("visual") and size >= WORTH_A_STUDY:     # a study judges text, not pictures of pages
+            writer = self.llm is not None and (self.answers.get("online") is True or not is_online(self.llm))
+            options = [(True, f"yes, with test questions that {self.llm.name} writes")] if writer else []
+            out.append(Question("rag_study", "Shall I first find out which setup finds the most in your documents? It compares "
+                                "passage sizes, search models and rerankers, and takes from ten minutes to some hours. The best "
+                                "test is a file with real questions and their answers: type its name if you have one.",
+                                options + [(False, "no, use the usual setup")], False, "Enter for no, or the name of the file"))
         return out
 
     def _texts(self) -> dict[str, Any]:
@@ -378,16 +402,32 @@ class FrontDoor:
 
     @property
     def index(self) -> str:
-        stem = re.sub(r"[^A-Za-z0-9_-]+", "-", Path(self.look.path).resolve().stem.split("*")[0]).strip("-")
-        return self.out or f"mw-rag-index-{stem or 'texts'}"
+        stem = re.sub(r"[^A-Za-z0-9_-]+", "-", Path(self.look.path).resolve().stem.split("*")[0]).strip("-") or "texts"
+        if not self.answers.get("rag_study"):
+            return self.out or f"mw-rag-index-{stem}"
+        return str(Path(self.out or f"mw-models/{stem}-rag-study-{self.moment}") / "index")
 
     def _rag(self) -> list[list[str]]:
+        if study := self.answers.get("rag_study"):
+            cmd = ["rag", "study", self.look.path, "-o", str(Path(self.index).parent)]
+            if study is not True:
+                cmd += ["--questions", study]
+            if self.answers.get("multilingual") is not None:
+                cmd += ["--languages", "many" if self.answers["multilingual"] else "english"]
+            return [cmd + self._writer() + self._common() + (["--seed", str(self.seed)] if self.seed else [])]
         cmd = ["rag", "index", self.look.path, "--index", self.index]
         if self.answers.get("multilingual"):
             cmd += ["--embedder", MULTILINGUAL[0], "--reranker", MULTILINGUAL[1]]
         if self.answers.get("visual"):
             cmd += ["--visual"]
         return [cmd + self._common()]
+
+    def _writer(self) -> list[str]:
+        """Who may write test questions for a study."""
+        if self.llm is None or is_online(self.llm) and self.answers.get("online") is not True:
+            return ["--llm", "none"]
+        cmd = ["--llm", self.llm_name] if self.llm_name not in (None, "auto") else []
+        return cmd + (["--llm-url", self.llm_url] if self.llm_url else []) + (["--local-only"] if self.local_only else [])
 
     def ask_command(self, question: str) -> list[str]:
         """For ``rag``: the command that answers a question from the finished index."""
@@ -442,13 +482,23 @@ class FrontDoor:
                              s.get("time_col") else "a random part of the events"))
             lines.append(f"Lists of {int(a.get('k') or 10)}")
         elif self.kind == "rag":
-            lines.append(f"Cut the texts into passages and make them searchable by words and by meaning, in {self.index}")
+            if a.get("rag_study"):
+                lines.append("Collect test questions " + ("from " + Path(a["rag_study"]).name if a["rag_study"] is not True else
+                             f"that {self.llm.name} writes") + ", and lock a part of them away")
+                lines.append("Compare passage sizes, ways to search, search models and rerankers on the others, and open the "
+                             "locked ones once, for the best setup and the usual one")
+                lines.append(f"Make the texts searchable with the better one, in {self.index}")
+            else:
+                lines.append(f"Cut the texts into passages and make them searchable by words and by meaning, in {self.index}")
             if a.get("multilingual"):
                 lines.append("Use search models for many languages")
             if a.get("visual"):
                 lines.append("Search pictures of the pages too")
-            lines.append("Nothing leaves this computer while indexing" + (
-                "" if a.get("online") else "; answers are written on this computer too") + ". Then you ask questions")
+            sent = a.get("online") and a.get("rag_study") is True
+            lines.append((f"Some passages are sent to {self.llm.name} for the test questions" if sent else
+                          "Nothing leaves this computer while indexing" + (
+                              "" if a.get("online") else "; answers are written on this computer too"))
+                         + ". Then you ask questions")
         elif self.kind == "finetune":
             lines.append("First a check, without training: does it fit in memory, and how long would it take?")
             lines.append("Then, if you agree, teach a small language model and compare its answers with those of the "
@@ -475,7 +525,8 @@ class FrontDoor:
                  "rag": {"documents": [self.look.path]},
                  "finetune": {"data": data, **{k: known[k] for k in ("prompt_col", "answer_col") if known.get(k)}}}
         better = " (with times in the data, recommend_study instead: more settings, and a score that can be trusted)"
-        tool = {"recommend": ("recommend_train", "recommend" + (better if known.get("time_col") else "")), "rag": ("rag_index", "rag_search or rag_ask"),
+        tool = {"recommend": ("recommend_train", "recommend" + (better if known.get("time_col") else "")), "rag": ("rag_index", "rag_search or rag_ask"
+                        " (rag_study instead of rag_index finds the best setup, if the user has the time)"),
                 "finetune": ("finetune_check", "finetune_train, if the user agrees to the time it takes")}[self.kind]
         questions = getattr(self, f"_ask_{self.kind}")()
         return {"kind": self.kind, "tool": tool[0], "then": tool[1], "arguments": given[self.kind], "questions": [
@@ -519,6 +570,8 @@ def _argument(key: str, value: Any) -> dict[str, Any]:
         return dict(zip(("embedder", "reranker"), MULTILINGUAL)) if value else {}
     if key == "study":
         return {"tool": "recommend_study"} if value else {}
+    if key == "rag_study":
+        return {"tool": "rag_study"} if value else {}
     if key == "learn":
         return {} if value == "skill" else {"instead": "inspect_data with kind='rag'"}
     return {key: value} if value not in (False, "auto") else {}

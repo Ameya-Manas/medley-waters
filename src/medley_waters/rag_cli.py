@@ -4,6 +4,7 @@
     mw rag ask "How long do refunds take?"
     mw rag chat                         interactive, with conversation memory
     mw rag search "error E1042"         passages only, no LLM
+    mw rag study ./docs                 find the setup that finds the most, scored on locked questions
     mw rag eval --name base             retrieval and answer metrics on generated questions
     mw rag compare base corrective      two eval runs side by side
     mw rag trace                        every step of the last answer
@@ -17,6 +18,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import sys
 import time
 from pathlib import Path
@@ -72,6 +74,8 @@ def _index_overrides(args) -> dict[str, Any]:
         o["chunking.chunk_size"] = args.chunk_size
     if getattr(args, "chunk_overlap", None) is not None:
         o["chunking.chunk_overlap"] = args.chunk_overlap
+    if getattr(args, "titles", False):
+        o["chunking.titles"] = True
     if getattr(args, "no_bm25", False):
         o["retrieval.bm25"] = False
     if getattr(args, "no_dense", False):
@@ -393,6 +397,28 @@ def cmd_eval(args) -> int:
     return 2 if failed else 0
 
 
+def cmd_study(args) -> int:
+    from .cli import CLIError
+    from .rag.study import StudyError, StudySettings, run_study, summary
+
+    stem = re.sub(r"[^A-Za-z0-9_-]+", "-", Path(args.documents[0]).resolve().stem.split("*")[0]).strip("-") or "documents"
+    out = Path(args.out or f"mw-models/{stem}-rag-study-{time.strftime('%Y%m%d-%H%M%S')}")
+    s = StudySettings(embedders=args.embedder or [], rerankers=args.reranker or [], **{k: getattr(args, k) for k in (
+        "questions", "llm", "llm_url", "local_only", "write", "languages", "read", "max_hours", "device", "seed")})
+    say = (lambda text: None) if args.json or args.quiet else (lambda text: print(text, flush=True))
+    try:
+        r = run_study(args.documents, folder=out, settings=s, say=say)
+    except StudyError as exc:
+        raise CLIError(str(exc)) from exc
+    if args.json:
+        print(json.dumps({**r, "report": str(out / "report.md")}, default=str))
+        return 0
+    print("\n" + "\n".join(summary(r)))
+    print(f"\nThe report, with every setup that was tried: {out / 'report.md'}")
+    print(f'The index over all documents: mw rag ask "your question" --index {out / "index"}')
+    return 0
+
+
 def cmd_compare(args) -> int:
     from .rag.evaluate import compare, load_run, render_comparison
 
@@ -553,7 +579,7 @@ def _add_query_flags(p: argparse.ArgumentParser) -> None:
     g.add_argument("--no-exact-search", action="store_true",
                    help="don't give the agent the exact-text tool (find_text)")
     g.add_argument("--reranker", metavar="NAME|llm|colbert|none",
-                   help="cross-encoder (default BAAI/bge-reranker-base), llm / llm:listwise / "
+                   help="cross-encoder (default cross-encoder/ettin-reranker-17m-v1), llm / llm:listwise / "
                         "llm:pointwise (the LLM ranks passages), colbert[:MODEL] (late interaction), "
                         "or none")
     g.add_argument("--source", choices=("auto", "text", "pages", "both"),
@@ -566,7 +592,7 @@ def _add_query_flags(p: argparse.ArgumentParser) -> None:
                    help="model that reads page images (default: the answering model when it can see "
                         "images, Qwen3-VL for local Hugging Face answers)")
     g.add_argument("--fusion", choices=("rrf", "weighted"))
-    g.add_argument("--top-k", type=int, help="passages given to the LLM (default 5)")
+    g.add_argument("--top-k", type=int, help="passages given to the LLM (default 10)")
     g.add_argument("--candidates", type=int, help="passages per retriever before fusion (default 50)")
     g.add_argument("--max-steps", type=int, help="agent: most searches (default 4)")
     g.add_argument("--escalate-below", type=float,
@@ -618,8 +644,10 @@ def add_rag_parser(sub) -> None:
                     help="sentence-transformers name (default BAAI/bge-small-en-v1.5), "
                          "openai:<model>, or hashing (no download)")
     ix.add_argument("--chunking", choices=("recursive", "fixed", "page", "none"))
-    ix.add_argument("--chunk-size", type=int, help="tokens per chunk (default 500)")
-    ix.add_argument("--chunk-overlap", type=int, help="tokens shared by neighbouring chunks (default 50)")
+    ix.add_argument("--chunk-size", type=int, help="tokens per chunk (default 250)")
+    ix.add_argument("--chunk-overlap", type=int, help="tokens shared by neighbouring chunks (default 25)")
+    ix.add_argument("--titles", action="store_true",
+                    help="search every chunk together with the title of its document and the heading above it")
     ix.add_argument("--exclude", help="comma-separated folder or file patterns to skip")
     ix.add_argument("--no-bm25", action="store_true", help="no keyword index")
     ix.add_argument("--no-dense", action="store_true", help="no vectors (keyword search only)")
@@ -688,6 +716,36 @@ def add_rag_parser(sub) -> None:
     ev.add_argument("--json", action="store_true")
     _add_query_flags(ev)
     ev.set_defaults(func=cmd_eval)
+
+    st = rs.add_parser("study", help="find the setup that finds the most in your documents, with a score that you can trust",
+                       description="Compares passage sizes, keyword search and search by meaning, embedding models and "
+                                   "rerankers with plain mw rag index, by how much text must be read until the answer is "
+                                   "found. Questions that were locked away are opened once, at the end, for the best setup "
+                                   "and the plain one, and the better one becomes the index. Needs questions whose answers "
+                                   "stand in the documents: yours, or written by a language model.")
+    st.add_argument("documents", nargs="+", help="files, folders or globs")
+    st.add_argument("--questions", metavar="FILE",
+                    help="questions of people (CSV, Excel, JSON): columns question and quote (the text that answers it) or "
+                         "answer, and source (the name of the document) if you know it")
+    st.add_argument("--llm", default="auto", metavar="PROVIDER[:MODEL]",
+                    help="writes questions when there are fewer than 60 from people: auto, ollama, hf, anthropic, openai, each "
+                         "with :MODEL if you like, or none")
+    st.add_argument("--llm-url", metavar="URL", help="Ollama or OpenAI-compatible server")
+    st.add_argument("--local-only", action="store_true", help="never send texts to an online model")
+    st.add_argument("--write", type=int, default=150, metavar="N", help="questions by the language model (default 150)")
+    st.add_argument("--embedder", action="append", metavar="NAME", help="an embedding model to try as well (repeatable)")
+    st.add_argument("--reranker", action="append", metavar="NAME", help="a reranker to try as well (repeatable)")
+    st.add_argument("--languages", choices=("auto", "english", "many"), default="auto",
+                    help="models for English or for many languages (default: from the texts)")
+    st.add_argument("--read", type=int, metavar="TOKENS",
+                    help="text that the answering model reads per question (default: as much as plain mw rag gives it)")
+    st.add_argument("--max-hours", type=float, default=2.0, help="time for writing questions and comparing (default 2)")
+    st.add_argument("--device", choices=("auto", "gpu", "cpu"), default="auto")
+    st.add_argument("--seed", type=int, default=0)
+    st.add_argument("-o", "--out", help="folder of the study (default mw-models/<documents>-rag-study-<time>)")
+    st.add_argument("--json", action="store_true", help="print the report as one JSON object")
+    st.add_argument("-q", "--quiet", action="store_true")
+    st.set_defaults(func=cmd_study)
 
     cp = with_index(rs.add_parser("compare", help="show two eval runs side by side",
                                   description="Compare two runs of mw rag eval: each metric, the "

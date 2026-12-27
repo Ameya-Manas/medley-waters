@@ -4,7 +4,7 @@
 2. Fusion merges the two lists. ``rrf`` (default) scores a chunk by the sum of
    1 / (rrf_k + rank) over the lists it appears in; it needs no score calibration.
    ``weighted`` min-max scales each list and mixes them with ``dense_weight``.
-3. A cross-encoder reranker (default ``BAAI/bge-reranker-base``) reads the question and
+3. A cross-encoder reranker (default ``cross-encoder/ettin-reranker-17m-v1``) reads the question and
    each of the best ``rerank_candidates`` fused chunks together and scores relevance in
    0..1. The best ``top_k`` are returned.
 
@@ -97,6 +97,13 @@ class SearchResult:
     confidence: Optional[float] = None
 
 
+# The raw score of a reranker that becomes 0.5. This one was trained to order passages, and even useless ones get
+# scores above 0: without the shift, auto mode would never search again. Measured in
+# docs/rag-study-how-it-works.md, section 5.
+_EVEN = {"cross-encoder/ettin-reranker-17m-v1": 6.5}
+_LONGEST = 1024          # word pieces of question and passage that a reranker reads, if it can read as many
+
+
 def _sigmoid(x: np.ndarray) -> np.ndarray:
     return 1.0 / (1.0 + np.exp(-x))
 
@@ -121,7 +128,10 @@ class Reranker:
                     except ImportError as exc:
                         raise ImportError('The reranker needs the "rag" extra: pip install '
                                           '"medley-waters[rag]" (or turn it off with --reranker none)') from exc
-                    _RERANKERS[key] = CrossEncoder(self.name, device=device, max_length=512)
+                    model = CrossEncoder(self.name, device=device)
+                    own = getattr(model.tokenizer, "model_max_length", None) or 512
+                    model.tokenizer.model_max_length = min(own, _LONGEST) if own < 100_000 else 512
+                    _RERANKERS[key] = model
                 self._model = _RERANKERS[key]
         return self._model
 
@@ -131,6 +141,8 @@ class Reranker:
         raw = np.asarray(self.model.predict([(query, t) for t in texts], show_progress_bar=False,
                                             batch_size=32), dtype=np.float32).reshape(len(texts), -1)
         raw = raw[:, -1]
+        if self.name in _EVEN:
+            return _sigmoid(raw - _EVEN[self.name])
         # Some versions return logits, others probabilities: map both to 0..1.
         if raw.min() < 0 or raw.max() > 1:
             raw = _sigmoid(raw)

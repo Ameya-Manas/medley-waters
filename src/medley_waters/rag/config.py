@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 DEFAULT_EMBEDDER = "BAAI/bge-small-en-v1.5"
-DEFAULT_RERANKER = "BAAI/bge-reranker-base"
+DEFAULT_RERANKER = "cross-encoder/ettin-reranker-17m-v1"
 DEFAULT_COLBERT = "answerdotai/answerai-colbert-small-v1"
 # ColPali-family page-image retrievers (Q-30): a 3B ColQwen on a GPU, a 250M model on a CPU.
 DEFAULT_VISUAL_GPU = "vidore/colqwen2.5-v0.2"
@@ -45,8 +45,11 @@ class DocumentsConfig:
 @dataclass
 class ChunkingConfig:
     strategy: str = "recursive"  # recursive | fixed | page | none
-    chunk_size: int = 500        # tokens (words and punctuation marks, see Q-5)
-    chunk_overlap: int = 50
+    chunk_size: int = 250        # tokens (words and punctuation marks, see Q-5)
+    chunk_overlap: int = 25
+    # Put the document's title and the heading above a chunk in front of it for searching (Q-46).
+    # The answering LLM reads the bare chunk, as with contextual retrieval.
+    titles: bool = False
     # Markdown headings first (also produced for HTML and DOCX headings), then paragraphs,
     # lines, sentences, clauses and words.
     separators: list[str] = field(default_factory=lambda: ["\n# ", "\n## ", "\n### ", "\n\n", "\n",
@@ -59,7 +62,7 @@ class EmbeddingConfig:
     # lexical only; for tests and air-gapped machines).
     model: str = DEFAULT_EMBEDDER
     batch_size: int = 64
-    query_instruction: Optional[str] = "auto"  # "auto": the instruction bge models expect
+    query_instruction: Optional[str] = "auto"  # "auto": what the makers of the model say
     device: str = "auto"                       # auto | gpu | cpu (H-2)
 
 
@@ -76,7 +79,7 @@ class RetrievalConfig:
     rrf_k: int = 60
     dense_weight: float = 0.5    # for fusion="weighted"
     candidates: int = 50         # per retriever, before fusion
-    top_k: int = 5               # passages given to the LLM
+    top_k: int = 10              # passages given to the LLM
     # A cross-encoder name, "llm" / "llm:listwise" / "llm:pointwise" (the answering LLM
     # ranks the passages, Q-24), or None / "none" to turn reranking off.
     reranker: Optional[str] = DEFAULT_RERANKER
@@ -321,7 +324,8 @@ class RagConfig:
     # ---- what decides whether an index must be rebuilt ----------------------------
     def index_signature(self) -> dict[str, Any]:
         """Settings that change the stored chunks or vectors (Q-9)."""
-        sig = {"chunking": dataclasses.asdict(self.chunking),
+        sig = {"chunking": {k: v for k, v in dataclasses.asdict(self.chunking).items()
+                            if k != "titles" or v},     # only when on, so older indexes keep their signature
                "embedding_model": self.embedding.model if self.retrieval.dense else None,
                "csv_rows_per_doc": self.documents.csv_rows_per_doc}
         if self.colbert.enabled:  # sections only enter when on, so older indexes keep theirs

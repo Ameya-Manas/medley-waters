@@ -106,8 +106,8 @@ def _rag(docs, tmp_path, llm=None, **overrides):
 # ---- Q-1 .. Q-3 configuration ------------------------------------------------------------
 def test_config_defaults_yaml_and_errors(tmp_path):
     cfg = RagConfig()
-    assert cfg.chunking.chunk_size == 500 and cfg.retrieval.fusion == "rrf"
-    assert cfg.retrieval.reranker == "BAAI/bge-reranker-base" and cfg.agent.mode == "auto"
+    assert (cfg.chunking.chunk_size, cfg.chunking.chunk_overlap, cfg.retrieval.top_k) == (250, 25, 10) and cfg.retrieval.fusion == "rrf"
+    assert cfg.retrieval.reranker == "cross-encoder/ettin-reranker-17m-v1" and cfg.agent.mode == "auto"
     assert cfg.cache.answers and cfg.cache.memory and not cfg.cache.semantic and not cfg.cache.long_term_memory
     assert main(["rag", "init", "-o", str(tmp_path / "rag.yaml")]) == 0
     back = RagConfig.from_dict(__import__("yaml").safe_load((tmp_path / "rag.yaml").read_text()))
@@ -513,7 +513,27 @@ def test_atomic_writes_leave_no_temp_files(docs, tmp_path):
     assert not [p for p in (tmp_path / "idx").iterdir() if p.name.endswith(".tmp")]
 
 
-# ---- real default models (downloads bge-small and bge-reranker-base once) -----------------------
+def test_q6_a_model_brings_its_own_prompts(monkeypatch):
+    from medley_waters.rag.embedders import SentenceTransformerEmbedder
+
+    class Model:
+        prompts = {"query": "Search: ", "document": ""}
+
+        def encode(self, texts, **kw):
+            self.seen = texts
+            return [[1.0, 0.0]] * len(texts)
+
+    for name, setting, query in (("some/model", "auto", "Search: a"), ("some/model", None, "a"), ("some/model", "Q: ", "Q: a"),
+                                 ("intfloat/e5-small", "auto", "query: a")):
+        e = SentenceTransformerEmbedder(name, query_instruction=setting)
+        e._model = Model()
+        e.encode_queries(["a"])
+        assert e._model.seen == [query]
+        e.encode_documents(["b"])
+        assert e._model.seen == ["passage: b" if "e5" in name else "b"]
+
+
+# ---- real default models (downloads bge-small and ettin-reranker-17m once) -----------------------
 @pytest.mark.network
 def test_real_models(docs, tmp_path):
     pytest.importorskip("sentence_transformers")

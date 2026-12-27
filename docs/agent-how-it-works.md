@@ -276,7 +276,7 @@ which one fits:
 |---|---|---|
 | a table with one row per case (houses, customers, tests) | predict a column | the study of this page |
 | a list of who bought, watched or rated what | recommend items to people | `mw recommend study`, or `mw recommend train` |
-| a folder of documents, or a table of texts | ask questions, and get answers with their sources | `mw rag index`, then `mw rag ask` |
+| a folder of documents, or a table of texts | ask questions, and get answers with their sources | `mw rag index` or `mw rag study`, then `mw rag ask` |
 | questions with answers, conversations | teach a small language model to answer like that | `mw finetune check`, then `mw finetune train` |
 
 ```
@@ -311,7 +311,8 @@ thing people sent us" (a column). With numbers it was unreliable and once made o
   longer, for [a score that can be trusted and more settings](recommend-study-how-it-works.md)?
 - *Documents:* may the passages go to an online model (only if you have chosen one; Enter means no)? Shall search models for many
   languages be used (only if the texts are not English)? Shall pictures of the pages be searched (only if PDF files
-  hold no text)? After indexing it asks for a question whose answer you know. That is the quickest test there is.
+  hold no text)? Shall it first look for the [setup that finds the most](rag-study-how-it-works.md) (Enter means no, since it takes
+  long; a file with real questions is the best test)? After indexing it asks for a question whose answer you know. That is the quickest test there is.
 - *Fine-tuning:* shall the model learn *how* to answer, or *facts*? This is the most common mistake with fine-tuning. A small
   model learns a tone or a format well, but it mixes up facts. For facts it takes you to document search instead. Before
   training it checks whether the model fits into memory and how long it would take, and asks again.
