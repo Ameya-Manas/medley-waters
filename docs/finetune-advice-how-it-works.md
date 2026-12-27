@@ -74,11 +74,30 @@ The trial is an ordinary `mw finetune train` ([how](finetune-how-it-works.md)) o
 left. First mw measures how long one training step takes on your machine; then it knows how many examples fit. If not even 50 do,
 there is no trial and the advice says so.
 
-TODO growth
+The trial is a lower bound: with all your examples the result is usually better, sometimes much. In our experiments going from 100 to
+400 examples took the 76 bank requests from 25% to 67%, but restaurant requests only from 32% to 34%. Nothing tells you beforehand
+which of the two you have. So when the trial and the good prompt are close, and the trial saw at most half of your examples,
+the advice says that a full training may get ahead, and how long it would take.
 
 ## 5. How it decides
 
-TODO
+**First the score.** When some way gets at least 20% of the answers *exactly* right, exact answers count. Softer scores flatter: a
+wrong SQL query that shares nine of ten words with the right one is still wrong. Otherwise JSON is scored field by field, and free
+text by shared words. There is one trap with shared words: whoever corrects grammar keeps most of the sentence, so handing
+the sentence back unchanged scored 0.94 in our test, better than every model. For such data mw compares *the changes made* with
+the changes you made.
+
+**Then the choice.** The rules, in this order:
+
+1. **Nothing works** (best score below 0.5, and hardly better than always giving the most common answer): do not train. Usually
+   the answers are *facts* that the question does not contain. Then `mw rag` is the right tool. Or the task is too hard for a small
+   model, which `--llm` shows, or something is missing in the questions.
+2. **A plain classifier comes within 0.03 of the best:** use `mw train`. It is faster by a factor of thousands.
+3. **The good prompt comes within 0.03 of the best:** use it. No training, and you can change your mind tomorrow.
+4. **Otherwise: fine-tune.** The advice says how long all your examples take on this machine, and prints the command.
+
+The cheaper way wins a close race, because the difference could be luck and the cheaper way certainly costs less. When the scores are too
+close to be sure, the advice says that as well.
 
 ## 6. Measured
 

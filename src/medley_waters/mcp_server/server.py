@@ -245,7 +245,7 @@ def build_server(workspace: Workspace, *, max_jobs: int = 1, python: Optional[st
 
     def is_finetuned(p: Path) -> bool:
         f = p / "report.json"
-        return (p / "adapter").is_dir() and f.exists() and \
+        return ((p / "adapter").is_dir() or (p / "examples.jsonl").exists()) and f.exists() and \
             json.loads(f.read_text(encoding="utf-8")).get("kind") == "finetune"
 
     def finetuned_dir(model: str) -> Path:

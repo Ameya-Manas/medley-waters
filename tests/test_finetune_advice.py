@@ -13,7 +13,7 @@ for _m in ("trl", "peft", "datasets"):
     pytest.importorskip(_m)
 
 import _tiny_text_models as tiny  # noqa: E402
-from test_finetune import orders  # noqa: E402
+from test_finetune import _mcp, orders  # noqa: E402
 
 from medley_waters import finetune  # noqa: E402
 from medley_waters.cli import main  # noqa: E402
@@ -221,3 +221,20 @@ def test_ft44_corrections_are_judged_by_their_changes():
     assert advice.score_all({"prompt": close}, asks, None, 0)["metric"] == "json"
     assert advice.score_all({"prompt": close, "trial": good[:6] + close[6:]}, asks, None, 0)["metric"] == "exact_match"
     assert s["metric"] == "right_changes" and s["means"]["echo"] == 0.0 and s["all"]["echo"]["word_f1"] > .8
+
+
+def test_ft47_an_assistant_gets_the_advice(work):
+    tiny.build_chat(work)
+    args = {"data": "orders.csv", "llm": str(work / "tiny-chat"), "device": "cpu", "trial": False, "out": "for-agent",
+            "system": "Name the colour and the item.", "wait_seconds": 240}
+    tools, (asked, refused, answers) = _mcp(work, [
+        ("finetune_advise", args), ("finetune_advise", {"data": "orders.csv", "metric": "m.py:score"}),
+        ("finetune_predict", {"model": "for-agent/prompt", "questions": ["order 3 small red lamp"], "wait_seconds": 200})])
+    job = asked.structured_content
+    assert job["status"] == "succeeded", job
+    r = job["result"]
+    assert r["choice"] == "classifier" and r["command"][:1] == ["train"] and "skipped" in r["trial"]
+    assert not tools["finetune_advise"].annotations.read_only_hint
+    assert refused.is_error and "--allow-code" in refused.content[0].text
+    assert not answers.is_error, answers.content[0].text
+    assert answers.structured_content["status"] == "succeeded", answers.structured_content

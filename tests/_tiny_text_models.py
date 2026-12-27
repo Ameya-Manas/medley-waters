@@ -89,6 +89,7 @@ def no_embedding_model():
 
     patch = pytest.MonkeyPatch()
     patch.setattr("medley_waters.finetune.recipe._encoder", lambda name=None: None)
+    patch.setenv("MW_EMBEDDING_MODEL", "./no-such-model")  # and in jobs, which are other processes
     yield
     patch.undo()
 
