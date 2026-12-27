@@ -136,7 +136,7 @@ def test_ft44_everybody_answers_the_same_questions(advised, work):
     r, events = advised
     rows = [json.loads(x) for x in (work / "advice" / "answers.jsonl").read_text(encoding="utf-8").splitlines()]
     assert len(rows) == r["questions"] >= 30
-    assert {"common", "nearest", "classifier", "instruction", "prompt", "trial"} <= set(r["scores"]) and r["scores"]["stronger"] == 1.0
+    assert {"common", "echo", "nearest", "classifier", "instruction", "prompt", "trial"} <= set(r["scores"]) and r["scores"]["stronger"] == 1.0
     assert all({"question", "reference", "prompt", "trial"} <= set(row) for row in rows)
     table = orders()
     assert all(table["question"][row["row"]] == row["question"] for row in rows)
@@ -170,3 +170,14 @@ def test_ft42_the_prompt_answers_like_a_model(advised, work, capsys):
         with pytest.raises(FinetuneError, match="holds a prompt"):
             finetune.train(orders(), out=work / option, method="distill" if option == "teacher" else "sft", device="cpu",
                            **{option: r["prompt"]})
+
+
+def test_ft44_corrections_are_judged_by_their_changes():
+    asked, wanted = "he go to school every day , yes", "he goes to school every day , yes"
+    assert advice.right_changes(asked, wanted, wanted) == 1.0
+    assert advice.right_changes(asked, asked, wanted) == 0.0                     # nothing corrected
+    assert advice.right_changes(asked, "he goes to a school every day , yes", wanted) == pytest.approx(2 / 3)
+    assert advice.right_changes(asked, asked, asked) == 1.0
+    judge = [pair(f"{asked} {i}", f"{wanted} {i}", i) for i in range(12)]
+    s = advice.score_all({"echo": [e.context[-1]["content"] for e in judge]}, judge, None, 0)
+    assert s["metric"] == "right_changes" and s["means"]["echo"] == 0.0 and s["all"]["echo"]["word_f1"] > .8

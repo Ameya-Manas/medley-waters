@@ -19,7 +19,7 @@ from typing import Any, Callable, Optional
 import numpy as np
 
 from .data import Example, _take
-from .evaluate import generate_answers, paired_difference, primary_metric, score_answers
+from .evaluate import generate_answers, paired_difference, primary_metric, score_answers, word_f1
 from .progress import duration
 from .recipe import Recipe, json_of, labels_of, question_of
 from .model import PROMPT
@@ -32,12 +32,13 @@ TRIAL, MIN_TRIAL, TRIAL_VALID = 200, 50, 30       # examples for the trial train
 HOURS = 1.0
 PROMPT_SHARE = .4                                 # of the time, for the answers to prompts
 STRONGER_QUESTIONS = 40
-POOR = .5
+POOR, LITTLE = .5, .15                            # nothing works: below the first, and hardly above the most common answer
+REWRITING = .7                                    # answers that share so many words with their questions correct them
 CLOSE = .03                                       # a cheaper way may be this much worse
 WEIGHT = 10 ** .5                                 # of the features: larger means less regularisation
 ANSWERS, ADVICE = "answers.jsonl", "advice.json"
 
-COMMON, NEAREST, CLASSIFIER = "common", "nearest", "classifier"
+COMMON, ECHO, NEAREST, CLASSIFIER = "common", "echo", "nearest", "classifier"
 INSTRUCTION, PROMPTED, STRONGER, TRIED = "instruction", "prompt", "stronger", "trial"
 
 
@@ -79,7 +80,7 @@ def plain_rivals(recipe: Recipe, train: list[Example], judge: list[Example]) -> 
     """What a few lines of ordinary code reach."""
     answers = [e.answer for e in train]
     common = max(dict.fromkeys(answers), key=answers.count)
-    out = {COMMON: [common] * len(judge)}
+    out = {COMMON: [common] * len(judge), ECHO: [question_of(e) for e in judge]}
     if recipe.k:
         out[NEAREST] = [near[0].answer for near in recipe.nearest(judge)]
     if labels_of(answers) and recipe.similar:
@@ -194,6 +195,21 @@ class Advise(Job):
 
 
 # ---- comparing ------------------------------------------------------------------------------------
+def right_changes(question: str, answer: str, reference: str) -> float:
+    """For answers that repeat most of the question, such as corrections: the overlap (F1) of the
+    changes made with the changes wanted. Repeating everything scores 0 where a change was wanted."""
+    import difflib
+    import re
+
+    def changes(text: str) -> set[tuple]:
+        a, b = (re.findall(r"\w+|[^\w\s]", t) for t in (question, text))
+        return {(i, j, tuple(b[k:n])) for op, i, j, k, n in difflib.SequenceMatcher(None, a, b, autojunk=False).get_opcodes()
+                if op != "equal"}
+
+    made, wanted = changes(answer), changes(reference)
+    return 2 * len(made & wanted) / (len(made) + len(wanted)) if made or wanted else 1.0
+
+
 def score_all(answers: dict[str, list[str]], judge: list[Example], metric: Optional[str], seed: int
               ) -> dict[str, Any]:
     """Scores of all contestants, and how sure the differences are."""
@@ -202,11 +218,16 @@ def score_all(answers: dict[str, list[str]], judge: list[Example], metric: Optio
     custom = load_function(metric) if metric else None
     is_json = json_of([e.answer for e in judge]) is not None
     primary = "json" if is_json and not metric else primary_metric([e.answer for e in judge], bool(metric), True)
+    echo = np.mean([word_f1(question_of(e), e.answer) for e in judge])
+    if primary == "word_f1" and echo > REWRITING:
+        primary = "right_changes"
     scores = {}
     for name, texts in answers.items():
         scores[name] = score_answers(texts, judge[:len(texts)], custom)
         if is_json:
             scores[name]["json"] = np.array([json_score(a, e.answer) for a, e in zip(texts, judge)])
+        if primary == "right_changes":
+            scores[name][primary] = np.array([right_changes(question_of(e), a, e.answer) for a, e in zip(texts, judge)])
     groups = [e.group() for e in judge]
 
     def against(a: str, b: str) -> Optional[dict[str, Any]]:
@@ -221,7 +242,7 @@ def score_all(answers: dict[str, list[str]], judge: list[Example], metric: Optio
 
 # ---- the verdict --------------------------------------------------------------------------------------
 WAYS = {COMMON: "always the most common answer", NEAREST: "the answer of the most similar example",
-        CLASSIFIER: "a plain classifier", INSTRUCTION: "{model} with an instruction",
+        ECHO: "the question itself, unchanged", CLASSIFIER: "a plain classifier", INSTRUCTION: "{model} with an instruction",
         PROMPTED: "{model} with a good prompt (similar examples too)", TRIED: "{model} after a trial on {n} examples",
         STRONGER: "{stronger} with the same good prompt"}
 
@@ -242,12 +263,22 @@ def decide(scores: dict[str, Any], found: dict[str, Any], trial: dict[str, Any],
     if scores["questions"] < MIN_JUDGED:
         reasons.append(f"Only {scores['questions']} questions could be held out, too few to be sure of anything. A few hundred "
                        "examples give a much clearer answer.")
-    if top < POOR and top <= m[COMMON] + CLOSE:
-        choice = "examples"
-        text = "None of the ways does better than always giving the most common answer, so do not train yet."
-        reasons.append("Either the questions do not hold what is needed for the answer, or people answered alike questions "
-                       "differently. Read some of the answers side by side.")
-        return {"choice": choice, "advice": text, "reasons": reasons, "sure": sure}
+    if m[ECHO] >= top - CLOSE and m[ECHO] > POOR:
+        reasons.append("Repeating the question unchanged scores as well as the best way, so this score cannot tell good answers from "
+                       "bad ones here. Read the answers, or give a score of your own (--metric FILE.py:FUNCTION).")
+        sure = False
+    if top < POOR and top < m[COMMON] + LITTLE:
+        reasons.append("If the answers stand in documents, let mw look them up instead: mw rag index DOCUMENTS. Small models "
+                       "do not learn facts by heart well.")
+        if m.get(STRONGER, 0) >= top + LITTLE:
+            reasons.append(f"The stronger model reaches {m[STRONGER]:.2f}, so the task may simply be too hard for this small one.")
+        elif STRONGER not in m:
+            reasons.append("If they do not, the task may be too hard for this small model: compare with a bigger --model or a "
+                           "stronger one (--llm).")
+        reasons.append("Or the questions lack what is needed for the answer. Read some answers side by side.")
+        return {"choice": "none", "advice": "Do not train: nothing here learned to answer these questions, neither the prompts nor "
+                "the training." if TRIED in m else "Do not train yet: no prompt gets close to your answers.",
+                "reasons": reasons, "sure": True}
     if way in (CLASSIFIER, NEAREST):
         return {"choice": "classifier", "sure": sure, "reasons": reasons, "advice":
                 f"Your answers are {found['different_answers']} classes, and a plain classifier does as well as the language "
@@ -350,7 +381,8 @@ def describe(r: dict[str, Any]) -> str:
     names = {"model": r["model"], "n": r["trial"].get("examples"), "stronger": r["stronger_model"]}
     ways = [(WAYS[k].format(**names), v) for k, v in better]
     width = max(len(w) for w, _ in ways)
-    metric = {"exact_match": "right answers", "word_f1": "word overlap", "json": "right JSON", "custom": "your metric"}[r["metric"]]
+    metric = {"exact_match": "right answers", "word_f1": "word overlap", "json": "right JSON",
+              "right_changes": "right changes to the question", "custom": "your metric"}[r["metric"]]
     lines = [f"Examples:  {x['examples']:,}, {x['different_answers']:,} different answers"
              + (f" (the most common one in {x['most_common']['share']:.0%})" if x["kind"] == "classes" else "")]
     if x["contradictions"]:
