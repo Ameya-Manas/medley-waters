@@ -1588,7 +1588,7 @@ Measurements and alternatives: [docs/finetune-advice-how-it-works.md](docs/finet
 - **FT-46 Verdict.** By plain rules, in this order:
   1. The best way scores below 0.5 and gets less than 15% of the way from the most common answer to a perfect score: `none`.
      Nothing learned the task; the advice
-     names document search, a stronger model and missing information as the three things to look at.
+     names document search, a stronger model, steps in front of short answers and missing information as the things to look at.
   2. The answers are classes and the classifier or the most similar example is within 0.03 of the best: `classifier` (`mw train`).
   3. The answers are no classes and the answer of the most similar example, copied, is within 0.03 of the best: `prompt`. The
      examples hold the answers, and the good prompt looks them up.

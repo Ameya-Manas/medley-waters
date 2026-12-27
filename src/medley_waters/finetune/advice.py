@@ -34,7 +34,7 @@ PROMPT_SHARE = .4                                 # of the time, for the answers
 STRONGER_QUESTIONS = 40
 POOR, LITTLE = .5, .15                            # nothing works: below the first, and this little of the way from the most
                                                   # common answer to a perfect score
-LONG_ANSWER = 20                                  # words; shared words say little about longer answers
+LONG_ANSWER, SHORT_ANSWER = 20, 3                                  # words; shared words say little about longer answers
 REWRITING = .7                                    # answers that share so many words with their questions correct them
 EXACT = .2                                        # when a way gets this part exactly right, exact match decides
 CLOSE = .03                                       # a cheaper way may be this much worse
@@ -291,6 +291,9 @@ def decide(scores: dict[str, Any], found: dict[str, Any], trial: dict[str, Any],
         elif STRONGER not in m:
             reasons.append("If they do not, the task may be too hard for this small model: compare with a bigger --model or a "
                            "stronger one (--llm).")
+        if found["answer_words"] <= SHORT_ANSWER and not classes:
+            reasons.append("If the answer has to be worked out, as in maths, write the steps in front of it in your examples: a bare "
+                           "result teaches little.")
         reasons.append("Or the questions lack what is needed for the answer. Read some answers side by side.")
         return {"choice": "none", "advice": "Do not train: nothing here learned to answer these questions, neither the prompts nor "
                 "the training." if TRIED in m else "Do not train yet: no prompt gets close to your answers.",

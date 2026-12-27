@@ -136,6 +136,7 @@ def test_ft46_the_reasons_say_what_is_open():
     assert "2 h" in " ".join(verdict(prompt=.6, trial=.6)["reasons"])                # a full training may get ahead
     assert "too few" in verdict(n=20, prompt=.3, trial=.9)["reasons"][0]
     assert "rag index" in verdict(prompt=0, trial=.05)["reasons"][0]
+    assert "write the steps" in " ".join(verdict(prompt=0, trial=.05)["reasons"])
     assert "too hard for this small one" in " ".join(verdict(prompt=0, trial=.05, stronger=.6)["reasons"])
     assert verdict(prompt=.3, trial=.9)["sure"] and not verdict(prompt=.6, trial=.62)["sure"]
     assert "Without a trial" in verdict(prompt=.6)["advice"]
