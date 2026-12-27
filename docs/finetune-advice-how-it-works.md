@@ -89,7 +89,8 @@ the changes you made.
 
 **Long answers are a special case.** Two good answers of a hundred words may share only half of them, and a wrong one in the right
 style shares as many. No plain score sees the difference. So from 20 words on, the advice is never "sure" and asks you to read some
-answers side by side. If you can say in code what makes an answer good, give that with `--metric`.
+answers side by side. It also counts the names, numbers and rare words that your answers add to the question. If the trial has fewer
+than 20% of them, the advice says that it learned your style and made up the facts. If you can say in code what makes an answer good, give that with `--metric`.
 
 **Then the choice.** The rules, in this order:
 
@@ -139,14 +140,24 @@ Three things to take from it:
 | What a question asks for (TREC), 6 classes | right answers | 61% | 82% | 64% | **91%** | fine-tune | yes |
 | Opinion or fact in a film text, 2 classes | right answers | 84% | **91%** | 79% | 86% | classifier | yes |
 | School maths, only the final number | right answers | 1% | | 3% | 6% | do not train | yes |
-SAMSUM
-MED
-SUPPORT
+| Summary of a chat (SAMSum) | word overlap | 0.14 | | 0.41 | **0.45** | fine-tune | yes, a small gain |
 
-**The support answers showed a mistake.** The first version of the rules said "nothing here learned to answer these questions".
-Reading `answers.jsonl` showed the opposite: the good prompt had answered well, in other words than the reference, and the trial had copied the
-friendly style while inventing where to click. Shared words had it the wrong way round. That is where the rule for long
-answers and rule 3 come from. So the support data is no longer unseen, and the table shows the advice of the corrected rules.
+**Long answers showed two mistakes.** We ran two more sets with answers of 50 to 90 words, and read what came out:
+
+- **Support tickets.** The first version of the rules said "nothing here learned to answer these questions". In truth the good
+  prompt had answered well, in other words than the reference, and the trial had copied the friendly style while inventing where to click.
+- **Medical questions.** The advice was "probably fine-tune", because the trial scored 0.44 and the good prompt 0.32. The trial had copied
+  the standard phrases. Of the names and numbers it got 3% right, and it made up others: "its prevalence is unknown", where the right
+  answer was "fewer than 30 cases".
+
+That is where rule 3 and the special case of long answers in section 5 come from. Then we tried the corrected rules on two
+more new sets, this time without full trainings:
+
+- **General instructions**, answers of about 60 words: the good prompt, "not sure" (0.31, trial 0.28). In the answers we read, the
+  two were equally good.
+- **Summaries of dialogues** (DialogSum): fine-tune, a small gain (0.38, good prompt 0.34), as with the chats above.
+
+So trust the advice most where an answer is right or wrong. For long answers it is a first opinion, and reading twenty of them is a better one.
 
 ## 7. Alternatives, and why they are not the default
 
