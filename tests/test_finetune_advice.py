@@ -141,6 +141,13 @@ def test_ft46_the_reasons_say_what_is_open():
     assert "Without a trial" in verdict(prompt=.6)["advice"]
 
 
+def test_ft46_model_and_machine():
+    note = advice.hardware_note
+    assert "Qwen3.5-4B" in note("Qwen/Qwen3.5-2B", 15, 600) and "Qwen3.5-9B" in note("Qwen/Qwen3.5-2B", 24, 600)
+    assert note("Qwen/Qwen3.5-4B", 15, 600) is None and note("somebody/else", 24, 600) is None
+    assert "Kaggle" in note("Qwen/Qwen3.5-0.8B", None, 9000) and note("Qwen/Qwen3.5-0.8B", None, 900) is None
+
+
 # ---- FT-43 to FT-47: the whole path ----------------------------------------------------------------
 class Oracle:
     """A stronger model that is always right."""

@@ -303,6 +303,23 @@ def decide(scores: dict[str, Any], found: dict[str, Any], trial: dict[str, Any],
     return {"choice": choice, "advice": text, "reasons": reasons, "sure": sure}
 
 
+# GB of GPU memory that tuning with LoRA needs, from https://unsloth.ai/docs/models/qwen3.5/fine-tune
+SIZES = {"Qwen/Qwen3.5-0.8B": 3, "Qwen/Qwen3.5-2B": 5, "Qwen/Qwen3.5-4B": 10, "Qwen/Qwen3.5-9B": 22, "Qwen/Qwen3.5-27B": 56}
+LONG = 2 * 3600                                    # seconds; a longer training without a GPU is worth moving
+
+
+def hardware_note(model: str, gpu_gb: Optional[float], seconds: float) -> Optional[str]:
+    """Which model and machine suit a full training. `gpu_gb` is the memory of one GPU, None without one."""
+    if gpu_gb is None:
+        return ("Without a GPU that is long. A free GPU at Kaggle takes minutes and can train a bigger, better model: "
+                "examples/finetune_kaggle.ipynb.") if seconds > LONG else None
+    fitting = [m for m, need in SIZES.items() if need <= gpu_gb]
+    if model in SIZES and fitting and SIZES[fitting[-1]] > SIZES[model]:
+        return (f"Your GPU ({gpu_gb:.0f} GB) also has room for {fitting[-1]} (about {SIZES[fitting[-1]]} GB). Bigger models are usually "
+                f"better, and slower: add --model {fitting[-1]}.")
+    return None
+
+
 # ---- running it -----------------------------------------------------------------------------------------
 def advise(data: Any, *, out: Optional[str | Path] = None, llm: Any = None, trial: bool = True,
            show: Optional[Callable[[dict], None]] = None, **options: Any) -> dict[str, Any]:
@@ -310,6 +327,7 @@ def advise(data: Any, *, out: Optional[str | Path] = None, llm: Any = None, tria
 
     `llm` is a stronger model with a `generate` method (`agent.models.choose_llm`), or None.
     `options` are fields of `Settings`; `max_hours` limits the whole comparison (default 1)."""
+    from ..devices import local_gpus
     from .launch import _launch, _plan, save_prompt
     from .progress import Follow, Progress
 
@@ -348,6 +366,11 @@ def advise(data: Any, *, out: Optional[str | Path] = None, llm: Any = None, tria
         "all_scores": scores["all"], **{k: job[k] for k in ("trial", "full_training", "hardware", "seconds_per_answer")},
         "prompt": str(folder / PROMPT), "answers_side_by_side": str(folder / ANSWERS),
         "hours": round((time.time() - started) / 3600, 2)}
+    if verdict["choice"] == "finetune":
+        gpus = local_gpus() if job["hardware"]["device"] == "gpu" else []
+        note = hardware_note(s.model, min(g["memory_mb"] for g in gpus) / 1024 if gpus else None,
+                             job["full_training"]["seconds"])
+        result["reasons"] = [*result["reasons"], *([note] if note else [])]
     result["command"] = command(result, prepared, s, options, folder)
     save_prompt(folder / PROMPT, recipe, {"kind": "finetune", "base_model": s.model, "data": prepared["data"],
                                           "settings": s.to_dict(), "generation": job["generation"]})

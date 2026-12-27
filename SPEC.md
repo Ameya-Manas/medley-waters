@@ -1591,7 +1591,8 @@ Measurements and alternatives: [docs/finetune-advice-how-it-works.md](docs/finet
   2. The answers are classes and the classifier or the most similar example is within 0.03 of the best: `classifier` (`mw train`).
   3. The good prompt is within 0.03 of the best: `prompt`. If the trial is as close and saw at most half of the examples, the
      advice says that a full training may get ahead, and how long it takes here.
-  4. Otherwise: `finetune`, with the estimated time for all examples.
+  4. Otherwise: `finetune`, with the estimated time for all examples, the largest default model that the GPU can hold when that is a
+     bigger one, and a hint to a free GPU when the CPU would need more than 2 hours.
 
   A cheaper way always wins a close race. `sure` is true only when the way taken is clearly better (FT-22) than all others,
   and fewer than 30 deciding questions are called too few.
