@@ -197,7 +197,10 @@ on 4 CPU cores:
 - **Research papers.** The best of 22 setups was 0.06 better on the comparing questions, "clearly" by the rule of step 4, and
   0.02 worse on the locked ones. That is what the lock is for. The scores are low because many questions do not say which paper they mean
   ("How large is their dataset?"). No search can know that.
-- **French.** @@FR@@
+- **French.** Models for many languages were 0.03 better on the comparing questions, not enough to rule out luck. In French, search by words
+  carries the plain setup. In languages with another alphabet its models for English do fail
+  ([measured here](agent-how-it-works.md)), and the study then has more to gain. This run also showed a gap: the better embedding model was
+  tried with one passage size only. The study now tries it with three. A second run with that change ended the same way.
 
 So a study does not always find something better. It did on one collection of three. What you always get is a score you can trust.
 
