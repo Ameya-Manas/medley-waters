@@ -37,6 +37,7 @@ POOR, LITTLE = .5, .15                            # nothing works: below the fir
 LONG_ANSWER, SHORT_ANSWER = 20, 3                                  # words; shared words say little about longer answers
 REWRITING = .7                                    # answers that share so many words with their questions correct them
 EXACT = .2                                        # when a way gets this part exactly right, exact match decides
+RARE, KNOWN = .01, .2                             # words in at most this part of the answers; a model that has fewer invents
 CLOSE = .03                                       # a cheaper way may be this much worse
 WEIGHT = 10 ** .5                                 # of the features: larger means less regularisation
 ANSWERS, ADVICE = "answers.jsonl", "advice.json"
@@ -213,6 +214,25 @@ def right_changes(question: str, answer: str, reference: str) -> float:
     return 2 * len(made & wanted) / (len(made) + len(wanted)) if made or wanted else 1.0
 
 
+def particulars(texts: list[str], judge: list[Example], train: list[Example]) -> dict[str, float]:
+    """The names, numbers and rare words that the user's answers add to the question: how many there are in an
+    answer, and which part of them these texts have. A model that only learned the style has hardly any."""
+    import re
+
+    def words(text: str) -> set[str]:
+        return {w.casefold() for w in re.findall(r"\w[\w'%.,-]*\w|\w", text)}
+
+    seen: dict[str, int] = {}
+    for e in train:
+        for w in words(e.answer):
+            seen[w] = seen.get(w, 0) + 1
+    often = {w for w, n in seen.items() if n > max(1, RARE * len(train))}
+    wanted = [words(e.answer) - words(question_of(e)) - often for e in judge]
+    total = sum(map(len, wanted))
+    return {"in_an_answer": total / max(1, len(judge)),
+            "right": sum(len(w & words(t)) for w, t in zip(wanted, texts)) / max(1, total)}
+
+
 def score_all(answers: dict[str, list[str]], judge: list[Example], metric: Optional[str], seed: int
               ) -> dict[str, Any]:
     """Scores of all contestants, and how sure the differences are."""
@@ -309,10 +329,17 @@ def decide(scores: dict[str, Any], found: dict[str, Any], trial: dict[str, Any],
                 f"Your answers are {found['different_answers']} classes, and a plain classifier does as well as the language "
                 "model or better. Train one: it takes minutes and answers thousands of questions per second."}
     if way == TRIED:
+        facts = trial.get("particulars", {"in_an_answer": 0, "right": 1})
         choice, text = "finetune", (f"Fine-tuning is {'' if sure else 'probably '}worth it: after a trial on {trial['examples']} examples the model "
                                       "does better than with a good prompt.")
         reasons.append(f"Training on all {full['examples']:,} examples takes up to about {hours} on this machine"
                        + (", and more examples usually help further." if more else "."))
+        short_question = found["question_words"] < found["answer_words"]      # a long one, such as a text to sum up, brings the facts
+        if vague and short_question and facts["in_an_answer"] >= 1 and facts["right"] < KNOWN:
+            text = ("Fine-tune only if you want the style of your answers. The trial has copied it, but not the facts.")
+            reasons.insert(0, f"Each of your answers has about {facts['in_an_answer']:.0f} names, numbers or rare words that are not in the "
+                              f"question. The trial got {facts['right']:.0%} of them and made up others. If facts matter, let mw look them "
+                              "up: mw rag index DOCUMENTS.")
     else:
         choice, text = "prompt", "A good prompt does as well as a trial training: you do not need fine-tuning now."
         if TRIED not in m:
@@ -378,6 +405,8 @@ def advise(data: Any, *, out: Optional[str | Path] = None, llm: Any = None, tria
             Progress(folder, started).write("evaluate", f"Asking {llm.name} with the same prompt")
         answers[STRONGER] = ask_stronger(llm, recipe, judge[:STRONGER_QUESTIONS], job["generation"]["max_new_tokens"])
     scores = score_all(answers, judge, s.metric, s.seed)
+    if TRIED in answers:
+        job["trial"]["particulars"] = particulars(answers[TRIED], judge, parts["train"])
     verdict = decide(scores, found, job["trial"], job["full_training"])
     result = {
         "kind": "finetune-advice", "folder": str(folder), "data": prepared["data"]["source"], "model": s.model,

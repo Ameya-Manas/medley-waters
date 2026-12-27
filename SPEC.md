@@ -1595,7 +1595,9 @@ Measurements and alternatives: [docs/finetune-advice-how-it-works.md](docs/finet
   4. The good prompt is within 0.03 of the best: `prompt`. If the trial is as close and saw at most half of the examples, the
      advice says that a full training may get ahead, and how long it takes here.
   5. Otherwise: `finetune`, with the estimated time for all examples, the largest default model that the GPU can hold when that is a
-     bigger one, and a hint to a free GPU when the CPU would need more than 2 hours.
+     bigger one, and a hint to a free GPU when the CPU would need more than 2 hours. When answers have 20 words or more and are longer than the questions, and the
+     trial has less than 20% of the names, numbers and rare words that they add to the question (words in at most 1% of the
+     answers), the advice says that it learned the style and not the facts, and names `mw rag`.
 
   A cheaper way always wins a close race. `sure` is true only when the way taken is clearly better (FT-22) than all others,
   never for shared words on answers of 20 words or more (the advice then says to read them), and fewer than 30 deciding

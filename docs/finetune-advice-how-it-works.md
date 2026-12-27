@@ -134,7 +134,19 @@ Three things to take from it:
 **Data the rules had never seen.** Rules that fit seven tables prove little, so we then ran the advice on new ones
 (369 examples, half an hour) and afterwards did the full training that the advice only guesses at. All of them were judged on 150 other questions.
 
-HELDOUT
+| Data | Score | Most similar example | Classifier | Good prompt | Full training | Advice beforehand | Right? |
+|---|---|---|---|---|---|---|---|
+| What a question asks for (TREC), 6 classes | right answers | 61% | 82% | 64% | **91%** | fine-tune | yes |
+| Opinion or fact in a film text, 2 classes | right answers | 84% | **91%** | 79% | 86% | classifier | yes |
+| School maths, only the final number | right answers | 1% | | 3% | 6% | do not train | yes |
+SAMSUM
+MED
+SUPPORT
+
+**The support answers showed a mistake.** The first version of the rules said "nothing here learned to answer these questions".
+Reading `answers.jsonl` showed the opposite: the good prompt had answered well, in other words than the reference, and the trial had copied the
+friendly style while inventing where to click. Shared words had it the wrong way round. That is where the rule for long
+answers and rule 3 come from. So the support data is no longer unseen, and the table shows the advice of the corrected rules.
 
 ## 7. Alternatives, and why they are not the default
 

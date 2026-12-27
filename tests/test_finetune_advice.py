@@ -112,7 +112,7 @@ def verdict(kind="text", seen=100, n=100, **right):
     judge = [pair(f"q {i}", f"a{i}", i) for i in range(n)]
     answers = {way: [f"a{i}" if i < share * n else "?" for i in range(n)] for way, share in {
         "common": 0, "echo": 0, "nearest": 0, "instruction": 0, **right}.items()}
-    found = {"kind": kind, "different_answers": 5, "answer_words": 1}
+    found = {"kind": kind, "different_answers": 5, "answer_words": 1, "question_words": 2}
     ran = {"examples": seen} if "trial" in right else {"skipped": "no time"}
     return advice.decide(advice.score_all(answers, judge, None, 0), found, ran, {"examples": 400, "seconds": 7200})
 
@@ -145,7 +145,7 @@ def test_ft46_the_reasons_say_what_is_open():
 def test_ft46_long_answers_are_not_called_wrong_for_using_other_words():
     judge = [pair(f"where is parcel {i}", f"Hello and thanks for asking, your parcel {i} is on its way and " + "will be with you soon " * 4, i)
              for i in range(60)]
-    found = {"kind": "text", "different_answers": 60, "answer_words": 32}
+    found = {"kind": "text", "different_answers": 60, "answer_words": 32, "question_words": 4}
     style, other = "Hello and thanks for asking, we are sorry " * 3, "It is on its way and will be with you soon, we promise."
 
     def rules(nearest, prompt, trial):
@@ -159,6 +159,25 @@ def test_ft46_long_answers_are_not_called_wrong_for_using_other_words():
     assert rules(style, style, style)[1]["choice"] == "none"
     for v in (looked_up, rules(style, style, style)[1], rules("?", style, judge[0].answer)[1]):
         assert not v["sure"] and "shared words say little" in " ".join(v["reasons"])
+
+
+def test_ft46_style_without_facts():
+    rows = [pair(f"who treats illness {i}", f"This illness is treated by doctor name{i} in the city of town{i}, " + "as our experts say " * 5, i)
+            for i in range(90)]
+    judge, train = rows[:40], rows[40:]
+    style = [r.answer.replace(f"name{i}", "smith").replace(f"town{i}", "paris") for i, r in enumerate(judge)]
+    learned, right = advice.particulars(style, judge, train), advice.particulars([r.answer for r in judge], judge, train)
+    assert learned == {"in_an_answer": 2, "right": 0} and right["right"] == 1
+
+    ways = {"common": ["?"] * 40, "echo": ["?"] * 40, "nearest": ["?"] * 40, "prompt": ["by a doctor"] * 40, "instruction": ["?"] * 40, "trial": style}
+    scores = advice.score_all(ways, judge, None, 0)
+    scores["metric"] = "word_f1"
+    found = {"kind": "text", "different_answers": 90, "answer_words": 32, "question_words": 4}
+    for facts, says in ((learned, "Fine-tune only if"), (right, "worth it")):
+        v = advice.decide(scores, found, {"examples": 50, "particulars": facts}, {"examples": 90, "seconds": 600})
+        assert v["choice"] == "finetune" and says in v["advice"] and not v["sure"]
+    v = advice.decide(scores, {**found, "question_words": 90}, {"examples": 50, "particulars": learned}, {"examples": 90, "seconds": 600})
+    assert "worth it" in v["advice"]                                                 # a text to sum up brings the facts itself
 
 
 def test_ft46_model_and_machine():
