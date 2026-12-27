@@ -32,7 +32,9 @@ TRIAL, MIN_TRIAL, TRIAL_VALID = 200, 50, 30       # examples for the trial train
 HOURS = 1.0
 PROMPT_SHARE = .4                                 # of the time, for the answers to prompts
 STRONGER_QUESTIONS = 40
-POOR, LITTLE = .5, .15                            # nothing works: below the first, and hardly above the most common answer
+POOR, LITTLE = .5, .15                            # nothing works: below the first, and this little of the way from the most
+                                                  # common answer to a perfect score
+LONG_ANSWER = 20                                  # words; shared words say little about longer answers
 REWRITING = .7                                    # answers that share so many words with their questions correct them
 EXACT = .2                                        # when a way gets this part exactly right, exact match decides
 CLOSE = .03                                       # a cheaper way may be this much worse
@@ -272,7 +274,16 @@ def decide(scores: dict[str, Any], found: dict[str, Any], trial: dict[str, Any],
         reasons.append("Repeating the question unchanged scores as well as the best way, so this score cannot tell good answers from "
                        "bad ones here. Read the answers, or give a score of your own (--metric FILE.py:FUNCTION).")
         sure = False
-    if top < POOR and top < m[COMMON] + LITTLE:
+    # Two good answers of many words share only half of them, so the score cannot tell a good one from a bad one.
+    vague = scores["metric"] == "word_f1" and found["answer_words"] >= LONG_ANSWER
+    if vague:
+        reasons.append("Your answers are long, and shared words say little about long answers: a good one can use other words, and a "
+                       "wrong one the same style. Read some side by side before you decide, or give a score of your own (--metric "
+                       "FILE.py:FUNCTION).")
+        sure = False
+    copied = not classes and m.get(NEAREST, 0) >= top - CLOSE
+    best = max(top, m.get(NEAREST, 0))
+    if best < POOR and best < m[COMMON] + LITTLE * (1 - m[COMMON]):
         reasons.append("If the answers stand in documents, let mw look them up instead: mw rag index DOCUMENTS. Small models "
                        "do not learn facts by heart well.")
         if m.get(STRONGER, 0) >= top + LITTLE:
@@ -283,7 +294,13 @@ def decide(scores: dict[str, Any], found: dict[str, Any], trial: dict[str, Any],
         reasons.append("Or the questions lack what is needed for the answer. Read some answers side by side.")
         return {"choice": "none", "advice": "Do not train: nothing here learned to answer these questions, neither the prompts nor "
                 "the training." if TRIED in m else "Do not train yet: no prompt gets close to your answers.",
-                "reasons": reasons, "sure": True}
+                "reasons": reasons, "sure": not vague}
+    if copied:
+        reasons.append(f"The answer of the most similar example, copied as it is, already scores {m[NEAREST]:.2f}. So your examples hold "
+                       "the answers, and looking them up is safer than hoping that a model learns them by heart. With many "
+                       "documents: mw rag index DOCUMENTS.")
+        return {"choice": "prompt", "advice": "Your questions come back in other words: use the good prompt, which looks up similar "
+                "examples, instead of training.", "reasons": reasons, "sure": sure and against(NEAREST, asked)["verdict"] != "worse"}
     if way in (CLASSIFIER, NEAREST):
         return {"choice": "classifier", "sure": sure, "reasons": reasons, "advice":
                 f"Your answers are {found['different_answers']} classes, and a plain classifier does as well as the language "

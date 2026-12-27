@@ -112,7 +112,7 @@ def verdict(kind="text", seen=100, n=100, **right):
     judge = [pair(f"q {i}", f"a{i}", i) for i in range(n)]
     answers = {way: [f"a{i}" if i < share * n else "?" for i in range(n)] for way, share in {
         "common": 0, "echo": 0, "nearest": 0, "instruction": 0, **right}.items()}
-    found = {"kind": kind, "different_answers": 5}
+    found = {"kind": kind, "different_answers": 5, "answer_words": 1}
     ran = {"examples": seen} if "trial" in right else {"skipped": "no time"}
     return advice.decide(advice.score_all(answers, judge, None, 0), found, ran, {"examples": 400, "seconds": 7200})
 
@@ -139,6 +139,25 @@ def test_ft46_the_reasons_say_what_is_open():
     assert "too hard for this small one" in " ".join(verdict(prompt=0, trial=.05, stronger=.6)["reasons"])
     assert verdict(prompt=.3, trial=.9)["sure"] and not verdict(prompt=.6, trial=.62)["sure"]
     assert "Without a trial" in verdict(prompt=.6)["advice"]
+
+
+def test_ft46_long_answers_are_not_called_wrong_for_using_other_words():
+    judge = [pair(f"where is parcel {i}", f"Hello and thanks for asking, your parcel {i} is on its way and " + "will be with you soon " * 4, i)
+             for i in range(60)]
+    found = {"kind": "text", "different_answers": 60, "answer_words": 32}
+    style, other = "Hello and thanks for asking, we are sorry " * 3, "It is on its way and will be with you soon, we promise."
+
+    def rules(nearest, prompt, trial):
+        ways = {"common": style, "echo": "?", "nearest": nearest, "instruction": "?", "prompt": prompt, "trial": trial}
+        scores = advice.score_all({k: [v] * 60 for k, v in ways.items()}, judge, None, 0)
+        return scores["means"], advice.decide(scores, found, {"examples": 100}, {"examples": 400, "seconds": 7200})
+
+    means, looked_up = rules(judge[0].answer, other, style)
+    assert means["nearest"] > means["prompt"] > means["common"]
+    assert looked_up["choice"] == "prompt" and "looks up" in looked_up["advice"]
+    assert rules(style, style, style)[1]["choice"] == "none"
+    for v in (looked_up, rules(style, style, style)[1], rules("?", style, judge[0].answer)[1]):
+        assert not v["sure"] and "shared words say little" in " ".join(v["reasons"])
 
 
 def test_ft46_model_and_machine():

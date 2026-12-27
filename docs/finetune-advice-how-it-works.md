@@ -87,21 +87,54 @@ text by shared words. There is one trap with shared words: whoever corrects gram
 the sentence back unchanged scored 0.94 in our test, better than every model. For such data mw compares *the changes made* with
 the changes you made.
 
+**Long answers are a special case.** Two good answers of a hundred words may share only half of them, and a wrong one in the right
+style shares as many. No plain score sees the difference. So from 20 words on, the advice is never "sure" and asks you to read some
+answers side by side. If you can say in code what makes an answer good, give that with `--metric`.
+
 **Then the choice.** The rules, in this order:
 
-1. **Nothing works** (best score below 0.5, and hardly better than always giving the most common answer): do not train. Usually
+1. **Nothing works** (best score below 0.5, and less than 15% of the way from the most common answer to a perfect score): do not train. Usually
    the answers are *facts* that the question does not contain. Then `mw rag` is the right tool. Or the task is too hard for a small
    model, which `--llm` shows, or something is missing in the questions.
 2. **A plain classifier comes within 0.03 of the best:** use `mw train`. It is faster by a factor of thousands.
-3. **The good prompt comes within 0.03 of the best:** use it. No training, and you can change your mind tomorrow.
-4. **Otherwise: fine-tune.** The advice says how long all your examples take on this machine, and prints the command.
+3. **Your answers are no classes, and simply copying the answer of the most similar example comes within 0.03 of the best:** use
+   the good prompt. The examples hold the answers, so looking them up is safer than learning them by heart.
+4. **The good prompt comes within 0.03 of the best:** use it. No training, and you can change your mind tomorrow.
+5. **Otherwise: fine-tune.** The advice says how long all your examples take on this machine, and prints the command.
 
 The cheaper way wins a close race, because the difference could be luck and the cheaper way certainly costs less. When the scores are too
 close to be sure, the advice says that as well.
 
 ## 6. Measured
 
-TODO
+All numbers are from `Qwen/Qwen3-0.6B` on a 4-core machine without a GPU. It is a small model from 2025, chosen because full trainings
+could be run next to the advice. A bigger model does better everywhere, with a prompt as well as with training.
+
+**The seven kinds of data the rules were made with.** Share of right answers on 120 questions; for grammar, the right changes. The
+winner by the rules is in bold.
+
+| Data | Most common answer | Most similar example | Classifier | Good prompt | Trial, 100 examples | 400 examples | Advice |
+|---|---|---|---|---|---|---|---|
+| Emotion in a message, 6 classes | 35% | 48% | **59%** | 58% | 56% | | classifier |
+| Request to a bank, 76 classes | 1% | **81%** | 73% | 68% | 25% | 67% | classifier |
+| Restaurant request to JSON | 2% | 7% | | 24% | **32%** | 34% | fine-tune, not sure |
+| Question to SQL | 0% | 0% | | 27% | **61%** | | fine-tune |
+| Question about a passage | 0% | 1% | | 35% | **53%** | | fine-tune |
+| Correcting grammar | 0% | 0% | | **17%** | 14% | 21% | prompt, not sure |
+| Facts, without a text to find them in | 0% | 0% | | 1% | 2% | 4% | do not train |
+
+Three things to take from it:
+
+- **For classes, plain methods are hard to beat.** With 76 kinds of requests, answering like the most similar example wins by far, and
+  even 400 examples do not help the language model past it.
+- **Similar examples are most of the good prompt.** With the instruction alone the same model scored between 0% and 12%, except
+  40% on emotions.
+- **Training teaches a skill, not knowledge.** SQL and reading a passage are skills and gain a lot. Facts do not move.
+
+**Data the rules had never seen.** Rules that fit seven tables prove little, so we then ran the advice on new ones
+(369 examples, half an hour) and afterwards did the full training that the advice only guesses at. All of them were judged on 150 other questions.
+
+HELDOUT
 
 ## 7. Alternatives, and why they are not the default
 

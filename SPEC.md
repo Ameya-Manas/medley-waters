@@ -1586,16 +1586,20 @@ Measurements and alternatives: [docs/finetune-advice-how-it-works.md](docs/finet
   time for (at least 30), then the measured speed decides the size of the trial. With time for fewer than 50 examples there is no
   trial and the advice says so. `--no-trial` skips it.
 - **FT-46 Verdict.** By plain rules, in this order:
-  1. The best way scores below 0.5 and less than 0.15 above the most common answer: `none`. Nothing learned the task; the advice
+  1. The best way scores below 0.5 and gets less than 15% of the way from the most common answer to a perfect score: `none`.
+     Nothing learned the task; the advice
      names document search, a stronger model and missing information as the three things to look at.
   2. The answers are classes and the classifier or the most similar example is within 0.03 of the best: `classifier` (`mw train`).
-  3. The good prompt is within 0.03 of the best: `prompt`. If the trial is as close and saw at most half of the examples, the
+  3. The answers are no classes and the answer of the most similar example, copied, is within 0.03 of the best: `prompt`. The
+     examples hold the answers, and the good prompt looks them up.
+  4. The good prompt is within 0.03 of the best: `prompt`. If the trial is as close and saw at most half of the examples, the
      advice says that a full training may get ahead, and how long it takes here.
-  4. Otherwise: `finetune`, with the estimated time for all examples, the largest default model that the GPU can hold when that is a
+  5. Otherwise: `finetune`, with the estimated time for all examples, the largest default model that the GPU can hold when that is a
      bigger one, and a hint to a free GPU when the CPU would need more than 2 hours.
 
   A cheaper way always wins a close race. `sure` is true only when the way taken is clearly better (FT-22) than all others,
-  and fewer than 30 deciding questions are called too few.
+  never for shared words on answers of 20 words or more (the advice then says to read them), and fewer than 30 deciding
+  questions are called too few.
 - **FT-47 Result.** The folder holds `advice.json`, `answers.jsonl` (all answers side by side), `progress.jsonl` and `prompt/`. The
   result names the exact `mw` command that goes on, or none when a person has to act first. A stronger
   model is used only when named; an online one receives the questions it answers and their similar examples, and the command says so
