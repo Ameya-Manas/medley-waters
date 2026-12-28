@@ -24,6 +24,9 @@ from medley_waters.finetune.chat import IGNORE, Chat, pick_max_length  # noqa: E
 from medley_waters.finetune.data import detect_shape, load_examples, split_examples  # noqa: E402
 
 
+_offline = pytest.fixture(scope="module", autouse=True)(tiny.no_embedding_model)
+
+
 def orders() -> pd.DataFrame:
     """The answer is the colour and the item: easy to learn, impossible for random weights."""
     rows = [{"sku": f"{i:03d}", "question": f"order {n} {size} {colour} {item} in the city",
@@ -290,12 +293,12 @@ def test_ft5_training_beats_the_original(trained):
     assert c["scores"]["tuned"]["exact_match"] > 0.8
     assert c["scores"]["tuned"]["loss"] < c["scores"]["original"]["loss"]
     assert c["verdict"]["original"] == "better"
-    assert len(trained.report["examples_in_prompt"]) == 6  # three questions, three answers
 
 
 def test_ft3_what_a_run_leaves_behind(trained):
     names = {p.name for p in trained.folder.iterdir()}
-    assert names == {"adapter", "merged", "report.json", "progress.jsonl", "test_answers.jsonl", "questions.json"}
+    assert names == {"adapter", "merged", "report.json", "progress.jsonl", "test_answers.jsonl", "questions.json",
+                     "prompt"}
     r = json.loads((trained.folder / "report.json").read_text())
     assert r["settings"]["rank"] == 32 and r["data"]["columns"] == {"prompt": "question", "answer": "answer"}
     assert r["hardware"]["device"] == "cpu" and r["versions"]["trl"]

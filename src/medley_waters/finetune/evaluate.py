@@ -15,7 +15,7 @@ from .data import Example
 
 ORIGINAL, EXAMPLES, START, TUNED = "original", "original_with_examples", "start", "tuned"
 DIRECT, TEACHER = "tuned_directly", "teacher"
-LABELS = {ORIGINAL: "original model", EXAMPLES: "original + examples in prompt", START: "model you started from",
+LABELS = {ORIGINAL: "original model", EXAMPLES: "original with a good prompt", START: "model you started from",
           DIRECT: "tuned directly on your answers", TUNED: "fine-tuned", TEACHER: "teacher"}
 
 
@@ -285,7 +285,7 @@ def _to_teacher(values: Callable, metric: str, groups: list[str], before: str, s
 def advice(verdict: dict[str, str]) -> str:
     base, shots, start = verdict.get(ORIGINAL), verdict.get(EXAMPLES), verdict.get(START)
     if base == "worse" or shots == "worse":
-        better = "the original model" if base == "worse" else "the original model with a few examples in its prompt"
+        better = "the original model" if base == "worse" else "the original model with a good prompt (the folder prompt inside this run)"
         return f"Fine-tuning made answers worse: use {better} instead."
     if DIRECT in verdict:
         return _advice_distilled(verdict)
@@ -298,13 +298,13 @@ def advice(verdict: dict[str, str]) -> str:
         return ("No clear gain over the original model on this test. More or cleaner examples may help; "
                 "a larger test set would also make small gains visible.")
     if shots == "no clear difference":
-        return ("Better than the original model, but a few examples in the prompt do about as well: "
-                "you may not need fine-tuning here.")
+        return ("Better than the original model, but a good prompt with similar examples does about as well: you may not "
+                "need fine-tuning here. The folder prompt inside this run answers that way.")
     if start == "better":
         return "This training helped: it beats the model you started from and the original model" + (
-            ", with and without examples in the prompt." if shots == "better" else ".")
+            ", also with a good prompt." if shots == "better" else ".")
     return "Fine-tuning helped: it beats the original model" + (
-        ", with and without examples in the prompt." if shots == "better" else ".")
+        ", also with a good prompt and similar examples in it." if shots == "better" else ".")
 
 
 def _advice_distilled(verdict: dict[str, str]) -> str:
@@ -317,7 +317,7 @@ def _advice_distilled(verdict: dict[str, str]) -> str:
                 "run), so the teacher made no clear difference here. A larger test set would make small gains visible.")
     return "Distillation helped: it beats the same small model tuned directly on your answers" + (
         ", and the original model." if all(v in (None, "better") for v in others) else
-        ". It is not clearly better than the original model with a few examples in its prompt.")
+        ". It is not clearly better than the original model with a good prompt.")
 
 
 def warnings(c: dict[str, Any]) -> list[str]:

@@ -64,6 +64,10 @@ def run(config: dict[str, Any]) -> None:
 
 
 def _job(config: dict[str, Any]):
+    if config.get("job") == "advise":
+        from .advice import Advise
+
+        return Advise(config)
     if config.get("job"):
         from .distill import JOBS
 
@@ -133,13 +137,7 @@ class Job:
 
     # ---- the whole run ----------------------------------------------------------------
     def run(self) -> dict[str, Any]:
-        import torch
-        import transformers
-
-        transformers.logging.set_verbosity_error()
-        transformers.utils.logging.disable_progress_bar()
-        if self.device == "cpu":
-            torch.set_num_threads(int(self.cfg.get("threads") or os.cpu_count() or 1))
+        self.quiet()
         self.prepare()
         self.load_and_fit()
         if self.cfg["mode"] == "check":
@@ -152,6 +150,15 @@ class Job:
         if self.team.lead:
             self.finish(baseline, tuned)
         return self.report
+
+    def quiet(self) -> None:
+        import torch
+        import transformers
+
+        transformers.logging.set_verbosity_error()
+        transformers.utils.logging.disable_progress_bar()
+        if self.device == "cpu":
+            torch.set_num_threads(int(self.cfg.get("threads") or os.cpu_count() or 1))
 
     def after_training(self) -> None:
         """Runs on every process while the trained model is still in memory."""
@@ -402,22 +409,22 @@ class Job:
         return self.report
 
     # ---- scoring --------------------------------------------------------------------------
-    def score(self, name: str, shots: Optional[list[dict]] = None, part: str = "test") -> dict[str, Any]:
+    def score(self, name: str, contexts: Optional[list[list[dict]]] = None, part: str = "test") -> dict[str, Any]:
         """Loss on every test example; written answers for the first `generate` of them.
-        Several GPUs divide the examples among them."""
-        from .evaluate import LABELS, answer_losses, generate_answers, score_answers, with_shots
+        Several GPUs divide the examples among them. `contexts` replaces the plain questions."""
+        from .evaluate import LABELS, answer_losses, generate_answers, score_answers
 
         test, items = self.held[part], self.held_items[part]
-        contexts = [e.context for e in test]
-        if shots:
-            contexts = [with_shots(c, shots) for c in contexts]
-            items = [self.chat.encode(c, e.answer) for c, e in zip(contexts, test)]
+        if contexts is None:
+            contexts = [e.context for e in test]
+        else:
+            items = [self.chat.encode(c, e.answer) for c, e in zip(contexts, test)] if items else items
         self.model.eval()
         self.model.gradient_checkpointing_disable()
         off = self.model.disable_adapter() if name in (ORIGINAL, EXAMPLES) else contextlib.nullcontext()
         n = min(self.s.generate, len(test))
         batch = 16 if self.device == "cuda" else 4
-        label = {EXAMPLES: "original model with examples in its prompt", TUNED: self.tuned_label}.get(name, LABELS[name])
+        label = {EXAMPLES: "original model with a good prompt", TUNED: self.tuned_label}.get(name, LABELS[name])
         t = time.time()
         with off:
             self.progress.write("evaluate", f"Scoring the {label} on {len(test)} "
@@ -439,28 +446,29 @@ class Job:
     def baseline(self) -> dict[str, Any]:
         """The rivals (FT-20). Scored before training, so the time budget knows how
         long the final test takes; nothing about them influences training."""
-        from .evaluate import pick_shots, with_shots
-
         path = self.folder / BASELINE
         if self.cfg.get("resume") and path.exists():
-            saved = json.loads(path.read_text(encoding="utf-8"))
-            return {k: with_arrays(v) if k in RIVALS else v for k, v in saved.items()}
+            return {k: with_arrays(v) for k, v in json.loads(path.read_text(encoding="utf-8")).items() if k in RIVALS}
         out: dict[str, Any] = {ORIGINAL: self.score(ORIGINAL)}
         if self.s.start:
             out[START] = self.score(START)
-        longest = max(self.held["test"], key=lambda e: len(self.chat.prompt_ids(e.context)))
-        budget = min(2 * MAX_LENGTH_CAP, self.limit or 2 * MAX_LENGTH_CAP)
-
-        def fits(shots: list[dict]) -> bool:
-            return len(self.chat.prompt_ids(with_shots(longest.context, shots))) + self.max_new <= budget
-
-        shots = pick_shots(self.shot_pool, self.s.seed, fits)
-        out["shots"] = shots
-        if shots:
-            out[EXAMPLES] = self.score(EXAMPLES, shots)
+        if self.cfg.get("recipe"):
+            out[EXAMPLES] = self.score(EXAMPLES, self.good_prompts(self.held["test"]))
         if self.team.lead:
             write_json(path, out)
         return out
+
+    def good_prompts(self, questions: list[Example], near: bool = True) -> list[list[dict[str, str]]]:
+        """Each question behind an instruction and the most similar training examples (FT-42)."""
+        from .recipe import prompt
+
+        budget = min(2 * MAX_LENGTH_CAP, self.limit or 2 * MAX_LENGTH_CAP) - self.max_new
+
+        def fits(context: list[dict]) -> bool:
+            return len(self.chat.prompt_ids(context)) <= budget
+
+        r = self.cfg["recipe"]
+        return [prompt(e.context, r["instruction"], r["near"][e.index] if near else [], fits) for e in questions]
 
     # ---- training --------------------------------------------------------------------------
     def train(self) -> None:
@@ -549,7 +557,6 @@ class Job:
         if self.report["training"]["best_update"] == 0:
             self.report["comparison"]["advice"] += (" No checkpoint did better in validation than the model before this "
                                                     "training, so mw kept that model unchanged.")
-        self.report["examples_in_prompt"] = baseline.get("shots") or []
         self.report["generation"] = {"max_new_tokens": self.max_new}
         with open(self.folder / "test_answers.jsonl", "w", encoding="utf-8") as fh:
             for i in range(len(tuned["answers"])):

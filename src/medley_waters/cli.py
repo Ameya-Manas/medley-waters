@@ -825,7 +825,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     try:
         if args.command == "rag" and args.rag_command == "serve":
             _init_ray(None, False)
-        if args.command == "finetune" and args.finetune_command in ("check", "train", "serve"):
+        if args.command == "finetune" and args.finetune_command in ("check", "advise", "train", "serve"):
             _init_ray(None, args.verbose)
         if args.command in ("train", "predict", "serve") and (args.command != "predict" or args.ray_address):
             _init_ray(args.ray_address, args.verbose)

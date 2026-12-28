@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any, Callable, Optional
 
 from .data import FEW_EXAMPLES, Examples, load_examples, split_examples
-from .model import REPORT, FineTunedModel, load
+from .model import PROMPT, REPORT, FineTunedModel, load
 from .progress import Follow, Progress
 from .settings import (DEFAULT_MODEL_CPU, DEFAULT_MODEL_GPU, FinetuneError, Settings, call_score, load_function,
                        require_finetune)
@@ -121,7 +121,8 @@ def _workers(settings: Settings, device: str) -> int:
     return asked
 
 
-def _plan(data: Any, options: dict[str, Any], out: Optional[str | Path]) -> tuple[Path, Settings, dict[str, Any]]:
+def _plan(data: Any, options: dict[str, Any], out: Optional[str | Path], kind: Optional[str] = None
+          ) -> tuple[Path, Settings, dict[str, Any]]:
     try:
         settings = Settings(**options)
     except TypeError as exc:
@@ -162,7 +163,7 @@ def _plan(data: Any, options: dict[str, Any], out: Optional[str | Path]) -> tupl
     if out is None:
         stem = "data" if prepared["data"]["source"] is None else Path(str(data).rstrip("/\\")).stem.split("*")[0]
         slug = re.sub(r"[^A-Za-z0-9._-]+", "-", stem).strip("-") or "data"
-        out = Path("mw-models") / f"{slug}-{settings.method}-{time.strftime('%Y%m%d-%H%M%S')}"
+        out = Path("mw-models") / f"{slug}-{kind or settings.method}-{time.strftime('%Y%m%d-%H%M%S')}"
     return Path(out).absolute(), settings, prepared
 
 
@@ -176,6 +177,8 @@ def _open_start(s: Settings) -> None:
     """FT-36: the run to continue from decides the base model, the adapter's size and,
     unless another one is given, the system prompt."""
     run = load(s.start)
+    if run.report["method"] == "prompt":
+        raise FinetuneError(f"--start {run.folder} holds a prompt, not a tuned model; there is nothing to continue")
     s.start = str(run.folder.absolute())
     base = run.report["base_model"]
     if s.model not in (None, base):
@@ -263,6 +266,7 @@ def _launch(folder: Path, settings: Settings, prepared: dict[str, Any], mode: st
 
     from .worker import OUTCOME, run
 
+    recipe = _recipe(folder, prepared) if mode == "train" and (step or {}).get("job") not in ("teach", "advise") else None
     if not ray.is_initialized():
         ray.init(include_dashboard=False, log_to_driver=False, ignore_reinit_error=True)
     device = _device(settings)
@@ -274,7 +278,7 @@ def _launch(folder: Path, settings: Settings, prepared: dict[str, Any], mode: st
     part = (free - 1) / workers
     cpus = max(1, int(part)) if workers == 1 else int(part) if part >= 1 else max(0.01, round(part, 2))
     config = {"folder": str(folder), "settings": settings.to_dict(), "split": prepared["split"], "device": device,
-              "mode": mode, "resume": resuming, "started": time.time(),
+              "mode": mode, "resume": resuming, "started": time.time(), "recipe": recipe,
               "threads": max(1, min(int(cpus), os.cpu_count() or 1)), **(step or {})}
     watched = config.get("progress") or folder
     storage = tempfile.mkdtemp(prefix="mw-ray-")
@@ -307,6 +311,16 @@ def _launch(folder: Path, settings: Settings, prepared: dict[str, Any], mode: st
     return outcome
 
 
+def _recipe(folder: Path, prepared: dict[str, Any]) -> Optional[dict[str, Any]]:
+    """The good prompt that the tuned model has to beat (FT-42). It belongs to the data, so the
+    jobs of one run share it."""
+    from .recipe import Recipe
+
+    if "recipe" not in prepared:
+        prepared["recipe"] = Recipe(prepared["split"]["train"])
+    return prepared["recipe"].plan(prepared["split"]["test"])
+
+
 def _has_checkpoint(folder: Path) -> bool:
     from .worker import CHECKPOINTS
 
@@ -324,6 +338,17 @@ def _cause(exc: BaseException) -> str:
     return (lines[-1].strip() if lines else type(exc).__name__).rstrip(".")
 
 
+def save_prompt(folder: Path, recipe: Any, report: dict[str, Any]) -> dict[str, Any]:
+    """The original model with the good prompt, as a model of its own (FT-42)."""
+    from .worker import write_json
+
+    info = recipe.save(folder)
+    keep = {k: report[k] for k in ("kind", "base_model", "data", "settings", "generation", "examples", "hardware", "versions")
+            if k in report}
+    write_json(folder / REPORT, {**keep, "method": "prompt", "prompt": info})
+    return info
+
+
 def _finish(folder: Path, settings: Settings, prepared: dict[str, Any], result: dict[str, Any]) -> FineTunedModel:
     from importlib.metadata import version
 
@@ -339,6 +364,8 @@ def _finish(folder: Path, settings: Settings, prepared: dict[str, Any], result: 
               "settings": settings.to_dict(), **result, "versions": versions}
     write_json(folder / QUESTIONS, {part: sorted({e.key() for e in prepared["split"][part]} | set(
         prepared["seen"].get(part, ()))) for part in ("train", "valid")})
+    if prepared.get("recipe") and prepared["recipe"].k:
+        report["prompt"] = save_prompt(folder / PROMPT, prepared["recipe"], report)
     write_json(folder / REPORT, report)
     shutil.rmtree(folder / CHECKPOINTS, ignore_errors=True)
     for f in (STATE, BASELINE, "fit.json"):

@@ -173,9 +173,11 @@ def describe_options() -> list[dict[str, Any]]:
     return out
 
 
-def add_arguments(parser) -> None:
+def add_arguments(parser, skip: tuple[str, ...] = ()) -> None:
     """The same options as command-line flags."""
     for f in fields(Settings):
+        if f.name in skip:
+            continue
         kw: dict[str, Any] = {"help": f.metadata["help"], "default": None, "dest": f.name}
         if _type(f) is bool:
             kw["action"] = "store_true"

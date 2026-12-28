@@ -26,7 +26,7 @@ EXPECTED_TOOLS = {"workspace_info", "rag_search", "rag_ask", "rag_index_info", "
                   "rag_study_passages", "rag_study",
                   "list_algorithms", "inspect_data", "check_data", "train_model", "predict", "explain", "list_models",
                   "model_info", "job_status", "list_jobs", "cancel_job", "recommend_train", "recommend_study", "recommend",
-                  "finetune_check", "finetune_train", "finetune_predict",
+                  "finetune_advise", "finetune_check", "finetune_train", "finetune_predict",
                   "study_start", "study_try", "study_finish", "study_info"}
 
 

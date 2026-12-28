@@ -91,6 +91,9 @@ them, and here the agent helps: `rag_study_passages` shows it random places, it 
 sentences that answer them, and code checks that those sentences are really there. The user's own questions are worth more, so
 the tool tells the agent to ask for them first.
 
+`finetune_advise` tells whether fine-tuning a language model is worth it ([how](finetune-advice-how-it-works.md)). The agent can help here
+too: one sentence in `system` that says what the model shall do makes the prompt better, and the agent can write it from the examples.
+
 ## 5. Tabular tools: long work as jobs
 
 Training can take an hour; a client waits for one tool call much less patiently (and

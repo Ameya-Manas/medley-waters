@@ -1120,9 +1120,9 @@ API: it adds no modelling of its own. Code: `medley_waters.mcp_server`; the `mcp
   generic tool error, with the traceback only in the server log (stderr). A failed job
   reports the `error:` line of its command.
 - **P-9 Local by default.** Nothing leaves the machine except what the user's own
-  settings send: an API LLM for `rag_ask` (`local_only=true` prevents it) and remote
+  settings send: an API LLM for `rag_ask` (`local_only=true` prevents it) or named as `stronger_llm`, and remote
   datasets with `--allow-remote`.
-- **P-10 No code from an agent.** `finetune_train` and `finetune_check` refuse a `metric` or `reward`
+- **P-10 No code from an agent.** `finetune_train`, `finetune_check` and `finetune_advise` refuse a `metric` or `reward`
   that runs a Python file, unless the server was started with `--allow-code`; so does resuming a run that uses
   one. The paths stored in a resumed run are checked like any other path (P-4).
 
@@ -1461,8 +1461,8 @@ original model. It learns from example answers (supervised fine-tuning, SFT), fr
 
 **Comparison**
 
-- **FT-20 Contestants and data.** The original model, the original model with up to three
-  training examples in its prompt, the model given with `--start`, and the fine-tuned model answer the same held-out
+- **FT-20 Contestants and data.** The original model, the original model with a good prompt
+  (FT-42), the model given with `--start`, and the fine-tuned model answer the same held-out
   examples. 80% of the data trains, 10% (at most 500) picks the best checkpoint and stops
   training early, 10% (at most 1,000) is the test. `--eval-data` replaces the test.
 - **FT-21 Scores.** Loss per answer token on every test example; exact match and word
@@ -1561,6 +1561,52 @@ original model. It learns from example answers (supervised fine-tuning, SFT), fr
   `--eval-data` the test then uses the teacher's answers: the report MUST say that it shows only agreement
   with the teacher.
 
+**Advice before training**
+
+Measurements and alternatives: [docs/finetune-advice-how-it-works.md](docs/finetune-advice-how-it-works.md).
+
+- **FT-42 The good prompt.** One instruction about the form of the answer, written by plain code (the classes, when at most
+  100 and at most 30% of the answers differ and all are short; the fields of JSON answers; a number; otherwise "in
+  the form and length of the examples"), after the user's own system prompt if there is one. Then the 8 most similar training
+  examples as earlier turns, the most similar one last. Similar means by meaning (the embedding model of `text`, on the
+  CPU) and by words (TF-IDF of words and letters), taking turns; by words alone when no embedding model is there. At most 3,000
+  examples are searched. Examples that do not fit are left out, the least similar first. It is
+  the rival of every tuned model (FT-20), and it MUST NOT see held-out questions. Each run saves it in `prompt/`, which `predict`, `info`
+  and `serve` open like a tuned model; `--start` and `--teacher` refuse it. Without example answers there is no such rival.
+- **FT-43 Held out.** `mw finetune advise DATA` splits as `train` does and MUST NOT look at the test questions of
+  `train`. Of the rest, up to 100 questions (at most a quarter) decide and up to 30 stop the trial early; all rows of one
+  question stay together. Everything else is there to learn from.
+- **FT-44 Contestants.** Always the most common answer; the question itself, unchanged; the answer of the most similar example; a logistic regression on
+  words and meaning, when the answers are classes; the model with the instruction alone and with the good prompt; the model
+  after a trial training on up to 200 examples; with `--llm`, a stronger model with the same good prompt on up to 40 questions. All
+  answer the same questions. Exact match decides as soon as one way (the stronger model aside) gets 20% exactly right. Otherwise
+  scores are those of FT-21; for JSON answers the `json` score of FT-32 decides, and for answers
+  that repeat most of the question (corrections) the overlap of the changes made with the changes wanted.
+- **FT-45 Time.** `--max-hours` (1) holds for the whole comparison. The good prompt decides how many questions there is
+  time for (at least 30), then the measured speed decides the size of the trial. With time for fewer than 50 examples there is no
+  trial and the advice says so. `--no-trial` skips it.
+- **FT-46 Verdict.** By plain rules, in this order:
+  1. The best way scores below 0.5 and gets less than 15% of the way from the most common answer to a perfect score: `none`.
+     Nothing learned the task; the advice names document search, a stronger model, steps in front of short answers and missing
+     information as the things to look at.
+  2. The answers are classes and the classifier or the most similar example is within 0.03 of the best: `classifier` (`mw train`).
+  3. The answers are no classes and the answer of the most similar example, copied, is within 0.03 of the best: `prompt`. The
+     examples hold the answers, and the good prompt looks them up.
+  4. The good prompt is within 0.03 of the best: `prompt`. If the trial is as close and saw at most half of the examples, the
+     advice says that a full training may get ahead, and how long it takes here.
+  5. Otherwise: `finetune`, with the estimated time for all examples, the largest default model that the GPU can hold when that is a
+     bigger one, and a hint to a free GPU when the CPU would need more than 2 hours. When answers have 20 words or more and are longer than the questions, and the
+     trial has less than 20% of the names, numbers and rare words that they add to the question (words in at most 1% of the
+     answers), the advice says that it learned the style and not the facts, and names `mw rag`.
+
+  A cheaper way always wins a close race. `sure` is true only when the way taken is clearly better (FT-22) than all others,
+  never for shared words on answers of 20 words or more (the advice then says to read them), and fewer than 30 deciding
+  questions are called too few.
+- **FT-47 Result.** The folder holds `advice.json`, `answers.jsonl` (all answers side by side), `progress.jsonl` and `prompt/`. The
+  result names the exact `mw` command that goes on, or none when a person has to act first. A stronger
+  model is used only when named; an online one receives the questions it answers and their similar examples, and the command says so
+  first. MCP: `finetune_advise` (a job). `mw agent` offers the advice before training (AG-20).
+
 **Serving and agents**
 
 - **FT-28 Serve.** `mw finetune serve MODEL` (Python: `finetune.serve`) answers over HTTP
@@ -1574,14 +1620,14 @@ original model. It learns from example answers (supervised fine-tuning, SFT), fr
 - **FT-30 OpenAI format.** `/<name>/v1/chat/completions` and `/<name>/v1/models` accept what
   OpenAI's chat clients send. Answers are always greedy (`temperature` is ignored) and
   streaming is refused.
-- **FT-31 MCP tools.** `finetune_check`, `finetune_train` and `finetune_predict` run the
+- **FT-31 MCP tools.** `finetune_advise`, `finetune_check`, `finetune_train` and `finetune_predict` run the
   matching command as a job (P-5) and offer every training option. The result of training
   carries the verdict and the advice, not only scores. `model_info` and `list_models`
   include fine-tuned models.
 
 ## 7n. Agent (AG)
 
-One front door for every kind of data (AG-15 to AG-19). For tables: a language model proposes, plain
+One front door for every kind of data (AG-15 to AG-20). For tables: a language model proposes, plain
 code decides. The ideas are labelled experimental: on 10 public tables they improved a full `mw train` clearly on 2. Measurements and alternatives:
 [docs/agent-how-it-works.md](docs/agent-how-it-works.md).
 
@@ -1671,6 +1717,9 @@ code decides. The ideas are labelled experimental: on 10 public tables they impr
   study. Options for tables only are named as unused elsewhere.
 - **AG-19 For an assistant.** The MCP tool `inspect_data` returns the same: the kinds, whether it is sure, the next tool, the known arguments,
   and the questions for the user with the arguments that each answer stands for. It obeys P-4.
+- **AG-20 Advice before training.** For fine-tuning the front door offers `mw finetune advise` (FT-43 to FT-47) first; Enter takes it. Before that it asks for one sentence about the task, for the prompt (`--system`); Enter leaves it out. A
+  language model that is there may answer some of the questions too: a yes is the usual answer for one on this machine, a no for an
+  online one, and the question says what is sent. After the advice it offers the command that the advice names; without anybody to ask it runs it.
 
 ## 8. Serving (S)
 
@@ -1734,7 +1783,7 @@ code decides. The ideas are labelled experimental: on 10 public tables they impr
   [-k 10] [-o FILE]`, `mw recommend similar MODEL ITEM`, `mw recommend info`,
   `mw recommend algorithms` and `mw recommend serve` (section U). On screen, predictions
   show the item file's title column; `--columns` picks others.
-- **L-13 Fine-tuning.** `mw finetune check DATA`, `mw finetune train DATA` (or `--resume RUN`),
+- **L-13 Fine-tuning.** `mw finetune advise DATA`, `mw finetune check DATA`, `mw finetune train DATA` (or `--resume RUN`),
   `mw finetune predict MODEL DATA [-o FILE]`, `mw finetune eval MODEL DATA`,
   `mw finetune serve MODEL`, `mw finetune info MODEL` and `mw finetune options` (section FT). Only the data is required.
 - **L-14 Data check.** `mw check DATA --target COL` (section DC) and, in `mw train`,

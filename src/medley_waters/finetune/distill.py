@@ -127,7 +127,7 @@ class Direct(Job):
         results = self.contestants(baseline, tuned)
         results[DIRECT] = results.pop(TUNED)
         write_json(self.folder / RESULTS, {
-            "results": results, "shots": baseline.get("shots") or [], "valid": self.on_valid,
+            "results": results, "valid": self.on_valid,
             "held": {k: [e.index for e in v] for k, v in self.held.items()},
             "max_length": self.max_length, "max_new_tokens": self.max_new})
         super().finish(baseline, tuned)
@@ -364,7 +364,7 @@ class Distilled(Job):
     def baseline(self) -> dict[str, Any]:
         if not self.before:
             return super().baseline()
-        return {**{k: with_arrays(v) for k, v in self.before["results"].items()}, "shots": self.before["shots"]}
+        return {k: with_arrays(v) for k, v in self.before["results"].items()}
 
     def contestants(self, baseline: dict[str, Any], tuned: dict[str, Any]) -> dict[str, Any]:
         out = super().contestants(baseline, tuned)
@@ -396,6 +396,8 @@ def open_teacher(s: Settings) -> None:
         s.teacher = str(path.absolute())
     elif path.exists():
         run = load(path)
+        if run.report["method"] == "prompt":
+            raise FinetuneError(f"--teacher {run.folder} holds a prompt. Give the model itself: --teacher {run.report['base_model']}")
         s.teacher = str(run.folder.absolute())
         s.system = s.system if s.system is not None else run.settings.system
 

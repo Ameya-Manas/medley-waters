@@ -17,7 +17,7 @@ Two groups of tools:
   process, up to three loaded recommenders kept between calls).
 - Studies (SPEC AG-13): ``study_start``, ``study_try``, ``study_finish`` (jobs) and
   ``study_info``: the assistant brings ideas for a table, plain code measures and decides.
-- LLM fine-tuning (SPEC FT): ``finetune_check``, ``finetune_train`` and
+- LLM fine-tuning (SPEC FT): ``finetune_advise``, ``finetune_check``, ``finetune_train`` and
   ``finetune_predict``, all jobs, so the GPU is free again when they end.
 
 Every path an agent sends is checked against the workspace roots first (paths.py).
@@ -80,7 +80,8 @@ user-item events (a job); recommend(model, user=... | items=[...] | similar_to=.
 answers instantly. When the events have times, recommend_study(interactions) is better: it
 tries more settings, and its score comes from later events that nothing was chosen on.
 
-Language models: finetune_check(data) says what fits this machine and how long it takes;
+Language models: finetune_advise(data) tells whether fine-tuning is worth it or something
+simpler does; finetune_check(data) says what fits this machine and how long it takes;
 finetune_train(data) adapts a small LLM to question-answer examples (a job, minutes to
 hours) and compares it with the original model on held-out examples; finetune_predict
 answers new questions. method='distill' lets a bigger model answer the rows without an
@@ -244,7 +245,7 @@ def build_server(workspace: Workspace, *, max_jobs: int = 1, python: Optional[st
 
     def is_finetuned(p: Path) -> bool:
         f = p / "report.json"
-        return (p / "adapter").is_dir() and f.exists() and \
+        return ((p / "adapter").is_dir() or (p / "examples.jsonl").exists()) and f.exists() and \
             json.loads(f.read_text(encoding="utf-8")).get("kind") == "finetune"
 
     def finetuned_dir(model: str) -> Path:
@@ -1246,6 +1247,46 @@ def build_server(workspace: Workspace, *, max_jobs: int = 1, python: Optional[st
 
     @server.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=False,
                                              openWorldHint=True))
+    async def finetune_advise(
+        data: str, llm: Optional[str] = None, prompt_col: Optional[str] = None, answer_col: Optional[str] = None,
+        system: Optional[str] = None, eval_data: Optional[str] = None, metric: Optional[str] = None,
+        stronger_llm: str = "none", trial: bool = True, max_hours: float = 1.0,
+        max_length: Optional[int] = None, quantize: Optional[Literal["auto", "none", "4bit"]] = None,
+        gpus: Optional[str] = None, device: Optional[Literal["auto", "gpu", "cpu"]] = None,
+        seed: Optional[int] = None, out: Optional[str] = None, wait_seconds: float = 30, ctx: Optional[Context] = None,
+    ) -> dict[str, Any]:
+        """Is it worth fine-tuning a language model on these question-answer examples? Call this
+        before finetune_train. On held-out questions it compares: the answer of the most similar
+        example, a plain classifier (when the answers name classes), the model (llm: a Hugging Face
+        chat model, default Qwen/Qwen3.5-2B; 0.8B without a GPU) with a good prompt, and the same
+        model after a small trial training. Then plain code says which way to take: a classifier
+        with train_model, the prompt as it is, fine-tuning, document search (rag_index), or more
+        examples. system: one sentence that says what the model shall do; write it from the
+        examples if the user gave none, it helps the prompt. stronger_llm: 'ollama:MODEL',
+        'anthropic' or 'openai:MODEL' answers up to 40 of the questions too; an online one receives
+        examples, so ask the user first. trial=false: no training at all. Tell the user the advice
+        as it is, with the scores. The folder 'prompt' in the result can be used with
+        finetune_predict. Runs as a job, up to max_hours."""
+        loc = ws.data_location(data)
+        stem = Path(str(data).rstrip("/\\")).stem.split("*")[0] or "data"
+        folder = ws.path(out, must_exist=False, what="out") if out else \
+            ws.models_dir / f"{_slug(stem)}-advice-{time.strftime('%Y%m%d-%H%M%S')}"
+        argv = ["finetune", "advise", loc, f"--out={folder}", f"--llm={stronger_llm}", "--json"] + finetune_flags(
+            llm=llm, prompt_col=prompt_col, answer_col=answer_col, system=system, eval_data=eval_data, metric=metric,
+            max_hours=max_hours, no_trial=not trial, max_length=max_length, quantize=quantize, gpus=gpus, device=device,
+            seed=seed)
+
+        def finish(job: Job) -> dict:
+            r = last_json(job)
+            return {k: r[k] for k in ("choice", "advice", "reasons", "metric", "questions", "scores", "examples", "trial",
+                                      "full_training", "command", "prompt", "answers_side_by_side", "hours")}
+
+        job = jobs.submit("finetune-advise", argv, f"advice on fine-tuning for {data}", outputs={"advice": str(folder)},
+                          finish=finish)
+        return await wait(job, wait_seconds, ctx)
+
+    @server.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=False,
+                                             openWorldHint=True))
     async def finetune_train(
         data: Optional[str] = None, llm: Optional[str] = None, prompt_col: Optional[str] = None,
         answer_col: Optional[str] = None, system: Optional[str] = None, eval_data: Optional[str] = None,
@@ -1261,7 +1302,8 @@ def build_server(workspace: Workspace, *, max_jobs: int = 1, python: Optional[st
     ) -> dict[str, Any]:
         """Fine-tune a small open language model on question-answer examples (CSV, JSON Lines,
         Parquet, Excel...), then compare it on held-out examples with the original model, with
-        and without a few examples in its prompt. Only data is needed: columns such as
+        and without a good prompt (an instruction and similar examples). Call finetune_advise
+        first: something simpler is often as good. Only data is needed: columns such as
         prompt/completion, question/answer or messages are recognised; otherwise name them
         with prompt_col and answer_col. At least 20 examples; a few hundred is a good start.
         llm: a Hugging Face chat model (default Qwen/Qwen3.5-2B; 0.8B without a GPU).

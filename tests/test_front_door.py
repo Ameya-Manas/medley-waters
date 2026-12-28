@@ -311,8 +311,10 @@ def test_ag18_unsure_and_nobody_to_ask(tmp_path, monkeypatch, capsys):
     pairs().to_csv(tmp_path / "qa.csv", index=False)
     code, ran = run(monkeypatch, tmp_path / "qa.csv", "--yes")
     assert code == 1 and not ran and "--kind" in capsys.readouterr().err
-    code, ran = run(monkeypatch, tmp_path / "qa.csv", "--yes", "--kind", "finetune")
-    assert code == 0 and [c[1] for c in ran] == ["check", "train"]
+    monkeypatch.chdir(tmp_path)
+    advises(monkeypatch, ["train", "qa.csv", "--target", "answer"])
+    code, ran = run(monkeypatch, tmp_path / "qa.csv", "--yes", "--kind", "finetune", "--llm", "none")
+    assert code == 0 and [c[:2] for c in ran] == [["finetune", "advise"], ["train", "qa.csv"]]
 
 
 def test_ag18_a_conversation_to_the_end(tmp_path, monkeypatch, capsys):
@@ -328,9 +330,42 @@ def test_ag18_a_conversation_to_the_end(tmp_path, monkeypatch, capsys):
 
 def test_ag18_training_a_language_model_asks_twice(tmp_path, monkeypatch, capsys):
     pairs(question="customer_wrote", answer="we_replied").to_csv(tmp_path / "mail.csv", index=False)
-    code, ran = run(monkeypatch, tmp_path / "mail.csv", "--kind", "finetune", replies=["a style", "1", "yes", "no"])
+    code, ran = run(monkeypatch, tmp_path / "mail.csv", "--kind", "finetune", replies=["a style", "1", "Reply to the customer?", "no", "yes", "no"])
     assert code == 0 and [c[1] for c in ran] == ["check"]
-    assert ran[0][3:] == ["--prompt-col", "customer_wrote", "--answer-col", "we_replied"]
+    assert ran[0][3:] == ["--prompt-col", "customer_wrote", "--answer-col", "we_replied", "--system", "Reply to the customer?"]
+
+
+def advises(monkeypatch, command):
+    """`mw finetune advise` has run and its advice names this command."""
+    real = Path.read_text
+    monkeypatch.setattr(Path, "read_text", lambda self, *a, **k: json.dumps({"command": command}) if
+                        self.name == "advice.json" else real(self, *a, **k))
+
+
+def test_ag20_advice_before_training(tmp_path, monkeypatch, capsys):
+    pairs().to_csv(tmp_path / "qa.csv", index=False)
+    monkeypatch.chdir(tmp_path)
+    advises(monkeypatch, ["finetune", "train", "qa.csv"])
+    code, ran = run(monkeypatch, tmp_path / "qa.csv", "--kind", "finetune", "--llm", "none", replies=["", "", "", "yes", "no"])
+    out = capsys.readouterr().out
+    assert code == 0 and [c[1] for c in ran] == ["advise"] and "Shall I go on with mw finetune train qa.csv" in out
+    advises(monkeypatch, None)                                                  # the prompt is enough: nothing left to run
+    code, ran = run(monkeypatch, tmp_path / "qa.csv", "--kind", "finetune", "--llm", "none", replies=["", "", "", "yes"])
+    assert code == 0 and [c[1] for c in ran] == ["advise"]
+
+
+@pytest.mark.parametrize("provider, usual", [("ollama", True), ("anthropic", False)])
+def test_ag20_a_stronger_model_answers_only_after_a_yes(tmp_path, provider, usual):
+    pairs().to_csv(tmp_path / "qa.csv", index=False)
+    door = agent.FrontDoor(agent.look(tmp_path / "qa.csv"), Said({}, provider), kind="finetune", llm_name=provider)
+    for _ in range(3):
+        door.question()
+        door.answer("")
+    assert ("sent there" in door.question()) is not usual and door.current.default is usual
+    door.answer("yes")
+    assert door.question() is None and door.commands()[0][3:5] == ["--llm", provider]
+    door.answers["stronger"] = False
+    assert "--llm" not in door.commands()[0]
 
 
 def test_ag18_a_table_goes_on_to_its_own_conversation(tmp_path, monkeypatch, capsys):

@@ -7,10 +7,11 @@ from typing import Any, Callable, Optional
 
 import pandas as pd
 
-from .data import Shape, detect_shape, load_examples, read_table, row_messages
-from .settings import FinetuneError, Settings, load_function, require_finetune
+from .data import Example, Shape, detect_shape, load_examples, read_table, row_messages
+from .settings import MAX_LENGTH_CAP, FinetuneError, Settings, load_function, require_finetune
 
 REPORT = "report.json"
+PROMPT = "prompt"  # inside a run: the original model with a good prompt (FT-42)
 
 
 class FineTunedModel:
@@ -117,6 +118,7 @@ class FineTunedModel:
         """The same comparison on other examples (FT-20)."""
         from .evaluate import (DIRECT, EXAMPLES, ORIGINAL, START, TUNED, answer_losses, generate_answers, label,
                                score_answers, summarize, with_shots)
+        from .recipe import Recipe
         from .hardware import free_memory, load_model
         from .rewards import Reward
 
@@ -130,13 +132,14 @@ class FineTunedModel:
         n = min(len(examples), self.settings.generate if generate is None else generate)
         if not n and not answered:
             raise FinetuneError("Without answers in the data only written answers can be compared; use --generate 1 or more")
-        shots = self.report.get("examples_in_prompt") or []
+        shots = self.report.get("examples_in_prompt") or []  # runs from before 0.27
+        recipe = Recipe.open(self.folder / PROMPT, self.report["prompt"]) if self.report.get("prompt") else None
         results: dict[str, dict[str, Any]] = {}
 
-        def score(name: str, model, chat, precision, extra: list[dict]) -> None:
+        def score(name: str, model, chat, precision, contexts: Optional[list[list[dict]]] = None) -> None:
             if show:
                 show(f"Scoring the {label(name, self.report['method'])} on {len(examples)} examples")
-            contexts = [with_shots(e.context, extra) for e in examples]
+            contexts = contexts or [e.context for e in examples]
             items = [chat.encode(c, e.answer) for c, e in zip(contexts, examples)] if answered else []
             answers = generate_answers(model, chat, contexts[:n], self.report["generation"]["max_new_tokens"],
                                        precision.autocast) if n else []
@@ -145,21 +148,31 @@ class FineTunedModel:
                              "scores": score_answers(answers, examples[:n], custom, reward) if n else {}}
 
         tuned, chat, precision = self._ready(device)
-        score(TUNED, tuned, chat, precision, [])
+        score(TUNED, tuned, chat, precision)
         self._tuned = tuned = None  # one model in memory at a time
         free_memory()
         original = load_model(self.report["base_model"], precision).eval()
-        score(ORIGINAL, original, chat, precision, [])
-        if shots:
-            score(EXAMPLES, original, chat, precision, shots)
+        score(ORIGINAL, original, chat, precision)
+        if recipe:
+            score(EXAMPLES, original, chat, precision, recipe.prompts(examples, self._fits(chat, original)))
+        elif shots:
+            score(EXAMPLES, original, chat, precision, [with_shots(e.context, shots) for e in examples])
         rival, adapter = (DIRECT, self.folder / "direct" / "adapter") if self.report["method"] == "distill" else (
             START, Path(self.settings.start or "") / "adapter" if self.settings.start else None)
         if adapter and adapter.exists():  # last: the adapter changes the original in memory
             from peft import PeftModel
 
-            score(rival, PeftModel.from_pretrained(original, str(adapter)).eval(), chat, precision, [])
+            score(rival, PeftModel.from_pretrained(original, str(adapter)).eval(), chat, precision)
         ordered = {k: results[k] for k in (ORIGINAL, EXAMPLES, START, DIRECT, TUNED) if k in results}
         return {**summarize(ordered, examples, self.settings.seed), "method": self.report["method"]}
+
+    def _fits(self, chat, model) -> Callable[[list[dict]], bool]:
+        """Does a prompt leave room for the answer?"""
+        from .hardware import model_limit
+
+        longest = 2 * MAX_LENGTH_CAP
+        room = min(longest, model_limit(model.config) or longest) - self.report["generation"]["max_new_tokens"]
+        return lambda context: len(chat.prompt_ids(context)) <= room
 
     def _shape_for(self, data: Any) -> Shape:
         """The training columns when present, otherwise whatever the file's names say."""
@@ -168,6 +181,41 @@ class FineTunedModel:
         if all(v in cols for k, v in shape.columns.items() if k not in ("system", "input")):
             return shape
         return detect_shape(cols)
+
+
+class PromptedModel(FineTunedModel):
+    """The original model, asked with an instruction and the most similar examples (FT-42).
+    It lives in the folder `prompt` of a run and answers like a tuned model."""
+    _recipe = None
+
+    def info(self) -> dict[str, Any]:
+        r = self.report
+        return {"kind": "finetune", "path": str(self.folder), "base_model": r["base_model"], "method": "prompt",
+                "data": {k: v for k, v in r["data"].items() if k != "fingerprint"}, "prompt": r["prompt"]}
+
+    def _ready(self, device: Optional[str] = None):
+        if self._tuned is None:
+            require_finetune()
+            from ..devices import device_policy, gpu_available_here
+            from .chat import Chat
+            from .hardware import load_model, load_tokenizer, pick_precision
+            from .recipe import Recipe
+
+            use_gpu = device_policy(device) != "cpu" and gpu_available_here()
+            self._precision = pick_precision("cuda" if use_gpu else "cpu")
+            self._chat = Chat(load_tokenizer(self.report["base_model"]))
+            self._recipe = Recipe.open(self.folder, self.report["prompt"])
+            self._tuned = load_model(self.report["base_model"], self._precision).eval()
+        return self._tuned, self._chat, self._precision
+
+    def answer(self, conversations: list[list[dict[str, str]]], *args: Any, **kwargs: Any) -> list[str]:
+        model, chat, _ = self._ready(kwargs.get("device") or (args[2] if len(args) > 2 else None))
+        asked = self._recipe.prompts([Example(c) for c in conversations], self._fits(chat, model))
+        return super().answer(asked, *args, **kwargs)
+
+    def evaluate(self, data: Any, **kwargs: Any) -> dict[str, Any]:
+        raise FinetuneError("There is no tuned model here to compare with. Give the folder of the run, or answer the "
+                            f"questions with: mw finetune predict {self.folder}")
 
 
 def load(folder: str | Path) -> FineTunedModel:
@@ -182,4 +230,4 @@ def load(folder: str | Path) -> FineTunedModel:
                             if unfinished else f"No fine-tuned model at {folder}") from None
     if report.get("kind") != "finetune":
         raise FinetuneError(f"{folder} is not a fine-tuned language model (use mw info for other models)")
-    return FineTunedModel(path, report)
+    return (PromptedModel if report["method"] == "prompt" else FineTunedModel)(path, report)

@@ -83,6 +83,17 @@ def chat_tokenizer(template: str = PLAIN_TEMPLATE):
     return fast
 
 
+def no_embedding_model():
+    """For a fixture: similar examples are found by words alone, so nothing is downloaded."""
+    import pytest
+
+    patch = pytest.MonkeyPatch()
+    patch.setattr("medley_waters.finetune.recipe._encoder", lambda name=None: None)
+    patch.setenv("MW_EMBEDDING_MODEL", "./no-such-model")  # and in jobs, which are other processes
+    yield
+    patch.undo()
+
+
 def build_chat(root: Path) -> str:
     """A tiny chat model (Llama layout, random weights) for the fine-tuning tests."""
     import torch
