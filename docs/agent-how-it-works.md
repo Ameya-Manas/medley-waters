@@ -32,7 +32,7 @@ mw agent loans.csv --llm none                        # no language model: a fixe
 mw agent loans.csv -t defaulted --yes --goal "decide on the day they apply"    # no questions asked
 mw agent --resume mw-models/agent-defaulted-20261225-101500                    # after an interruption
 mw agent my-folder                                   # not sure what it is good for? It looks, and asks
-mw agent orders.csv --kind recommend                 # you know: train, recommend, rag or finetune
+mw agent recommend orders.csv                        # you know: train, recommend, rag or finetune
 ```
 
 The conversation asks four things: what to predict, what for and *when*, which mistakes cost the most, and whatever
@@ -319,6 +319,20 @@ thing people sent us" (a column). With numbers it was unreliable and once made o
   classifier or a good prompt does as well. If you say no, it checks whether the model fits into memory and how long the
   training would take, and asks again.
 
+**If you know what you want, say it in one word.** Then it does not have to guess, and the longer, better way is the usual one:
+
+| Command | Ends in | By hand, without help |
+|---|---|---|
+| `mw agent train DATA` | the study of this page | `mw train` |
+| `mw agent recommend DATA` | [`mw recommend study`](recommend-study-how-it-works.md) | `mw recommend train` |
+| `mw agent rag DOCS` | [`mw rag study`](rag-study-how-it-works.md) | `mw rag index`, `mw rag ask` |
+| `mw agent finetune DATA` | [`mw finetune advise`](finetune-advice-how-it-works.md), then what it advises | `mw finetune train` |
+
+Each knows all options of the command it ends in. What you give as an option is not asked. If the longer way is impossible (no times in the
+purchases, no test questions for the documents), it takes the ordinary command and says why. If you name an online model here with `--llm`,
+Enter and `--yes` mean that it may see the texts it needs; `--local-only` forbids it. The older forms, `mw agent DATA --kind rag` and `mw rag study DOCS`, still work.
+Does a folder have one of the four names? Write `mw agent ./rag`.
+
 **How it recognises data.** Plain code reads the first 50,000 rows and looks at the names of the columns, at ids that come
 back, and at the length of the texts. In a folder it puts aside a test file, finds the file that describes the
 products, and names what it does not use. It does not join files: a wrong join doubles rows without a word, so it asks you to
@@ -368,5 +382,5 @@ and `commands()`. It never prints or waits, so any screen can hold the conversat
 | **A language model decides what the data is** ([MLZero](https://arxiv.org/abs/2505.13941) has a team of agents that reads the folder first) | shows file names and first rows to the model | It copes with names that no rule knows. In a [comparison on 625 datasets](https://arxiv.org/abs/2609.35335) language models told classification from regression better than the rules of AutoML tools (0.97 to 0.98 against 0.93), but there the target was given. It needs a model, and sends rows to it if that is online. Here a wrong guess costs one key, since you are asked. The best next step if you often see odd data |
 | **A classifier trained on many datasets** | learns the four kinds from examples | Needs hundreds of labelled datasets, and cannot say why |
 | **One command that never asks** | picks a kind and starts | Wrong without a word is the worst outcome: see the first two versions above |
-| **A menu only** | you say what it is | That is `--kind`. People who know the four words do not need the agent |
+| **A menu only** | you say what it is | That is `mw agent recommend` and so on. It helps only people who know the four words |
 | **Joining the files of a database by itself** ([Featuretools](https://github.com/alteryx/featuretools)) | finds keys and sums up child tables | Worth having, but it needs to know what was known *when*, or the answer leaks into the columns |

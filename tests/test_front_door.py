@@ -1,4 +1,4 @@
-"""Acceptance tests for the front door of ``mw agent`` (SPEC AG-15 to AG-19)."""
+"""Acceptance tests for the front door of ``mw agent`` (SPEC AG-15 to AG-21)."""
 import json
 from pathlib import Path
 
@@ -9,6 +9,7 @@ import pytest
 from medley_waters import agent, cli
 from medley_waters.agent.door import MULTILINGUAL, in_words, is_english, kind_from_words, number_in
 from medley_waters.agent.kinds import look_at_table
+from medley_waters.agent_cli import ENDS_IN, one_word, options_of
 
 MAIN = cli.main                    # the tests replace it
 SENTENCE = "the parcel came late and nobody at the shop could say when it would be sent again"
@@ -145,10 +146,15 @@ def test_ag16_recommend_questions_become_flags(tmp_path):
     assert "--positive-threshold 4" in " ".join(door.commands()[0]) and "--repeats" not in door.commands()[0]
 
 
-def test_u35_the_study_is_offered_when_the_events_allow_it(tmp_path):
+def shop(path):
+    """Enough customers for a study."""
     many = purchases(4_000)
     many["customer_id"] = np.random.default_rng(1).integers(0, 300, len(many))
-    many.to_csv(tmp_path / "orders.csv", index=False)
+    many.to_csv(path, index=False)
+
+
+def test_u35_the_study_is_offered_when_the_events_allow_it(tmp_path):
+    shop(tmp_path / "orders.csv")
 
     def talk(*replies):
         door = agent.FrontDoor(agent.look(tmp_path / "orders.csv"))
@@ -289,7 +295,7 @@ def test_ag17_wrong_files(tmp_path):
 def run(monkeypatch, *argv, replies=None):
     """``mw agent`` with every other command recorded instead of run."""
     ran = []
-    monkeypatch.setattr(cli, "main", lambda a: ran.append(a) or cli.build_parser().parse_args(a) and (
+    monkeypatch.setattr(cli, "main", lambda a: ran.append(a) or cli.build_parser().parse_args(one_word(a)) and (
         print("{}") if "--json" in a else None) or 0)
     if replies is not None:
         said = iter(replies)
@@ -310,7 +316,8 @@ def test_ag18_yes_runs_the_plain_command(tmp_path, monkeypatch, capsys):
 def test_ag18_unsure_and_nobody_to_ask(tmp_path, monkeypatch, capsys):
     pairs().to_csv(tmp_path / "qa.csv", index=False)
     code, ran = run(monkeypatch, tmp_path / "qa.csv", "--yes")
-    assert code == 1 and not ran and "--kind" in capsys.readouterr().err
+    err = capsys.readouterr().err
+    assert code == 1 and not ran and "mw agent WORD" in err and "finetune: teach" in err
     monkeypatch.chdir(tmp_path)
     advises(monkeypatch, ["train", "qa.csv", "--target", "answer"])
     code, ran = run(monkeypatch, tmp_path / "qa.csv", "--yes", "--kind", "finetune", "--llm", "none")
@@ -379,6 +386,105 @@ def test_ag18_a_table_goes_on_to_its_own_conversation(tmp_path, monkeypatch, cap
     assert "Nothing was started" in out
     code, _ = run(monkeypatch, contest, "--target", "price", "--kind", "rag")
     assert code == 1 and "--target is for predicting" in capsys.readouterr().err
+
+
+# ---- AG-21 mw agent WORD DATA ------------------------------------------------------------------------------
+def parsed(command):
+    """What the plain command makes of its options."""
+    known = vars(cli.build_parser().parse_args(command))
+    return {k: v for k, v in known.items() if k not in ("func", "command")}
+
+
+def test_ag21_recommend_ends_in_the_study_with_all_options(tmp_path, monkeypatch, capsys):
+    shop(tmp_path / "orders.csv")
+    typed = ["--metric", "recall@5", "-k", "5", "--repeats", "on", "--try", '[["als", {"factors": 8}]]', "--max-hours", "0.5", "--quiet"]
+    code, ran = run(monkeypatch, "recommend", tmp_path / "orders.csv", "--yes", "--seed", "3", *typed)
+    assert code == 0 and [c[:2] for c in ran] == [["recommend", "study"]]
+    by_hand = parsed(["recommend", "study", str(tmp_path / "orders.csv"), "--seed", "3", "--user-col", "customer_id", "--item-col",
+                      "product_id", "--time-col", parsed(ran[0])["time_col"], *typed])
+    assert parsed(ran[0]) == by_hand and "This is the plan" in capsys.readouterr().out
+    code, ran = run(monkeypatch, "recommend", tmp_path / "orders.csv", "--yes", "--user-col", "buyer")
+    assert code == 1 and not ran and "There is no column buyer" in capsys.readouterr().err
+    purchases().to_csv(tmp_path / "orders.csv", index=False)                                             # too few customers
+    code, ran = run(monkeypatch, "recommend", tmp_path / "orders.csv", "--yes")
+    assert ran[0][:2] == ["recommend", "train"] and "No events can be locked away for a last check: only" in capsys.readouterr().out
+
+    shop(tmp_path / "orders.csv")
+    code, ran = run(monkeypatch, "recommend", tmp_path / "orders.csv", *typed, replies=["", "yes"])      # only when it is used is open
+    out = capsys.readouterr().out
+    assert code == 0 and ran[0][:2] == ["recommend", "study"] and "How many will" not in out and "locked away" not in out
+    code, ran = run(monkeypatch, "recommend", tmp_path / "orders.csv", *typed, replies=["2", "yes"])      # the next step: no study
+    assert ran[0][:2] == ["recommend", "train"] and "Not used here: --try, --max-hours" in capsys.readouterr().out
+    assert parsed(ran[0])["k"] == 5 and parsed(ran[0])["split"] == "last"
+
+
+def test_ag21_rag_ends_in_the_study_with_questions(tmp_path, monkeypatch, capsys):
+    docs, asked = documents(tmp_path / "docs"), tmp_path / "real.csv"
+    pd.DataFrame({"question": ["Where is it?"] * 3, "answer": ["here"] * 3}).to_csv(asked, index=False)
+    monkeypatch.chdir(tmp_path)
+    code, ran = run(monkeypatch, "rag", docs, "--yes", "--questions", asked, "--embedder", "a", "--embedder", "b", "--languages", "many")
+    assert code == 0 and ran[0][:3] == ["rag", "study", str(docs)]
+    p = parsed(ran[0])
+    assert p["questions"] == str(asked) and p["embedder"] == ["a", "b"] and p["languages"] == "many" and p["llm"] == "none"
+    code, ran = run(monkeypatch, "rag", docs, "--yes", "--read", "900")                                 # nobody to write questions
+    assert ran[0][:2] == ["rag", "index"] and "Not used here: --read" in capsys.readouterr().out
+    code, ran = run(monkeypatch, "rag", docs, "--yes", "--questions", tmp_path / "none.csv")
+    assert code == 1 and not ran and "I cannot use" in capsys.readouterr().err
+
+
+def test_ag21_finetune_ends_in_the_advice(tmp_path, monkeypatch, capsys):
+    pairs().to_csv(tmp_path / "qa.csv", index=False)
+    monkeypatch.chdir(tmp_path)
+    advises(monkeypatch, None)
+    typed = ["--model", "some/model", "--system", "Be brief.", "--no-trial", "--lr", "0.001"]
+    code, ran = run(monkeypatch, "finetune", "qa.csv", "--yes", *typed)
+    assert code == 0 and len(ran) == 1 and ran[0][:3] == ["finetune", "advise", "qa.csv"]
+    p = parsed(ran[0])
+    assert (p["model"], p["system"], p["no_trial"], p["lr"], p["prompt_col"]) == ("some/model", "Be brief.", True, .001, None)
+    code, ran = run(monkeypatch, "finetune", "qa.csv", *typed, replies=["", "yes"])                      # skill or facts, then the plan
+    assert code == 0 and ran[0][:2] == ["finetune", "advise"] and "In one sentence" not in capsys.readouterr().out
+    code, ran = run(monkeypatch, "finetune", "qa.csv", *typed, replies=["2", "yes", ""])                 # facts: look them up instead
+    assert ran[0][:2] == ["rag", "index"] and "Not used here: --model" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("name, share", [("anthropic", True), ("auto", False)])
+def test_ag21_an_online_model_that_was_named_may_see_texts(tmp_path, name, share):
+    pairs().to_csv(tmp_path / "qa.csv", index=False)
+    door = agent.FrontDoor(agent.look(tmp_path / "qa.csv"), Said({}, "anthropic"), kind="finetune", llm_name=name, given={})
+    while door.question():
+        said = door.current.text
+        door.answer("")
+    assert "sent there" in said and ("--llm" in door.commands()[0]) is share
+
+
+def test_ag21_train_and_a_change_of_mind(tmp_path, monkeypatch, capsys):
+    contest = tmp_path / "contest"
+    contest.mkdir()
+    houses().to_csv(contest / "train.csv", index=False)
+    code, _ = run(monkeypatch, "train", contest / "train.csv", "--target", "price", replies=[*[""] * 3, *["no"] * 4])
+    assert code == 0 and "Predict price (regression)" in capsys.readouterr().out
+    purchases().to_csv(tmp_path / "orders.csv", index=False)
+    code, ran = run(monkeypatch, "recommend", tmp_path / "orders.csv", "--seed", "4", replies=["", "", "", "train"])
+    assert code == 0 and ran == [["agent", "train", str(tmp_path / "orders.csv"), "--llm", "none", "--seed", "4"]]
+
+
+def test_ag21_the_word_and_a_folder_of_that_name(tmp_path, monkeypatch, capsys):
+    assert one_word(["--debug", "agent", "rag", "docs"]) == ["--debug", "agent rag", "docs"]
+    assert one_word(["agent", "docs", "--kind", "rag"]) == ["agent", "docs", "--kind", "rag"]
+    assert one_word(["rag", "ask", "agent"]) == ["rag", "ask", "agent"]
+    monkeypatch.chdir(tmp_path)
+    documents(tmp_path / "rag")
+    code, ran = run(monkeypatch, "rag", "--yes")
+    assert code == 1 and "mw agent ./rag" in capsys.readouterr().err
+    code, ran = run(monkeypatch, "./rag", "--yes")
+    assert code == 0 and ran[0][:2] == ["rag", "index"]
+
+
+def test_ag21_old_commands_and_the_new_ones_know_the_same_options():
+    for kind, (word, _) in ENDS_IN.items():
+        old, new = options_of([kind, word]), {s for a in cli.build_parser()._actions if a.dest == "command"
+                                              for x in a.choices[f"agent {kind}"]._actions for s in x.option_strings}
+        assert old <= new, old - new
 
 
 def test_ag18_commands_can_be_pasted():

@@ -2,7 +2,7 @@
 
     mw train  DATA --target COL [--task regression|classification] [--tune-threshold]
     mw check  DATA --target COL      leaks, repeated people or things, time order (SPEC DC)
-    mw agent  DATA                   a language model proposes, plain code decides (SPEC AG)
+    mw agent  [train|recommend|rag|finetune] DATA    help with any of the four (SPEC AG)
     mw study start|try|finish        the same study in steps, with your own ideas (SPEC AG)
     mw predict MODEL DATA [-o predictions.csv]
     mw serve  MODEL [--port 8000]
@@ -606,7 +606,7 @@ def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="mw", description="Medley-Waters: pick an ML algorithm, train and serve it on Ray.")
     p.add_argument("--debug", action="store_true", help="show full tracebacks")
-    sub = p.add_subparsers(dest="command", required=True)
+    sub = p.add_subparsers(dest="command", required=True, metavar="COMMAND")
 
     t = sub.add_parser("train", help="train a model from a dataset location",
                        description="Train a model. Only DATA and --target are required.")
@@ -767,10 +767,6 @@ def build_parser() -> argparse.ArgumentParser:
 
     add_check_parser(sub)
 
-    from .agent_cli import add_agent_parser
-
-    add_agent_parser(sub)
-
     from .study_cli import add_study_parser
 
     add_study_parser(sub)
@@ -786,6 +782,10 @@ def build_parser() -> argparse.ArgumentParser:
     from .finetune_cli import add_finetune_parser
 
     add_finetune_parser(sub)
+
+    from .agent_cli import add_agent_parser             # last: it takes over options of the three above
+
+    add_agent_parser(sub)
 
     m = sub.add_parser("mcp", help="MCP server so AI agents (Claude, Cursor, VS Code) can use mw",
                        description="Serve medley-waters tools over the Model Context Protocol. "
@@ -820,7 +820,9 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: Optional[list[str]] = None) -> int:
-    args = build_parser().parse_args(argv)
+    from .agent_cli import one_word
+
+    args = build_parser().parse_args(one_word(sys.argv[1:] if argv is None else argv))
     _quiet_ray()
     try:
         if args.command == "rag" and args.rag_command == "serve":

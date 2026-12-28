@@ -152,7 +152,7 @@ def cmd_train(args) -> int:
     print(f"  mw recommend similar {out} {rec.item_ids[0]}")
     if v.get("scheme", "").startswith("time") and len(r["leaderboard"]) > 1:
         print(f"The method was chosen on the same events that gave its score, so that may be a little too good. "
-              f"For a score from events that nothing was chosen on, and more settings: mw recommend study {args.interactions}")
+              f"For a score from events that nothing was chosen on, and more settings: mw agent recommend {args.interactions}")
     print(f"  mw recommend serve {out}")
     return 0
 

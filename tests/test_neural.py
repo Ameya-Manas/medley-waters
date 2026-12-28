@@ -142,6 +142,19 @@ def test_m6_tabicl_context_cache_built_at_first_prediction_never_saved(task, tmp
     assert getattr(off.model_._model, "model_kv_cache_", None) is None
 
 
+@pytest.mark.network
+def test_m6_more_classes_than_tabicl_can_cache(tmp_path):
+    _tabicl_weights_or_skip("multiclass")
+    r = np.random.default_rng(0)
+    y = np.repeat([f"kind {i}" for i in range(12)], 12)
+    df = _frame(np.column_stack([np.repeat(np.arange(12), 12), np.repeat(np.arange(12) % 4, 12)]) + r.normal(0, .05, (144, 2)))
+    est = REGISTRY.get("classification", "tabicl").build(device="cpu").fit(df, y)
+    assert (est.predict(df) == y).mean() > .9
+    assert getattr(est.model_._model, "model_kv_cache_", None) is None
+    est.save(tmp_path / "m")
+    assert (type(est).load(tmp_path / "m").predict(df) == y).mean() > .9
+
+
 def test_m6_cache_mode_by_size():
     from medley_waters.neural.tabicl_model import TabICLModel
 

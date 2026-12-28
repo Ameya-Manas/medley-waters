@@ -643,7 +643,7 @@ C). They are part of the core install (I-1) and compete in auto mode by default.
   loading), so later predictions skip the training rows: measured on a CPU with 3,000
   rows, a 10-row prediction went from 30 s to 0.15 s. `kv_cache="auto"` (default) keeps
   the full key-value cache up to rows × views = 20,000, the smaller representation cache
-  up to 80,000, and none above; `"kv"`, `"repr"` or `False` force a choice. With a cache,
+  up to 80,000, and none above or with more than 10 classes, for which TabICL has none; `"kv"`, `"repr"` or `False` force a choice. With a cache,
   rows are scored in chunks of 500. On a CPU, ensemble views run one at a time
   (`batch_size=1`), which bounds memory: 5,000 rows ran out of 15 GB with all views at
   once, 7,000 rows peaked at 11 GB one at a time. The CPU row limit of M-4 stays 3,000.
@@ -1627,7 +1627,7 @@ Measurements and alternatives: [docs/finetune-advice-how-it-works.md](docs/finet
 
 ## 7n. Agent (AG)
 
-One front door for every kind of data (AG-15 to AG-20). For tables: a language model proposes, plain
+One front door for every kind of data (AG-15 to AG-21). For tables: a language model proposes, plain
 code decides. The ideas are labelled experimental: on 10 public tables they improved a full `mw train` clearly on 2. Measurements and alternatives:
 [docs/agent-how-it-works.md](docs/agent-how-it-works.md).
 
@@ -1703,9 +1703,9 @@ code decides. The ideas are labelled experimental: on 10 public tables they impr
   anything else is a question to the user. Files whose names say test or validation are kept apart; a column that only they lack
   is the suggested target. Files that describe the items or users are found by their ids. Tables are never joined: a shared id
   column is reported and makes it unsure. Files that are unused or unreadable are named.
-- **AG-16 The front door asks.** `FrontDoor` asks what to build unless the look is sure, `--kind` says it, or the words of `--goal` name
+- **AG-16 The front door asks.** `FrontDoor` asks what to build unless the look is sure, the command says it (AG-21, or the older `--kind`), or the words of `--goal` name
   one of the guesses; words that contradict the data lead to the question. All four kinds are always offered. Then it asks only what
-  the data cannot tell, and Enter takes the usual choice. An online model for answers needs a yes (Enter means no, and `--local-only`
+  the data cannot tell, and Enter takes the usual choice. An online model for answers needs a yes (Enter means no except in AG-21, and `--local-only`
   is set). Whoever wants facts learnt by fine-tuning is taken to `rag`. A language model only picks one of the options, and code
   checks that; without one, numbers and plain words do. No input or output happens in the class.
 - **AG-17 No start that must fail.** Data that cannot serve for the chosen kind (documents to predict from, fewer than 20 examples, no
@@ -1713,13 +1713,21 @@ code decides. The ideas are labelled experimental: on 10 public tables they impr
   anything runs, and the question what to build comes again.
 - **AG-18 It ends in plain commands.** The plan shows the exact `mw` commands; they run after a yes, and can be run by hand with the same
   result. Fine-tuning asks a second time after `mw finetune check`. With `--yes`, `--json` or no terminal nothing is asked: if the
-  look is not sure, `--kind` is required, and a question without a usual answer is an error. `--target` and `--resume` go straight to the
+  look is not sure, the kind must be said, and a question without a usual answer is an error. `--target` and `--resume` go straight to the
   study. Options for tables only are named as unused elsewhere.
 - **AG-19 For an assistant.** The MCP tool `inspect_data` returns the same: the kinds, whether it is sure, the next tool, the known arguments,
   and the questions for the user with the arguments that each answer stands for. It obeys P-4.
 - **AG-20 Advice before training.** For fine-tuning the front door offers `mw finetune advise` (FT-43 to FT-47) first; Enter takes it. Before that it asks for one sentence about the task, for the prompt (`--system`); Enter leaves it out. A
   language model that is there may answer some of the questions too: a yes is the usual answer for one on this machine, a no for an
   online one, and the question says what is sent. After the advice it offers the command that the advice names; without anybody to ask it runs it.
+- **AG-21 One pattern.** `mw agent train | recommend | rag | finetune DATA`: the word after `agent` is the command that does the same
+  by hand. The last three hold the conversation of AG-16 and end in `mw recommend study`, `mw rag study` and `mw finetune advise`
+  without offering them first. They take every option of that command (a test compares the two lists); an option that was typed is not asked for
+  and is passed on as typed. When the study is impossible (no times or too few returning users; too little text, or no questions and no
+  model to write them; recommendations for the very next step) the ordinary command runs, the plan says why, and options that it does not know are
+  named as unused. An unknown column or an unreadable question file is an error before anything runs. An online model that was
+  named with `--llm` may see texts unless the user says no; one found by `auto` may not unless they say yes. `mw agent DATA`,
+  `--kind` and the three commands themselves keep working. A file or folder named like one of the words is written `./rag`.
 
 ## 8. Serving (S)
 
@@ -1788,7 +1796,7 @@ code decides. The ideas are labelled experimental: on 10 public tables they impr
   `mw finetune serve MODEL`, `mw finetune info MODEL` and `mw finetune options` (section FT). Only the data is required.
 - **L-14 Data check.** `mw check DATA --target COL` (section DC) and, in `mw train`,
   `--no-check`, `--group-col COL` (V-2) and `--time-col COL` (V-7).
-- **L-15 Agent.** `mw agent DATA [--target COL] [--goal TEXT] [--llm PROVIDER[:MODEL]]` (section AG), and in
+- **L-15 Agent.** `mw agent [train|recommend|rag|finetune] DATA` (AG-21); for tables `mw agent [train] DATA [--target COL] [--goal TEXT] [--llm PROVIDER[:MODEL]]` (section AG), and in
   `mw train` `--formula` (F-15) and `--also ALGO,...`, which adds algorithms to the shortlist of `auto`.
 - **L-11 MCP.** `mw mcp [--root DIR]... [--http [--host] [--port]] [--max-jobs N]
   [--allow-remote] [--keep-jobs]` serves the tools of section P. It prints one line to

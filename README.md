@@ -5,7 +5,7 @@ with the same three calls whatever the algorithm. Data can be any size and any
 mix of numbers, categories, dates and free text, and a GPU is used automatically
 when one is present. The rules are in [SPEC.md](SPEC.md).
 
-What is in it (v0.27.0):
+What is in it (v0.28.0):
 
 | Paradigm | Command | Section |
 |---|---|---|
@@ -86,11 +86,22 @@ questions with answers. If it is not sure, it asks. Then it asks the few things 
 runs the ordinary command for it, which you can read and run again by hand:
 
 ```bash
-mw agent my-folder                            # what is this good for?
-mw agent orders.csv --kind recommend          # or say it: train, recommend, rag, finetune
-mw agent loans.csv                            # asks what you need, shows a plan, starts after your OK
-mw agent loans.csv --llm ollama:qwen3.5:9b    # a model on your own machine
-mw agent loans.csv --llm anthropic            # or Claude, OpenAI, any OpenAI-compatible server, or none
+mw agent my-folder                            # what is this good for? It looks, and asks
+mw agent train loans.csv                      # predict a column (regression or classification)
+mw agent recommend purchases.csv              # recommend items to people
+mw agent rag ./docs                           # answer questions from documents
+mw agent finetune support.csv                 # teach a small language model, if that is worth it
+```
+
+**The rule:** with `agent` in front you get help: questions, a plan, and a result that was compared with the plain command.
+Without it (`mw train`, `mw recommend`, `mw rag`, `mw finetune`) you do it yourself. These options work with all of them:
+
+```bash
+mw agent train loans.csv --llm ollama:qwen3.5:9b    # a model on your own machine
+mw agent train loans.csv --llm anthropic            # or Claude, OpenAI, any OpenAI-compatible server, or none
+mw agent recommend purchases.csv --yes              # ask nothing, take the usual answers (train then needs --target)
+mw agent rag ./docs --max-hours 1                   # less time
+mw agent rag --help                                 # all options of this one
 ```
 
 No language model is needed for that. For a table to predict from, one can bring ideas. It proposes new columns, columns to leave out and algorithms. Plain code does the rest: it runs the
@@ -101,7 +112,8 @@ that says whether the ideas helped.
 **The ideas are experimental:** on ten public tables, good ones helped on two, by about 1%. The checks, the locked test
 and the comparison are useful with any model, or with none.
 
-An online model sees column names and summary numbers, never your rows. Which model
+An online model sees column names and summary numbers of a table, never its rows. For documents and fine-tuning it needs
+texts from your data; the question or the plan says so before anything is sent. Which model
 to choose (also for a PC with 16 GB), what we measured and the alternatives:
 [docs/agent-how-it-works.md](docs/agent-how-it-works.md).
 
@@ -226,7 +238,7 @@ mw rag index ./docs                          # PDF, DOCX, HTML, Markdown, text, 
 mw rag ask "How long do refunds take?"       # answer + cited sources
 mw rag chat                                  # follow-up questions remember the conversation
 mw rag search "error E1042"                  # just the best passages, no LLM
-mw rag study ./docs --questions real.csv     # find the setup that finds the most in your documents
+mw agent rag ./docs --questions real.csv     # find the setup that finds the most in your documents
 mw rag eval --name base                      # score the setup on questions generated from your docs
 mw rag compare base other                    # two eval runs side by side
 mw rag trace                                 # every step of the last answer
@@ -286,7 +298,7 @@ measurable with `mw rag eval` + `mw rag compare`:
 | technique | flag | what it does | costs |
 |---|---|---|---|
 | Tracing (on by default) | `mw rag trace` | records every step of an answer: queries, BM25/dense/fused/reranked scores, prompts, replies, tokens, agent decisions; optional OpenTelemetry or Langfuse export (`--trace-export`) | nothing noticeable |
-| Study ([how it works](docs/rag-study-how-it-works.md)) | `mw rag study DOCS` | compares passage sizes, ways to search, search models and rerankers on your documents, scores the best one once on locked questions against plain `mw rag index`, and builds the better index | 20 or more questions (yours, or written by an LLM), and ten minutes to some hours |
+| Study ([how it works](docs/rag-study-how-it-works.md)) | `mw agent rag DOCS`, or `mw rag study DOCS` | compares passage sizes, ways to search, search models and rerankers on your documents, scores the best one once on locked questions against plain `mw rag index`, and builds the better index | 20 or more questions (yours, or written by an LLM), and ten minutes to some hours |
 | Richer evals | `mw rag eval --name X` | context precision and recall, faithfulness, answer relevance, LLM-as-judge correctness, cost per answer; `mw rag compare A B` | judge calls at eval time |
 | Contextual retrieval | `index --contextual` | an LLM writes a short "what this chunk is about" for each chunk before BM25 and embedding | 1 LLM call per chunk, at indexing |
 | Corrective RAG | `--corrective` | grades passages, re-searches when none helps, checks the answer and repairs unsupported sentences | 2-4x LLM calls |
@@ -351,12 +363,12 @@ mw recommend train ratings.csv --items movies.csv --item-text-model qwen3
 [Repeats, sparse EASE, second stage, dials, eSASRec and HSTU: how they work and what
 they measured](docs/recommend-advanced-how-it-works.md).
 
-**A score you can trust, and more settings.** `mw recommend study` locks the latest 20% of the
+**A score you can trust, and more settings.** `mw agent recommend` (without questions: `mw recommend study`) locks the latest 20% of the
 events away, tries about thirty more settings on the earlier ones, mixes the best, and opens the locked
 part once to compare the result with plain `mw recommend train`:
 
 ```bash
-mw recommend study purchases.csv --max-hours 1
+mw agent recommend purchases.csv --max-hours 1
 ```
 
 On eight public datasets it was clearly better on four (1% to 55%, most in shops where people buy
@@ -380,7 +392,7 @@ recommend.serve("mw-models/movies-recommender")   # Ray Serve endpoint
 ## Fine-tune a language model
 
 ```bash
-mw finetune advise support.csv       # is it worth it, or does something simpler do? Up to an hour
+mw agent finetune support.csv        # is it worth it, or does something simpler do? Up to an hour
 mw finetune check support.csv        # reads the data, tests memory, estimates time; trains nothing
 mw finetune train support.csv        # LoRA fine-tuning, then a comparison with the original model
 mw finetune predict mw-models/<model> new_questions.csv -o answers.csv   # all columns + the answer
@@ -397,7 +409,7 @@ same held-out questions: the original model, the original model with a good prom
 and your most similar examples), and the fine-tuned one. The verdict comes with a 95% interval, and says so
 when fine-tuning was not needed.
 
-**Is it worth it?** `mw finetune advise` answers some of your own questions in several ways: with the answer of the most
+**Is it worth it?** `mw agent finetune` (without questions: `mw finetune advise`) answers some of your own questions in several ways: with the answer of the most
 similar example, with a plain classifier, with a good prompt, and after a small trial training (with `--llm ollama:MODEL`,
 `anthropic` or `openai:MODEL` also with a stronger model). Plain rules then say which way to take, and give you the command
 for it. The good prompt can be used by itself, without any training: `mw finetune predict <folder>/prompt new_questions.csv`.
