@@ -643,7 +643,7 @@ C). They are part of the core install (I-1) and compete in auto mode by default.
   loading), so later predictions skip the training rows: measured on a CPU with 3,000
   rows, a 10-row prediction went from 30 s to 0.15 s. `kv_cache="auto"` (default) keeps
   the full key-value cache up to rows × views = 20,000, the smaller representation cache
-  up to 80,000, and none above; `"kv"`, `"repr"` or `False` force a choice. With a cache,
+  up to 80,000, and none above or with more than 10 classes, for which TabICL has none; `"kv"`, `"repr"` or `False` force a choice. With a cache,
   rows are scored in chunks of 500. On a CPU, ensemble views run one at a time
   (`batch_size=1`), which bounds memory: 5,000 rows ran out of 15 GB with all views at
   once, 7,000 rows peaked at 11 GB one at a time. The CPU row limit of M-4 stays 3,000.

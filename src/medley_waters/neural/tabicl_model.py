@@ -109,8 +109,9 @@ class TabICLModel:
         if getattr(model, "model_kv_cache_", None) is not None or not hasattr(model, "_build_kv_cache"):
             return
         mode = self.cache_mode()
-        if mode is None:
-            return
+        most = getattr(getattr(model, "model_", None), "max_classes", None)
+        if mode is None or self.task != "regression" and most and len(self.classes_) > most:
+            return                                         # TabICL has no cache for more classes than it knows at once (10)
         model.cache_mode_ = mode
         model._build_kv_cache()
 
