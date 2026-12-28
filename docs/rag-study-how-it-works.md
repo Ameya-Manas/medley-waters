@@ -35,7 +35,7 @@ mw rag ask "How long do refunds take?" --index mw-models/<study>/index
 question out if that is not plain. `source` helps when the same words stand in several files. 20 questions are the
 least; 100 make a good test.
 
-`mw agent ./docs` offers the study too. An assistant connected through `mw mcp` has `rag_study_passages`, which shows it places to
+`mw agent rag ./docs` runs the same study after a few questions. An assistant connected through `mw mcp` has `rag_study_passages`, which shows it places to
 write questions about, and `rag_study`. From Python: `medley_waters.rag.study.run_study("./docs", folder="mw-models/docs-study",
 questions="real.csv")`.
 

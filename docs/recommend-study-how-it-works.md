@@ -22,7 +22,7 @@ mw recommend study purchases.csv --try '[["ease", {"reg": 2000}], ["als", {"rece
 mw recommend predict mw-models/<study> --user 42        # use it like any recommender
 ```
 
-`mw agent purchases.csv` offers it too, and an assistant connected through `mw mcp` has the tool `recommend_study`, where it
+`mw agent recommend purchases.csv` runs the same study after a few questions, and an assistant connected through `mw mcp` has the tool `recommend_study`, where it
 can bring its own ideas. From Python: `medley_waters.recommend.run_study("purchases.csv", folder="mw-models/shop-study")`.
 
 The folder holds `report.md` (to read), `report.json`, `log.jsonl` (every step) and `model/`. The report ends with two ordinary

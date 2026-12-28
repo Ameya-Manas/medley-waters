@@ -13,7 +13,7 @@ import shlex
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 import numpy as np
 import pandas as pd
@@ -66,7 +66,11 @@ class FrontDoor:
 
     def __init__(self, look: Look, llm: Any = None, *, kind: Optional[str] = None, goal: str = "",
                  llm_name: Optional[str] = None, llm_url: Optional[str] = None, local_only: bool = False,
-                 out: Optional[str] = None, device: str = "auto", seed: int = 0) -> None:
+                 out: Optional[str] = None, device: str = "auto", seed: int = 0,
+                 given: Optional[dict[str, Any]] = None, flags: Optional[list[list[str]]] = None,
+                 takes: Optional[Callable[[list[str]], set[str]]] = None) -> None:
+        """``given``: options by name when the person typed ``mw agent KIND`` (None: they did not); each answers its
+        question. ``flags``: the same as typed. ``takes``: the options that a command knows."""
         self.look, self.llm = look, llm
         self.llm_name, self.llm_url, self.local_only = llm_name, llm_url, local_only
         self.out, self.device, self.seed = out, device, seed
@@ -75,11 +79,46 @@ class FrontDoor:
         self._frame: Optional[pd.DataFrame] = None
         self._sample: Optional[dict[str, Any]] = None
         self._study: Optional[bool] = None                 # can these events have a study?
+        self._no_study: Optional[str] = "there is no time column"       # why not
         self.moment = time.strftime("%Y%m%d-%H%M%S")       # in the names of new folders
         said, seen = kind_from_words(goal), look.kind if look.sure else None
         if said is not None and said not in {g.kind for g in look.guesses}:
             said = seen = None                             # their words and their data disagree: ask
         self.kind: Optional[str] = kind or said or seen
+        self.named, self.flags, self.takes = given is not None and kind is not None, flags or [], takes
+        self.given = given or {}
+        if self.named:
+            self._answer_from(self.given)
+
+    def _answer_from(self, given: dict[str, Any]) -> None:
+        """What was typed is not asked."""
+        same = {"recommend": {"user_col": "user_col", "item_col": "item_col", "rating_col": "rating_col", "time_col": "time_col",
+                              "repeats": "repeats", "positive_threshold": "threshold", "k": "k"},
+                "finetune": {"prompt_col": "prompt_col", "answer_col": "answer_col", "system": "task"}}
+        for option, key in same.get(self.kind, {}).items():
+            if option not in given:
+                continue
+            value = given[option]
+            if option.endswith("_col") and value != "none" and self.problem() is None and value not in self.frame().columns:
+                raise ValueError(f"There is no column {value} in {self.look.path}. It has: {', '.join(self.frame().columns[:40])}")
+            self.answers[key] = value
+        if self.kind == "finetune":
+            self.answers["advice"] = True                  # it is what mw agent finetune is for
+        if self.kind == "rag" and "languages" in given:
+            self.answers["multilingual"] = {"many": True, "english": False}.get(given["languages"])
+        if self.kind == "rag" and "questions" in given:
+            from ..rag.questions import read_file
+
+            try:
+                read_file(Path(given["questions"]).expanduser())
+            except (OSError, ValueError) as exc:
+                raise ValueError(f"I cannot use {given['questions']}: {exc}") from None
+            self.answers["rag_study"] = given["questions"]
+
+    @property
+    def chosen_llm(self) -> bool:
+        """Did they name a language model for this kind of work? Then sending it texts is the usual answer."""
+        return self.named and self.llm_name not in (None, "auto", "none")
 
     # ---- the conversation --------------------------------------------------------------------
     def found(self) -> str:
@@ -96,11 +135,11 @@ class FrontDoor:
 
     def choose(self, kind: str) -> None:
         """Build this instead. Answers about another kind are forgotten."""
-        self.kind, self.answers = kind, {}
+        self.kind, self.answers, self.named = kind, {}, False
 
     def reconsider(self) -> None:
         """Ask again what to build, for when the first choice cannot work."""
-        self.kind, self.answers = None, {}
+        self.kind, self.answers, self.named = None, {}, False
 
     def _next(self) -> Optional[Question]:
         if self.kind is None:
@@ -213,7 +252,8 @@ class FrontDoor:
         return self._frame
 
     def _known(self, name: str) -> Any:
-        return self.answers.get(name) or self.look.guess(self.kind).settings.get(name)
+        value = self.answers.get(name) or self.look.guess(self.kind).settings.get(name)
+        return None if value == "none" else value
 
     def _column(self, key: str, text: str, columns: list[str]) -> Question:
         return Question(key, text, [(c, c) for c in columns[:40]], note="the number or the name of the column")
@@ -239,7 +279,9 @@ class FrontDoor:
             out.append(Question("moment", "When will you use the recommendations?", [
                 ("time", "for the coming days or weeks, such as a newsletter or a home page"),
                 ("last", "for the very next step, such as what to play or show after this")], "time", "Enter for 1"))
-            if self.answers.get("moment") == "time" and self._can_study():
+            if self.answers.get("moment") == "time" and self.named:      # it is what mw agent recommend is for
+                self.answers["study"] = self._can_study()
+            elif self.answers.get("moment") == "time" and self._can_study():
                 out.append(Question("study", "Shall I check the result on the latest events, which stay locked away until "
                                     "the end, and try more settings? You then know what the recommendations are really "
                                     "worth. It takes about three times as long.",
@@ -251,14 +293,15 @@ class FrontDoor:
         if self._study is None:
             from ..recommend.study import why_not
 
-            self._study = why_not(self.look.data, user_col=self._known("user_col"), item_col=self._known("item_col"),
-                                  time_col=self._known("time_col")) is None
+            self._no_study = why_not(self.look.data, user_col=self._known("user_col"), item_col=self._known("item_col"),
+                                     time_col=self._known("time_col"))
+            self._study = self._no_study is None
         return self._study
 
     def _rating(self) -> Optional[tuple[str, float, float, float]]:
         from ..recommend.data import default_threshold, detect_feedback
 
-        col = self.look.guess("recommend").settings.get("rating_col")
+        col = self._known("rating_col") if self.kind == "recommend" else self.look.guess("recommend").settings.get("rating_col")
         if not col or col not in self.frame() or detect_feedback(self.frame()[col], col)["feedback"] != "explicit":
             return None
         v = self.frame()[col].dropna().to_numpy("float64")
@@ -277,16 +320,24 @@ class FrontDoor:
         if self.llm is not None and is_online(self.llm):
             out.append(Question("online", f"{self.llm.name} is an online service: to answer a question it receives the "
                                 "passages that were found. May your texts be sent there?",
-                                [(True, "yes"), (False, "no, use only models on this computer")], False, "Enter for no"))
-        size = sum(Path(f).stat().st_size for f in _files(self.look.path))
-        if not self.answers.get("visual") and size >= WORTH_A_STUDY:     # a study judges text, not pictures of pages
-            writer = self.llm is not None and (self.answers.get("online") is True or not is_online(self.llm))
+                                [(True, "yes"), (False, "no, use only models on this computer")], self.chosen_llm,
+                                "Enter for yes" if self.chosen_llm else "Enter for no"))
+        if not self.answers.get("visual") and self._enough_text():       # a study judges text, not pictures of pages
+            writer = self._can_write()
             options = [(True, f"yes, with test questions that {self.llm.name} writes")] if writer else []
             out.append(Question("rag_study", "Shall I first find out which setup finds the most in your documents? It compares "
                                 "passage sizes, search models and rerankers, and takes from ten minutes to some hours. The best "
                                 "test is a file with real questions and their answers: type its name if you have one.",
-                                options + [(False, "no, use the usual setup")], False, "Enter for no, or the name of the file"))
+                                options + [(False, "no, use the usual setup")], self.named and writer,
+                                f"Enter for {'yes' if self.named and writer else 'no'}, or the name of the file"))
         return out
+
+    def _enough_text(self) -> bool:
+        return sum(Path(f).stat().st_size for f in _files(self.look.path)) >= WORTH_A_STUDY
+
+    def _can_write(self) -> bool:
+        """Is there a language model that may write test questions?"""
+        return self.llm is not None and (self.answers.get("online") is True or not is_online(self.llm))
 
     def _texts(self) -> dict[str, Any]:
         """Language, and PDF files without text, from a few documents."""
@@ -343,7 +394,8 @@ class FrontDoor:
             out.append(Question("stronger", f"Shall {self.llm.name} answer up to 40 of the questions as well, to show what a "
                                 "stronger model can do with a good prompt?" + (" It is an online service, so these questions "
                                 "and some similar examples with their answers are sent there." if online else ""),
-                                [(True, "yes"), (False, "no")], not online, "Enter for no" if online else "Enter for yes"))
+                                [(True, "yes"), (False, "no")], not online or self.chosen_llm,
+                                "Enter for no" if online and not self.chosen_llm else "Enter for yes"))
         return out
 
     # ---- what cannot work --------------------------------------------------------------------------
@@ -393,7 +445,25 @@ class FrontDoor:
     # ---- the result ----------------------------------------------------------------------------------
     def commands(self) -> list[list[str]]:
         """What will run, without the leading ``mw``. Not for ``train``, which has its own conversation."""
-        return {"recommend": self._recommend, "rag": self._rag, "finetune": self._finetune}[self.kind]()
+        commands = {"recommend": self._recommend, "rag": self._rag, "finetune": self._finetune}[self.kind]()
+        return [self._with_flags(c) for c in commands] if self.named else commands
+
+    def _with_flags(self, command: list[str]) -> list[str]:
+        """The command with the options that were typed, as they were typed. They replace the door's own."""
+        mine = [f for f in self.flags if self.takes is None or f[0] in self.takes(command)]
+        typed, out, i = {f[0] for f in mine}, [], 0
+        while i < len(command):
+            if command[i] in typed:                        # every option of the door has one value
+                i += 2
+                continue
+            out.append(command[i])
+            i += 1
+        return out + [part for f in mine for part in f]
+
+    def unused(self) -> list[str]:
+        """Options that were typed and that the commands do not know."""
+        used = {f[0] for f in self.flags} & {part for c in self.commands() for part in c} if self.named else set()
+        return list(dict.fromkeys(f[0] for f in self.flags if f[0] not in used))
 
     def _common(self) -> list[str]:
         return ["--device", self.device] if self.device != "auto" else []
@@ -498,7 +568,7 @@ class FrontDoor:
             lines.append(f"Learn from who ({self._known('user_col')}) had what ({self._known('item_col')}), and compare "
                          "several methods with simply recommending what is popular")
             if a.get("threshold") is not None:
-                lines.append(f"Liked means {s['rating_col']} of {a['threshold']:g} or more")
+                lines.append(f"Liked means {self._known('rating_col')} of {a['threshold']:g} or more")
             for side in ("items", "users"):
                 if s.get(side):
                     lines.append(f"Use what {Path(s[side]).name} says about the {side}")
@@ -508,7 +578,9 @@ class FrontDoor:
                              "other settings, and score the result once on the locked ones")
             else:
                 lines.append("Test on " + ("the last thing that each person had" if last else "the latest events" if
-                             s.get("time_col") else "a random part of the events"))
+                             self._known("time_col") else "a random part of the events"))
+                if self.named and not last:
+                    lines.append(f"No events can be locked away for a last check: {self._no_study}")
             lines.append(f"Lists of {int(a.get('k') or 10)}")
         elif self.kind == "rag":
             if a.get("rag_study"):
@@ -519,6 +591,11 @@ class FrontDoor:
                 lines.append(f"Make the texts searchable with the better one, in {self.index}")
             else:
                 lines.append(f"Cut the texts into passages and make them searchable by words and by meaning, in {self.index}")
+                if self.named and not self._enough_text():
+                    lines.append("No comparison of setups: in so little text every search finds the place")
+                elif self.named and not self._can_write():
+                    lines.append("No comparison of setups: that needs a file with real questions (--questions), or a language "
+                                 "model that may write some (--llm)")
             if a.get("multilingual"):
                 lines.append("Use search models for many languages")
             if a.get("visual"):
@@ -538,6 +615,8 @@ class FrontDoor:
                 lines.append("Then, if you agree, teach a small language model and compare its answers with those of the "
                              "original one on questions that it never saw")
         lines += [f"Run: {in_words(c)}" for c in self.commands()]
+        if unused := self.unused():
+            lines.append(f"Not used here: {', '.join(unused)}")
         return "\n".join(f"  - {x}" for x in lines)
 
 

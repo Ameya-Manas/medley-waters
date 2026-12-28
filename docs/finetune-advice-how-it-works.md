@@ -24,7 +24,7 @@ mw finetune advise support.csv --no-trial                        # only prompts 
 mw finetune predict mw-models/<advice>/prompt new.csv            # use the good prompt right away, without any training
 ```
 
-`mw agent support.csv` offers it before a training and goes on with whatever the advice says. An assistant connected through
+`mw agent finetune support.csv` does the same after a few questions, and goes on with whatever the advice says. An assistant connected through
 `mw mcp` has the tool `finetune_advise`. From Python: `medley_waters.finetune.advise("support.csv")`.
 
 The folder holds `advice.json`, `answers.jsonl` (your answer and everybody else's, side by side: worth reading) and `prompt/`.
